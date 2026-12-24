@@ -34,6 +34,13 @@ const GIT_CHALLENGE: &str = "Basic realm=\"grit\"";
 const GIT_HELP: &str =
     "Authenticate with ZITADEL: run `grit login`, then configure `grit git-credential`.\n";
 
+#[derive(Clone, Debug)]
+pub struct OidcPublicConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub audience: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
@@ -43,6 +50,9 @@ pub struct AppState {
     pub hook_authority: String,
     pub hook_path: String,
     pub public_url: String,
+    pub oidc_issuer: String,
+    pub oidc_client_id: String,
+    pub oidc_audience: String,
 }
 
 impl AppState {
@@ -53,6 +63,7 @@ impl AppState {
         hook_keys: Vec<HookVerifyingKey>,
         hook_endpoint_url: &str,
         public_url: String,
+        oidc: OidcPublicConfig,
     ) -> Result<Self, String> {
         let (hook_authority, hook_path) =
             hook_sig::authority_and_path(hook_endpoint_url).map_err(|error| error.to_string())?;
@@ -64,6 +75,9 @@ impl AppState {
             hook_authority,
             hook_path,
             public_url,
+            oidc_issuer: oidc.issuer,
+            oidc_client_id: oidc.client_id,
+            oidc_audience: oidc.audience,
         })
     }
 

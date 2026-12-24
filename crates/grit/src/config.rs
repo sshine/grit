@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::auth::OidcVerifier;
 use crate::enroute::EnrouteBackend;
 use crate::hook_sig::load_hook_keys;
-use crate::server::AppState;
+use crate::server::{AppState, OidcPublicConfig};
 use crate::store::{BootstrapConfig, Store};
 
 #[derive(Clone, Debug)]
@@ -16,6 +16,7 @@ pub struct ServerConfig {
     pub hook_endpoint_url: String,
     pub hook_signing_keys: Vec<PathBuf>,
     pub oidc_issuer: String,
+    pub oidc_client_id: String,
     pub oidc_audience: String,
     pub oidc_jwks_url: Option<String>,
     pub oidc_roles_claim: String,
@@ -65,6 +66,11 @@ impl ServerConfig {
             hook_keys,
             &self.hook_endpoint_url,
             self.public_url.clone(),
+            OidcPublicConfig {
+                issuer: self.oidc_issuer.clone(),
+                client_id: self.oidc_client_id.clone(),
+                audience: self.oidc_audience.clone(),
+            },
         )
     }
 }

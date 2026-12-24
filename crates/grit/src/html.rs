@@ -4,7 +4,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::enroute::BackendError;
-use crate::model::{Action, RepoRecord};
+use crate::model::{Action, Identity, OrgRecord, RepoRecord};
 use crate::server::{
     AccessError, AppState, RevisionTarget, authenticate_optional, authorize_read, evaluate_access,
     resolve_revision,
@@ -144,6 +144,7 @@ pub async fn repo_page(
         escape(&repo.name),
         escape(&repo.default_branch)
     );
+    body.push_str(&command_section(&state, &identity, &org, &repo));
     let refs = match state.backend.list_refs(&repo.storage_key).await {
         Ok(refs) => refs,
         Err(error) => {
@@ -247,6 +248,58 @@ pub async fn repo_page(
     html_response(
         StatusCode::OK,
         &page(&format!("{}/{}", org.name, repo.name), &body),
+    )
+}
+
+fn command_section(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> String {
+    let server = state.public_url.trim_end_matches('/');
+    let issuer = state.oidc_issuer.trim_end_matches('/');
+    let client_id = &state.oidc_client_id;
+    let audience = &state.oidc_audience;
+    let org_name = &org.name;
+    let repo_name = &repo.name;
+    let clone_url = format!("{server}/{org_name}/{repo_name}.git");
+    let login_rw = format!(
+        "grit --server {server} login --issuer {issuer} --client-id {client_id} --audience {audience} --scope 'repo:read repo:write'"
+    );
+    let login_ro = format!(
+        "grit --server {server} login --issuer {issuer} --client-id {client_id} --audience {audience} --scope 'repo:read'"
+    );
+    let git_config =
+        format!("git config --global credential.{server}.helper '!grit git-credential'");
+    let clone = format!("git clone {clone_url}");
+    let remote = format!("git remote add grit {clone_url}");
+    let whoami = format!("grit --server {server} whoami");
+    let show = format!("grit --server {server} repo show --org {org_name} --name {repo_name}");
+    let refs = format!("grit --server {server} refs --org {org_name} --repo {repo_name}");
+    let identity_line = if identity.anonymous {
+        "<p>Not signed in.</p>".to_string()
+    } else {
+        format!(
+            "<p>Signed in as <code>{}</code>.</p>",
+            escape(&identity.subject)
+        )
+    };
+    format!(
+        "<section id=\"command-line\"><h2>Command line</h2>{identity_line}\
+         <h3>Log in with read and write access</h3><pre><code>{}</code></pre>\
+         <h3>Log in with read-only access</h3><pre><code>{}</code></pre>\
+         <h3>Configure Git credentials</h3><pre><code>{}</code></pre>\
+         <h3>Clone or add this repository as a remote</h3><pre><code>{}\n{}</code></pre>\
+         <h3>API for this repository</h3><pre><code>{}\n{}\n{}</code></pre></section>",
+        escape(&login_rw),
+        escape(&login_ro),
+        escape(&git_config),
+        escape(&clone),
+        escape(&remote),
+        escape(&whoami),
+        escape(&show),
+        escape(&refs),
     )
 }
 

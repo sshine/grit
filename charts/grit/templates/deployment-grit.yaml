@@ -68,6 +68,8 @@ spec:
               value: /etc/grit/hook-public-key.pem
             - name: GRIT_OIDC_ISSUER
               value: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}
+            - name: GRIT_OIDC_CLIENT_ID
+              value: {{ default .Values.oidc.audience .Values.oidc.clientId | quote }}
             - name: GRIT_OIDC_AUDIENCE
               value: {{ required "oidc.audience is required" .Values.oidc.audience | quote }}
             {{- with .Values.oidc.jwksUrl }}

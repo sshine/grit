@@ -34,6 +34,9 @@ oidc:
   issuer: https://zitadel.example.com
   # Audience claim the tokens must carry (the ZITADEL project/application).
   audience: grit
+  # OIDC public client ID used by `grit login` examples on repository pages.
+  # Empty falls back to audience, which matches ZITADEL native apps.
+  clientId: ""
   # Optional explicit JWKS endpoint; empty discovers it from the issuer.
   jwksUrl: ""
   rolesClaim: roles

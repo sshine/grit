@@ -91,7 +91,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /` | HTML index of readable repositories |
 | `GET /r/{org}/{repo}?ref=&path=` | HTML repository page or blob view |
 
-`GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Request bodies for creation and bindings:
+`GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus Git and API commands for that repository. Request bodies for creation and bindings:
 
 - Create repository: `{"name":"widget","visibility":"private","default_branch":"main"}` (`visibility` and `default_branch` optional; default branch defaults to `main` and is stored as `refs/heads/main`).
 - Patch repository: `{"name":"new-name","default_branch":"main"}` (both optional).

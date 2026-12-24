@@ -23,7 +23,7 @@ use grit::model::{
 };
 use grit::proto::enroute::common::v1alpha1::{ObjectId, RepoKey};
 use grit::proto::enroute::hook::v1alpha1 as hook;
-use grit::server::AppState;
+use grit::server::{AppState, OidcPublicConfig};
 use grit::store::Store;
 use prost::Message as _;
 use serde_json::Value;
@@ -611,6 +611,11 @@ impl Harness {
             vec![key],
             HOOK_URL,
             "http://grit.test".to_string(),
+            OidcPublicConfig {
+                issuer: TEST_ISSUER.to_string(),
+                client_id: "grit-cli".to_string(),
+                audience: "grit".to_string(),
+            },
         )
         .map_err(|error| anyhow!(error))?;
         let router = state.clone().router();

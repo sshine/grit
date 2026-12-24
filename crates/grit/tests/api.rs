@@ -890,6 +890,20 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(html.contains("README.md"));
     assert!(html.contains("Initial commit"));
     assert!(html.contains("refs/heads/main"));
+    assert!(html.contains("Command line"));
+    assert!(html.contains(
+        "grit --server http://grit.test login --issuer https://idp.test --client-id grit-cli --audience grit --scope &#39;repo:read repo:write&#39;"
+    ));
+    assert!(html.contains(
+        "grit --server http://grit.test login --issuer https://idp.test --client-id grit-cli --audience grit --scope &#39;repo:read&#39;"
+    ));
+    assert!(html.contains(
+        "git config --global credential.http://grit.test.helper &#39;!grit git-credential&#39;"
+    ));
+    assert!(html.contains("git clone http://grit.test/acme/widget.git"));
+    assert!(html.contains("grit --server http://grit.test repo show --org acme --name widget"));
+    assert!(html.contains("grit --server http://grit.test refs --org acme --repo widget"));
+    assert!(html.contains("Not signed in"));
 
     let blob_page = get(&harness.router, "/r/acme/widget?path=README.md", None).await?;
     assert_eq!(blob_page.status, StatusCode::OK);

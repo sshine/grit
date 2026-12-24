@@ -82,6 +82,8 @@ struct ServeArgs {
     hook_signing_keys: String,
     #[arg(long, env = "GRIT_OIDC_ISSUER")]
     oidc_issuer: String,
+    #[arg(long, env = "GRIT_OIDC_CLIENT_ID")]
+    oidc_client_id: Option<String>,
     #[arg(long, env = "GRIT_OIDC_AUDIENCE")]
     oidc_audience: String,
     #[arg(long, env = "GRIT_OIDC_JWKS_URL")]
@@ -112,6 +114,9 @@ impl ServeArgs {
         if hook_signing_keys.is_empty() {
             bail!("hook signing keys must list at least one path");
         }
+        let oidc_client_id = self
+            .oidc_client_id
+            .unwrap_or_else(|| self.oidc_audience.clone());
         Ok(ServerConfig {
             bind: self.bind,
             database: self.database,
@@ -119,6 +124,7 @@ impl ServeArgs {
             hook_endpoint_url: self.hook_endpoint_url,
             hook_signing_keys,
             oidc_issuer: self.oidc_issuer,
+            oidc_client_id,
             oidc_audience: self.oidc_audience,
             oidc_jwks_url: self.oidc_jwks_url,
             oidc_roles_claim: self.oidc_roles_claim,
