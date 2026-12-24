@@ -52,3 +52,26 @@ flake-check:
 [group('deploy')]
 helm-lint:
     helm lint charts/grit
+
+# Store the zot API key in the system keyring.
+[group('registry')]
+zot-seed:
+    secretspec set ZOT_API_KEY --provider keyring
+
+# Log skopeo in to cr.shine.town with the keyring-backed zot API key.
+[group('registry')]
+zot-auth user="simon@simonshine.dk":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    secretspec get ZOT_API_KEY --provider keyring \
+      | skopeo login cr.shine.town --username "{{user}}" --password-stdin
+
+# Build grit's image and push it to cr.shine.town.
+[group('registry')]
+push tag="0.1.3": zot-auth
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nix build .#grit-image
+    skopeo copy --insecure-policy \
+      docker-archive:result \
+      "docker://cr.shine.town/sshine/grit:{{tag}}"
