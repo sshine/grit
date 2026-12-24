@@ -7,8 +7,8 @@ use serde::Deserialize;
 use crate::enroute::BackendError;
 use crate::model::{Action, Identity, OrgRecord, RepoRecord};
 use crate::server::{
-    AccessError, AppState, RevisionTarget, authenticate_optional, authorize_read, evaluate_access,
-    resolve_revision,
+    AccessError, AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read,
+    evaluate_access, resolve_revision,
 };
 
 #[derive(Deserialize)]
@@ -19,13 +19,14 @@ pub struct RepoPageQuery {
 }
 
 pub async fn landing(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let identity = match authenticate_optional(&state, &headers).await {
+    let identity = match authenticate_html(&state, &headers).await {
         Ok(identity) => identity,
         Err(error) => {
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
                     "Unauthorized",
+                    None,
                     &format!("<p>{}</p>", escape(&error.message)),
                 ),
             );
@@ -38,6 +39,7 @@ pub async fn landing(State(state): State<AppState>, headers: HeaderMap) -> Respo
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &page(
                     "Server error",
+                    Some(&identity),
                     &format!("<p>{}</p>", escape(&error.to_string())),
                 ),
             );
@@ -54,6 +56,7 @@ pub async fn landing(State(state): State<AppState>, headers: HeaderMap) -> Respo
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &page(
                         "Server error",
+                        Some(&identity),
                         &format!("<p>{}</p>", escape(&error.to_string())),
                     ),
                 );
@@ -91,7 +94,116 @@ pub async fn landing(State(state): State<AppState>, headers: HeaderMap) -> Respo
             "<p>Use the API or CLI with a ZITADEL access token for private repositories.</p>",
         );
     }
-    html_response(StatusCode::OK, &page("grit", &body))
+    html_response(StatusCode::OK, &page("grit", Some(&identity), &body))
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+pub async fn login(State(state): State<AppState>) -> Response {
+    let redirect_uri = format!("{}/auth/callback", state.public_url.trim_end_matches('/'));
+    match state.web_auth.start(&redirect_uri).await {
+        Ok(location) => redirect_response(&location, None),
+        Err(error) => html_response(
+            StatusCode::BAD_GATEWAY,
+            &page(
+                "Sign in unavailable",
+                None,
+                &format!("<p>{}</p>", escape(&error.to_string())),
+            ),
+        ),
+    }
+}
+
+pub async fn auth_callback(
+    State(state): State<AppState>,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    if let Some(error) = query.error {
+        let description = query.error_description.unwrap_or_default();
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            &page(
+                "Sign in failed",
+                None,
+                &format!("<p>{}: {}</p>", escape(&error), escape(&description)),
+            ),
+        );
+    }
+    let (Some(code), Some(login_state)) = (query.code, query.state) else {
+        return html_response(
+            StatusCode::BAD_REQUEST,
+            &page(
+                "Sign in failed",
+                None,
+                "<p>Missing authorization code or state.</p>",
+            ),
+        );
+    };
+    let redirect_uri = format!("{}/auth/callback", state.public_url.trim_end_matches('/'));
+    let token = match state
+        .web_auth
+        .finish(&login_state, &code, &redirect_uri)
+        .await
+    {
+        Ok(token) => token,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    "Sign in failed",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.to_string())),
+                ),
+            );
+        }
+    };
+    if let Err(error) = state.verifier.verify(&token).await {
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            &page(
+                "Sign in failed",
+                None,
+                &format!("<p>{}</p>", escape(&error.to_string())),
+            ),
+        );
+    }
+    let secure = if state.public_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie =
+        format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600{secure}");
+    redirect_response("/", Some(&cookie))
+}
+
+pub async fn logout(State(state): State<AppState>) -> Response {
+    let secure = if state.public_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}");
+    redirect_response("/", Some(&cookie))
+}
+
+fn redirect_response(location: &str, cookie: Option<&str>) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = header::HeaderValue::from_str(location) {
+        headers.insert(header::LOCATION, value);
+    }
+    if let Some(cookie) = cookie
+        && let Ok(value) = header::HeaderValue::from_str(cookie)
+    {
+        headers.insert(header::SET_COOKIE, value);
+    }
+    (StatusCode::FOUND, headers).into_response()
 }
 
 pub async fn repo_page(
@@ -100,13 +212,14 @@ pub async fn repo_page(
     Path((org_name, repo_name)): Path<(String, String)>,
     Query(query): Query<RepoPageQuery>,
 ) -> Response {
-    let identity = match authenticate_optional(&state, &headers).await {
+    let identity = match authenticate_html(&state, &headers).await {
         Ok(identity) => identity,
         Err(error) => {
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
                     "Unauthorized",
+                    None,
                     &format!("<p>{}</p>", escape(&error.message)),
                 ),
             );
@@ -115,13 +228,17 @@ pub async fn repo_page(
     let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
         return html_response(
             StatusCode::NOT_FOUND,
-            &page("Not found", "<p>Organisation not found.</p>"),
+            &page(
+                "Not found",
+                Some(&identity),
+                "<p>Organisation not found.</p>",
+            ),
         );
     };
     let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
         return html_response(
             StatusCode::NOT_FOUND,
-            &page("Not found", "<p>Repository not found.</p>"),
+            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
         );
     };
     let target = match resolve_revision(&state, &repo, query.rev.as_deref()).await {
@@ -129,15 +246,19 @@ pub async fn repo_page(
         Err(error) => {
             return html_response(
                 error.status,
-                &page("Error", &format!("<p>{}</p>", escape(&error.message))),
+                &page(
+                    "Error",
+                    Some(&identity),
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
             );
         }
     };
     if let Err(error) = authorize_read(&state, &identity, &org, &repo, &target).await {
-        return render_access_error(error);
+        return render_access_error(error, &identity);
     }
     if let Some(path) = &query.path {
-        return render_blob(&state, &repo, path, &target).await;
+        return render_blob(&state, &identity, &repo, path, &target).await;
     }
     let mut body = format!(
         "<h1>{}/{}</h1><p>default branch: <code>{}</code></p>",
@@ -156,6 +277,7 @@ pub async fn repo_page(
                 StatusCode::BAD_GATEWAY,
                 &page(
                     "Backend error",
+                    Some(&identity),
                     &format!("<p>{}</p>", escape(&error.to_string())),
                 ),
             );
@@ -251,7 +373,11 @@ pub async fn repo_page(
     }
     html_response(
         StatusCode::OK,
-        &page(&format!("{}/{}", org.name, repo.name), &body),
+        &page(
+            &format!("{}/{}", org.name, repo.name),
+            Some(&identity),
+            &body,
+        ),
     )
 }
 
@@ -282,7 +408,7 @@ fn command_section(
     let show = format!("grit --server {server} repo show --org {org_name} --name {repo_name}");
     let refs = format!("grit --server {server} refs --org {org_name} --repo {repo_name}");
     let identity_line = if identity.anonymous {
-        "<p>Not signed in.</p>".to_string()
+        "<p>Not signed in. <a href=\"/login\">Sign in</a>.</p>".to_string()
     } else {
         format!(
             "<p>Signed in as <code>{}</code>.</p>",
@@ -307,11 +433,12 @@ fn command_section(
     )
 }
 
-fn render_access_error(error: crate::server::ApiError) -> Response {
+fn render_access_error(error: crate::server::ApiError, identity: &Identity) -> Response {
     html_response(
         error.status,
         &page(
             "Access denied",
+            Some(identity),
             &format!("<p>{}</p>", escape(&error.message)),
         ),
     )
@@ -389,6 +516,7 @@ fn sanitize_link(url: CowStr<'_>) -> CowStr<'_> {
 
 async fn render_blob(
     state: &AppState,
+    identity: &Identity,
     repo: &RepoRecord,
     path: &str,
     target: &RevisionTarget,
@@ -406,18 +534,27 @@ async fn render_blob(
             };
             html_response(
                 StatusCode::OK,
-                &page(&format!("{}/{} — {}", repo.org, repo.name, path), &body),
+                &page(
+                    &format!("{}/{} — {}", repo.org, repo.name, path),
+                    Some(identity),
+                    &body,
+                ),
             )
         }
         Err(error) => match error {
             BackendError::TooLarge(size) => html_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                &page("Too large", &format!("<p>Object is {size} bytes.</p>")),
+                &page(
+                    "Too large",
+                    Some(identity),
+                    &format!("<p>Object is {size} bytes.</p>"),
+                ),
             ),
             other => html_response(
                 StatusCode::NOT_FOUND,
                 &page(
                     "Not found",
+                    Some(identity),
                     &format!("<p>{}</p>", escape(&other.to_string())),
                 ),
             ),
@@ -434,11 +571,22 @@ fn html_response(status: StatusCode, body: &str) -> Response {
     (status, headers, body.to_string()).into_response()
 }
 
-fn page(title: &str, body: &str) -> String {
+fn page(title: &str, identity: Option<&Identity>, body: &str) -> String {
+    let nav = match identity {
+        Some(identity) if !identity.anonymous => format!(
+            "<nav><a href=\"/\">grit</a> &middot; <span>{}</span> &middot; \
+             <a href=\"/logout\">sign out</a></nav>",
+            escape(&identity.subject)
+        ),
+        _ => {
+            "<nav><a href=\"/\">grit</a> &middot; <a href=\"/login\">sign in</a></nav>".to_string()
+        }
+    };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head>\
-         <body><nav><a href=\"/\">grit</a></nav>{}</body></html>",
+         <body>{}{}</body></html>",
         escape(title),
+        nav,
         body
     )
 }

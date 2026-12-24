@@ -28,7 +28,9 @@ use crate::policy::Policy;
 use crate::proto::enroute::common::v1alpha1::RepoKey;
 use crate::proto::enroute::hook::v1alpha1 as hook;
 use crate::store::{Store, StoreError};
+use crate::webauth::WebAuth;
 
+pub const SESSION_COOKIE: &str = "grit_session";
 const HOOK_PATH: &str = "/api/enroute/hooks";
 const GIT_CHALLENGE: &str = "Basic realm=\"grit\"";
 const GIT_HELP: &str =
@@ -53,6 +55,7 @@ pub struct AppState {
     pub oidc_issuer: String,
     pub oidc_client_id: String,
     pub oidc_audience: String,
+    pub web_auth: Arc<WebAuth>,
 }
 
 impl AppState {
@@ -67,6 +70,11 @@ impl AppState {
     ) -> Result<Self, String> {
         let (hook_authority, hook_path) =
             hook_sig::authority_and_path(hook_endpoint_url).map_err(|error| error.to_string())?;
+        let web_auth = Arc::new(WebAuth::new(
+            oidc.issuer.clone(),
+            oidc.client_id.clone(),
+            oidc.audience.clone(),
+        ));
         Ok(Self {
             store,
             verifier,
@@ -78,6 +86,7 @@ impl AppState {
             oidc_issuer: oidc.issuer,
             oidc_client_id: oidc.client_id,
             oidc_audience: oidc.audience,
+            web_auth,
         })
     }
 
@@ -142,6 +151,12 @@ impl AppState {
             )
             .route(HOOK_PATH, axum::routing::post(enroute_hook))
             .route("/", axum::routing::get(crate::html::landing))
+            .route("/login", axum::routing::get(crate::html::login))
+            .route(
+                "/auth/callback",
+                axum::routing::get(crate::html::auth_callback),
+            )
+            .route("/logout", axum::routing::get(crate::html::logout))
             .route(
                 "/r/{org}/{repo}",
                 axum::routing::get(crate::html::repo_page),
@@ -403,6 +418,44 @@ pub async fn authenticate_required(
         Ok(None) => Err(ApiError::unauthorized("missing bearer token")),
         Err(message) => Err(ApiError::unauthorized(message)),
     }
+}
+
+pub async fn authenticate_html(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Identity, ApiError> {
+    match extract_token(headers) {
+        Ok(Some(token)) => state
+            .verifier
+            .verify(&token)
+            .await
+            .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
+        Ok(None) => match session_token(headers) {
+            Some(token) => match state.verifier.verify(&token).await {
+                Ok(identity) => Ok(identity),
+                Err(_) => Ok(Identity::anonymous()),
+            },
+            None => Ok(Identity::anonymous()),
+        },
+        Err(message) => Err(ApiError::unauthorized(message)),
+    }
+}
+
+pub fn session_token(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for pair in text.split(';') {
+            let Some((name, value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name == SESSION_COOKIE && !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn auth_error_message(error: &AuthError) -> String {

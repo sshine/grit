@@ -903,7 +903,16 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(html.contains("git clone http://grit.test/acme/widget.git"));
     assert!(html.contains("grit --server http://grit.test repo show --org acme --name widget"));
     assert!(html.contains("grit --server http://grit.test refs --org acme --repo widget"));
-    assert!(html.contains("Not signed in"));
+    assert!(html.contains("Not signed in. <a href=\"/login\">Sign in</a>."));
+    assert!(html.contains("<a href=\"/\">grit</a> &middot; <a href=\"/login\">sign in</a>"));
+
+    let signed_in = get(&harness.router, "/r/acme/widget", Some("alice-read")).await?;
+    assert_eq!(signed_in.status, StatusCode::OK);
+    let signed_html = signed_in.text();
+    assert!(signed_html.contains(
+        "<a href=\"/\">grit</a> &middot; <span>alice</span> &middot; <a href=\"/logout\">sign out</a>"
+    ));
+    assert!(signed_html.contains("Signed in as <code>alice</code>."));
 
     let blob_page = get(&harness.router, "/r/acme/widget?path=README.md", None).await?;
     assert_eq!(blob_page.status, StatusCode::OK);

@@ -9,3 +9,4 @@ pub mod policy;
 pub mod proto;
 pub mod server;
 pub mod store;
+pub mod webauth;

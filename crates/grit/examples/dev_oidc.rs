@@ -1,9 +1,14 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::Router;
-use axum::routing::get;
+use axum::extract::Query;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect};
+use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Parser, Subcommand};
@@ -186,6 +191,34 @@ fn write_token_store(
     Ok(())
 }
 
+async fn authorize(Query(query): Query<HashMap<String, String>>) -> Redirect {
+    let redirect_uri = query.get("redirect_uri").cloned().unwrap_or_default();
+    let state = query.get("state").cloned().unwrap_or_default();
+    let separator = if redirect_uri.contains('?') { '&' } else { '?' };
+    Redirect::to(&format!(
+        "{redirect_uri}{separator}code=dev-code&state={state}"
+    ))
+}
+
+async fn token() -> impl IntoResponse {
+    match make_token("alice", &[], 3600) {
+        Ok(access_token) => (
+            StatusCode::OK,
+            Json(json!({
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("token error: {error}"),
+        )
+            .into_response(),
+    }
+}
+
 async fn serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let router = Router::new()
         .route(
@@ -201,6 +234,8 @@ async fn serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 }))
             }),
         )
+        .route("/authorize", get(authorize))
+        .route("/token", post(token))
         .route("/jwks", get(|| async { Json(jwk()) }));
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(address).await?;
