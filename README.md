@@ -72,6 +72,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | Method and path | Purpose |
 |---|---|
 | `GET /healthz` | Liveness response `{"status":"ok"}` |
+| `GET /api/v1/openapi.json` | Public OpenAPI 3.1 document for the JSON API |
 | `GET /api/v1/me` | Validated identity claims, or `{"authenticated":false}` |
 | `GET /api/v1/orgs` | Organisations the caller may read |
 | `GET/POST /api/v1/orgs/{org}/bindings` | List or add organisation bindings |
@@ -90,7 +91,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /` | HTML index of readable repositories |
 | `GET /r/{org}/{repo}?ref=&path=` | HTML repository page or blob view |
 
-Request bodies for creation and bindings:
+`GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Request bodies for creation and bindings:
 
 - Create repository: `{"name":"widget","visibility":"private","default_branch":"main"}` (`visibility` and `default_branch` optional; default branch defaults to `main` and is stored as `refs/heads/main`).
 - Patch repository: `{"name":"new-name","default_branch":"main"}` (both optional).
@@ -122,6 +123,32 @@ The `grit` binary provides server and client commands:
 - API client commands: `whoami`, `repo`, `bindings`, `refs`, `commits`, `tree`, `blob` and `diff`.
 
 Tokens are stored in a protected file with mode `0600`. The location is `$GRIT_TOKEN_STORE` when set, otherwise `$XDG_CONFIG_HOME/grit/tokens.json`, otherwise `$HOME/.config/grit/tokens.json`. This is a minimal protected file store, not an OS keychain yet.
+
+## Example authentication
+
+The files under `/tmp/grit-dev` are only for the local fake-OIDC stack. Production does not distribute token files or helpers. Each user authenticates directly with ZITADEL:
+
+```bash
+grit login --issuer https://zitadel.shine.town \
+  --client-id 405366890651715540 \
+  --audience 405366890651715540 \
+  --scope 'org:read org:manage repo:create repo:manage repo:read repo:write repo:maintain'
+```
+
+Use `--device` on headless machines; interactive login uses loopback port `18090`. Then configure Git:
+
+```bash
+git config --global credential.https://grit.shine.town.helper '!grit git-credential'
+```
+
+Create a repository and clone it:
+
+```bash
+grit repo create --org shine.town --name demo --visibility public
+git clone https://grit.shine.town/shine.town/demo.git
+```
+
+ZITADEL does not emit custom OAuth scopes in its JWT access tokens, so Grit maps ZITADEL project roles in the access token to token capabilities. The CLI translates `--scope repo:read` into the matching ZITADEL role scope, preserving the downscoped-token behavior.
 
 ## Bootstrap JSON
 
