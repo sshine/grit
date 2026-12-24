@@ -144,8 +144,8 @@ git config --global credential.https://grit.shine.town.helper '!grit git-credent
 Create a repository and clone it:
 
 ```bash
-grit repo create --org shine.town --name demo --visibility public
-git clone https://grit.shine.town/shine.town/demo.git
+grit repo create --org grit --name demo --visibility public
+git clone https://grit.shine.town/grit/demo.git
 ```
 
 ZITADEL does not emit custom OAuth scopes in its JWT access tokens, so Grit maps ZITADEL project roles in the access token to token capabilities. The CLI translates `--scope repo:read` into the matching ZITADEL role scope, preserving the downscoped-token behavior.
