@@ -193,7 +193,7 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 - `just fmt`, `just lint` and `just check` format, run Clippy and run the format/lint/test sequence.
 - `just helm-lint` / `helm lint charts/grit` checks the chart.
 - `nix build .#grit-image` builds the OCI image archive with `pkgs.dockerTools`, suitable for loading into rootless Podman and pushing to a registry.
-- Registry publishing uses the zot registry at `cr.shine.town`. Sign in at `https://cr.shine.town` with ZITADEL, create an API key, and store it in the system keyring with `just zot-seed` (`secretspec set ZOT_API_KEY --provider keyring`). `just zot-auth` logs skopeo in using that key, and `just push` builds the image and pushes it to `cr.shine.town/sshine/grit`.
+- Registry publishing uses the zot registry at `cr.shine.town`. Sign in at `https://cr.shine.town` with ZITADEL, create an API key, and store it in the system keyring with `just zot-seed` (`secretspec set ZOT_API_KEY --provider keyring`). `just zot-auth` logs skopeo in using that key, and `just push [tag]` builds the image and pushes `:latest`, the optional version tag, and the short git sha to `cr.shine.town/sshine/grit`. The Kubernetes deployment tracks `:latest` with Keel force + match-tag, so no semantic version tag is required.
 - `just flake-check` / `nix flake check` evaluates the flake.
 
 ## Known limits

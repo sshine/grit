@@ -67,11 +67,23 @@ zot-auth user="simon@simonshine.dk":
       | skopeo login cr.shine.town --username "{{user}}" --password-stdin
 
 # Build grit's image and push it to cr.shine.town.
+# The deployment tracks :latest, which Keel watches by digest; the optional
+# version tag and short git sha are pushed alongside it for pinning.
 [group('registry')]
-push tag="0.1.3": zot-auth
+push tag="": zot-auth
     #!/usr/bin/env bash
     set -euo pipefail
     nix build .#grit-image
-    skopeo copy --insecure-policy \
-      docker-archive:result \
-      "docker://cr.shine.town/sshine/grit:{{tag}}"
+    tags=(latest)
+    if [ -n "{{tag}}" ]; then
+      tags+=("{{tag}}")
+    fi
+    if sha=$(git rev-parse --short HEAD 2>/dev/null); then
+      tags+=("$sha")
+    fi
+    for t in "${tags[@]}"; do
+      echo "pushing cr.shine.town/sshine/grit:$t"
+      skopeo copy --insecure-policy \
+        docker-archive:result \
+        "docker://cr.shine.town/sshine/grit:$t"
+    done
