@@ -1,0 +1,14 @@
+apiVersion: v2
+name: grit
+description: OIDC-first Git forge with Enroute storage and ZITADEL access tokens
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - git
+  - forge
+  - oidc
+  - enroute
+  - zitadel
+maintainers:
+  - name: sshine

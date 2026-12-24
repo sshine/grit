@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "grit.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: grit
+  {{- with .Values.grit.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.grit.service.port }}
+      targetPort: {{ .Values.grit.port }}
+      protocol: TCP
+  selector:
+    {{- include "grit.gritSelectorLabels" . | nindent 4 }}

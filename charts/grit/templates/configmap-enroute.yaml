@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "grit.fullname" . }}-enroute
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+data:
+  enroute.toml: |
+    [bucket]
+    uri = {{ required "enroute.bucketUri is required" .Values.enroute.bucketUri | quote }}
+
+    [node]
+    role = "both"
+    data_dir = "/var/lib/enroute"
+    internal_listen = {{ .Values.enroute.internalListen | quote }}
+
+    [listen]
+    git = {{ printf "0.0.0.0:%v" .Values.enroute.gitPort | quote }}
+    api = {{ printf "0.0.0.0:%v" .Values.enroute.apiPort | quote }}
+
+    [hooks]
+    enabled = ["authorize", "visible_refs", "pre_receive", "post_receive"]
+    endpoint_url = {{ include "grit.hookEndpointUrl" . | quote }}
+    signing_key = "${ENROUTE_HOOK_SIGNING_KEY}"
+
+    [git]
+    create_on_push = false

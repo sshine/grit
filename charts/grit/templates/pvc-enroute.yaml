@@ -1,0 +1,23 @@
+{{- if not .Values.enroute.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "grit.enrouteClaimName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: enroute
+  {{- with .Values.enroute.persistence.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.enroute.persistence.accessModes | nindent 4 }}
+  {{- with .Values.enroute.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.enroute.persistence.size }}
+{{- end }}

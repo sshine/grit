@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "grit.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+data:
+  bootstrap.json: {{ .Values.bootstrap | toJson | quote }}

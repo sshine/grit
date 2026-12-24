@@ -1,0 +1,23 @@
+{{- if not .Values.grit.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "grit.gritClaimName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: grit
+  {{- with .Values.grit.persistence.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.grit.persistence.accessModes | nindent 4 }}
+  {{- with .Values.grit.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.grit.persistence.size }}
+{{- end }}

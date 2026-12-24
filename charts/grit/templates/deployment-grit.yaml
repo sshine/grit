@@ -1,0 +1,147 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "grit.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: grit
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.grit.replicaCount }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  strategy:
+    # SQLite on a ReadWriteOnce volume has one writer.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "grit.gritSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "grit.gritSelectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-bootstrap.yaml") . | sha256sum }}
+        {{- if .Values.hookKeys.create }}
+        checksum/hook-keys: {{ include (print $.Template.BasePath "/secret-hook-keys.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "grit.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.grit.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.grit.podSecurityContext | nindent 8 }}
+      containers:
+        - name: grit
+          image: {{ include "grit.image" . }}
+          imagePullPolicy: {{ .Values.grit.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.grit.port }}
+              protocol: TCP
+          env:
+            - name: GRIT_BIND
+              value: {{ printf "0.0.0.0:%v" .Values.grit.port | quote }}
+            - name: GRIT_DATABASE
+              value: {{ .Values.grit.databasePath | quote }}
+            - name: GRIT_PUBLIC_URL
+              value: {{ required "grit.publicUrl is required" .Values.grit.publicUrl | quote }}
+            - name: GRIT_HOOK_ENDPOINT_URL
+              value: {{ include "grit.hookEndpointUrl" . | quote }}
+            - name: GRIT_HOOK_SIGNING_KEYS
+              value: /etc/grit/hook-public-key.pem
+            - name: GRIT_OIDC_ISSUER
+              value: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}
+            - name: GRIT_OIDC_AUDIENCE
+              value: {{ required "oidc.audience is required" .Values.oidc.audience | quote }}
+            {{- with .Values.oidc.jwksUrl }}
+            - name: GRIT_OIDC_JWKS_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: GRIT_OIDC_ROLES_CLAIM
+              value: {{ .Values.oidc.rolesClaim | quote }}
+            - name: GRIT_OIDC_GROUPS_CLAIM
+              value: {{ .Values.oidc.groupsClaim | quote }}
+            - name: GRIT_ENROUTE_URL
+              value: {{ include "grit.enrouteUrl" . | quote }}
+            - name: GRIT_BOOTSTRAP
+              value: /etc/grit/bootstrap.json
+            - name: GRIT_LOG
+              value: {{ .Values.grit.logLevel | quote }}
+            {{- with .Values.grit.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.grit.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.grit.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.grit.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.grit.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.grit.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/grit
+            - name: config
+              mountPath: /etc/grit
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.grit.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "grit.gritClaimName" . }}
+        - name: config
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: {{ include "grit.fullname" . }}-bootstrap
+                  items:
+                    - key: bootstrap.json
+                      path: bootstrap.json
+              - secret:
+                  name: {{ include "grit.hookKeysSecretName" . }}
+                  items:
+                    - key: public-key.pem
+                      path: hook-public-key.pem
+        - name: tmp
+          emptyDir: {}
+        {{- with .Values.grit.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

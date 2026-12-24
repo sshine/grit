@@ -1,0 +1,130 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "grit.fullname" . }}-enroute
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: enroute
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.enroute.replicaCount }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  strategy:
+    # Single-node role=both keeps its ledger on one ReadWriteOnce volume.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "grit.enrouteSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "grit.enrouteSelectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-enroute.yaml") . | sha256sum }}
+        {{- if .Values.hookKeys.create }}
+        checksum/hook-keys: {{ include (print $.Template.BasePath "/secret-hook-keys.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "grit.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.enroute.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.enroute.podSecurityContext | nindent 8 }}
+      containers:
+        - name: enroute
+          image: {{ include "grit.enrouteImage" . }}
+          imagePullPolicy: {{ .Values.enroute.image.pullPolicy }}
+          args:
+            - --config
+            - file:///etc/enroute/enroute.toml
+          ports:
+            - name: git
+              containerPort: {{ .Values.enroute.gitPort }}
+              protocol: TCP
+            - name: api
+              containerPort: {{ .Values.enroute.apiPort }}
+              protocol: TCP
+          env:
+            - name: ENROUTE_HOOK_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "grit.hookKeysSecretName" . }}
+                  key: signing-key.pem
+            {{- with .Values.enroute.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.enroute.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.enroute.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.enroute.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.enroute.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.enroute.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/enroute
+            - name: config
+              mountPath: /etc/enroute
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.enroute.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "grit.enrouteClaimName" . }}
+        - name: config
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: {{ include "grit.fullname" . }}-enroute
+                  items:
+                    - key: enroute.toml
+                      path: enroute.toml
+              - secret:
+                  name: {{ include "grit.hookKeysSecretName" . }}
+                  items:
+                    - key: signing-key.pem
+                      path: signing-key.pem
+        - name: tmp
+          emptyDir: {}
+        {{- with .Values.enroute.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

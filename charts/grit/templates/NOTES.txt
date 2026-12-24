@@ -1,0 +1,38 @@
+Grit is deployed as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+1. Routes and DNS
+   - Point {{ .Values.grit.publicUrl }} at the gateway and route it to Service
+     {{ include "grit.fullname" . }} on port {{ .Values.grit.service.port }}.
+   - Point your Git hostname at the gateway and route it to Service
+     enroute-git on port {{ .Values.enroute.gitPort }}.
+   - Set httpRoute.enabled=true with parentRefs and hostnames to let this chart
+     create the Git-listener HTTPRoute itself.
+   - Keep Service enroute-api private; it is the gRPC endpoint grit calls.
+
+2. Hook signing keys
+   The Secret {{ include "grit.hookKeysSecretName" . }} must contain:
+     signing-key.pem  Ed25519 private key (enroute pod only)
+     public-key.pem   matching public key (grit pod only)
+   Create it from an existing key pair:
+     openssl genpkey -algorithm ED25519 -out signing-key.pem
+     openssl pkey -in signing-key.pem -pubout -out public-key.pem
+     kubectl -n {{ .Release.Namespace }} create secret generic {{ include "grit.hookKeysSecretName" . }} \
+       --from-file=signing-key.pem --from-file=public-key.pem
+   Or set hookKeys.create=true with hookKeys.signingKeyPem and
+   hookKeys.publicKeyPem.
+
+3. ZITADEL
+   - Configure the OIDC application/audience {{ .Values.oidc.audience }} at
+     issuer {{ .Values.oidc.issuer }}.
+   - Ensure access tokens carry the configured roles/groups claims
+     ({{ .Values.oidc.rolesClaim }}, {{ .Values.oidc.groupsClaim }}) and audience.
+   - Adjust bootstrap.orgs / bootstrap.bindings for the initial policy.
+
+4. Client login and Git credentials
+   - Run `grit login` to obtain a ZITADEL token.
+   - Configure `grit git-credential` as the Git credential helper for
+     {{ .Values.grit.publicUrl }}.
+
+Enroute currently runs as a single node with role=both and a local bucket on
+its PVC. For production, point enroute.bucketUri at an object store and provide
+credentials through enroute.extraEnv or enroute.extraEnvFrom.

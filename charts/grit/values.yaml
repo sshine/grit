@@ -1,0 +1,202 @@
+# Grit runs two workloads in one namespace:
+#
+#   grit     — API, HTML and signed Enroute hook endpoint on 8081
+#   enroute  — Git smart HTTP on 8080 and a private gRPC API on 50051
+#
+# DNS, gateway HTTPRoutes, ZITADEL clients and secret distribution belong to
+# the cluster configuration beside this release.
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+serviceAccount:
+  # Both Deployments share this account. Neither workload calls the Kubernetes
+  # API, so the token is not mounted.
+  create: true
+  name: ""
+  annotations: {}
+automountServiceAccountToken: false
+
+commonLabels: {}
+deploymentAnnotations: {}
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+revisionHistoryLimit: 10
+
+oidc:
+  # ZITADEL issuer whose access tokens Grit validates.
+  issuer: https://zitadel.example.com
+  # Audience claim the tokens must carry (the ZITADEL project/application).
+  audience: grit
+  # Optional explicit JWKS endpoint; empty discovers it from the issuer.
+  jwksUrl: ""
+  rolesClaim: roles
+  groupsClaim: groups
+
+# Written to /etc/grit/bootstrap.json as JSON and read by GRIT_BOOTSTRAP.
+bootstrap:
+  orgs:
+    - acme
+  bindings: []
+
+hookKeys:
+  # Secret holding:
+  #   signing-key.pem  Ed25519 private key, mounted only in the enroute pod
+  #   public-key.pem   matching public key, mounted only in the grit pod
+  # When empty, the generated Secret is named <fullname>-hook-keys.
+  existingSecret: ""
+  # Create the Secret from the PEM values below. Do not commit real keys.
+  create: false
+  signingKeyPem: ""
+  publicKeyPem: ""
+
+grit:
+  image:
+    repository: git.shine.town/sshine/grit
+    # Empty means the chart's appVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+  # One replica: SQLite lives on a ReadWriteOnce volume.
+  replicaCount: 1
+  port: 8081
+  publicUrl: https://grit.example.com
+  # Empty derives in-cluster Service URLs from the release namespace.
+  hookEndpointUrl: ""
+  enrouteUrl: ""
+  databasePath: /var/lib/grit/grit.db
+  logLevel: info
+  service:
+    port: 80
+    annotations: {}
+  persistence:
+    # Use an existing claim instead of creating one for SQLite.
+    existingClaim: ""
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 1Gi
+    annotations: {}
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    fsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    periodSeconds: 30
+    failureThreshold: 3
+  readinessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 2
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  terminationGracePeriodSeconds: 30
+  # Extra container env entries for the grit container.
+  env: []
+  # Extra container envFrom entries for the grit container.
+  envFrom: []
+  extraVolumeMounts: []
+  extraVolumes: []
+
+enroute:
+  image:
+    repository: ghcr.io/enroute-sh/enroute
+    tag: "0.4.2"
+    pullPolicy: IfNotPresent
+  # Single-node role=both. For production, use a replicated deployment and an
+  # object-store bucket URI rather than the local file bucket below.
+  replicaCount: 1
+  gitPort: 8080
+  apiPort: 50051
+  internalListen: 0.0.0.0:7400
+  # Default local bucket on the data PVC. For production use an object-store
+  # URI and provide credentials via extraEnv / extraEnvFrom.
+  bucketUri: file:///var/lib/enroute/bucket
+  # Standard container env entries, e.g. bucket credentials from a Secret:
+  #   - name: AWS_ACCESS_KEY_ID
+  #     valueFrom:
+  #       secretKeyRef: { name: enroute-bucket, key: access-key-id }
+  extraEnv: []
+  # Container envFrom entries, e.g.:
+  #   - secretRef: { name: enroute-bucket }
+  extraEnvFrom: []
+  persistence:
+    existingClaim: ""
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 10Gi
+    annotations: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  livenessProbe:
+    tcpSocket:
+      port: git
+    initialDelaySeconds: 5
+    periodSeconds: 30
+    failureThreshold: 3
+  readinessProbe:
+    tcpSocket:
+      port: git
+    initialDelaySeconds: 2
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  terminationGracePeriodSeconds: 30
+  extraVolumeMounts: []
+  extraVolumes: []
+
+# Optional Gateway API v1 route for the Git smart-HTTP listener. The route for
+# Grit's HTTP surface is normally declared by cluster configuration beside it.
+httpRoute:
+  enabled: false
+  annotations: {}
+  # Required when enabled, e.g.:
+  #   - name: main
+  #     namespace: gateway
+  #     sectionName: https
+  parentRefs: []
+  # Required when enabled, e.g. [git.example.com]
+  hostnames: []
