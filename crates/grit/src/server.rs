@@ -1,15 +1,21 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use aide::OperationOutput;
+use aide::axum::ApiRouter;
+use aide::axum::routing::{delete_with, get_with, put_with};
+use aide::openapi::{Info, OpenApi, SecurityScheme, Tag};
+use aide::transform::TransformOperation;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, TokenVerifier};
@@ -62,47 +68,150 @@ impl AppState {
     }
 
     pub fn router(self) -> Router {
-        Router::new()
-            .route("/healthz", get(healthz))
-            .route("/api/v1/me", get(me))
-            .route("/api/v1/orgs", get(list_orgs))
-            .route(
+        let mut api = ApiDoc::openapi();
+        let app = ApiRouter::new()
+            .api_route("/healthz", get_with(healthz, doc_healthz))
+            .api_route("/api/v1/openapi.json", get_with(openapi_json, doc_openapi))
+            .api_route("/api/v1/me", get_with(me, doc_me))
+            .api_route("/api/v1/orgs", get_with(list_orgs, doc_list_orgs))
+            .api_route(
                 "/api/v1/orgs/{org}/bindings",
-                get(list_org_bindings).post(add_org_binding),
+                get_with(list_org_bindings, doc_list_org_bindings)
+                    .post_with(add_org_binding, doc_add_org_binding),
             )
-            .route(
+            .api_route(
                 "/api/v1/orgs/{org}/bindings/{id}",
-                delete(delete_org_binding),
+                delete_with(delete_org_binding, doc_delete_org_binding),
             )
-            .route(
+            .api_route(
                 "/api/v1/orgs/{org}/repos",
-                get(list_repos).post(create_repo),
+                get_with(list_repos, doc_list_repos).post_with(create_repo, doc_create_repo),
             )
-            .route(
+            .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}",
-                get(get_repo).patch(patch_repo).delete(delete_repo),
+                get_with(get_repo, doc_get_repo)
+                    .patch_with(patch_repo, doc_patch_repo)
+                    .delete_with(delete_repo, doc_delete_repo),
             )
-            .route(
+            .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/visibility",
-                put(set_visibility),
+                put_with(set_visibility, doc_set_visibility),
             )
-            .route(
+            .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/bindings",
-                get(list_repo_bindings).post(add_repo_binding),
+                get_with(list_repo_bindings, doc_list_repo_bindings)
+                    .post_with(add_repo_binding, doc_add_repo_binding),
             )
-            .route(
+            .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/bindings/{id}",
-                delete(delete_repo_binding),
+                delete_with(delete_repo_binding, doc_delete_repo_binding),
             )
-            .route("/api/v1/orgs/{org}/repos/{repo}/refs", get(list_refs))
-            .route("/api/v1/orgs/{org}/repos/{repo}/commits", get(list_commits))
-            .route("/api/v1/orgs/{org}/repos/{repo}/tree", get(list_tree))
-            .route("/api/v1/orgs/{org}/repos/{repo}/blob", get(get_blob))
-            .route("/api/v1/orgs/{org}/repos/{repo}/diff", get(get_diff))
-            .route(HOOK_PATH, post(enroute_hook))
-            .route("/", get(crate::html::landing))
-            .route("/r/{org}/{repo}", get(crate::html::repo_page))
-            .with_state(self)
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/refs",
+                get_with(list_refs, doc_list_refs),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/commits",
+                get_with(list_commits, doc_list_commits),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/tree",
+                get_with(list_tree, doc_list_tree),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/blob",
+                get_with(get_blob, doc_get_blob),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/diff",
+                get_with(get_diff, doc_get_diff),
+            )
+            .route(HOOK_PATH, axum::routing::post(enroute_hook))
+            .route("/", axum::routing::get(crate::html::landing))
+            .route(
+                "/r/{org}/{repo}",
+                axum::routing::get(crate::html::repo_page),
+            );
+        let router = app.finish_api_with(&mut api, |api| {
+            api.security_scheme(
+                "bearerAuth",
+                SecurityScheme::Http {
+                    scheme: "bearer".to_string(),
+                    bearer_format: Some("JWT".to_string()),
+                    description: Some(
+                        "OIDC access token issued by ZITADEL. API clients send \
+                         `Authorization: Bearer <token>`; Git clients send the same token \
+                         as the Basic auth password."
+                            .to_string(),
+                    ),
+                    extensions: Default::default(),
+                },
+            )
+        });
+        let spec = Arc::new(api);
+        router.layer(Extension(spec)).with_state(self)
+    }
+}
+
+/// OpenAPI metadata for the public grit API.
+pub struct ApiDoc;
+
+impl ApiDoc {
+    pub fn openapi() -> OpenApi {
+        OpenApi {
+            openapi: Cow::Borrowed("3.1.0"),
+            info: Info {
+                title: "grit".to_string(),
+                summary: Some("OIDC-first Git forge API".to_string()),
+                description: Some(
+                    "Organisation, repository, binding and content API for grit. \
+                     Authentication uses OIDC access tokens validated against ZITADEL; \
+                     public reads may be anonymous. Internal Enroute hooks and HTML routes \
+                     are not part of this document."
+                        .to_string(),
+                ),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                ..Info::default()
+            },
+            tags: vec![
+                Tag {
+                    name: "health".to_string(),
+                    description: Some("Service liveness.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
+                    name: "identity".to_string(),
+                    description: Some("Validated caller identity.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
+                    name: "orgs".to_string(),
+                    description: Some("Readable organisations.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
+                    name: "repositories".to_string(),
+                    description: Some("Repository registry and visibility.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
+                    name: "bindings".to_string(),
+                    description: Some("Organisation and repository RBAC bindings.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
+                    name: "contents".to_string(),
+                    description: Some("Refs, commits, trees, blobs and diffs.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
+                    name: "meta".to_string(),
+                    description: Some("API documentation.".to_string()),
+                    ..Tag::default()
+                },
+            ],
+            ..OpenApi::default()
+        }
     }
 }
 
@@ -189,9 +298,22 @@ impl IntoResponse for ApiError {
         {
             headers.insert(header::WWW_AUTHENTICATE, value);
         }
-        let body = Json(json!({ "error": self.message }));
+        let body = Json(ErrorResponse {
+            error: self.message,
+        });
         (self.status, headers, body).into_response()
     }
+}
+
+impl OperationOutput for ApiError {
+    type Inner = ErrorResponse;
+}
+
+/// Error envelope returned by JSON API errors.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ErrorResponse {
+    /// Human-readable error message.
+    pub error: String,
 }
 
 impl From<StoreError> for ApiError {
@@ -363,28 +485,84 @@ fn require_allowed(
         .map_err(|error| map_access_error(error, identity.anonymous))
 }
 
-async fn healthz() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+/// Liveness status.
+#[derive(Debug, Serialize, JsonSchema)]
+struct HealthResponse {
+    /// Always `ok` when the service is running.
+    status: String,
 }
 
-async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+enum MeResponse {
+    Anonymous(AnonymousMe),
+    Authenticated(Box<AuthenticatedMe>),
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct AnonymousMe {
+    /// Always `false` for a request without credentials.
+    authenticated: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct AuthenticatedMe {
+    /// Always `true` for a validated token.
+    authenticated: bool,
+    /// Validated subject claim.
+    subject: String,
+    /// Token issuer.
+    issuer: String,
+    /// Organisation claim, if present.
+    org: Option<String>,
+    /// Group claims.
+    groups: Vec<String>,
+    /// Role claims.
+    roles: Vec<String>,
+    /// Scopes granted to the token.
+    scopes: Vec<String>,
+    /// OAuth client identifier, if present.
+    client_id: Option<String>,
+    /// Token identifier, if present.
+    jti: Option<String>,
+    /// Delegator subject from the `act` claim, if present.
+    delegator: Option<String>,
+    /// Token expiry as Unix seconds, if present.
+    expires_at: Option<u64>,
+}
+
+async fn healthz() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_string(),
+    })
+}
+
+async fn me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<MeResponse>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
     if identity.anonymous {
-        return Ok(Json(json!({ "authenticated": false })));
+        return Ok(Json(MeResponse::Anonymous(AnonymousMe {
+            authenticated: false,
+        })));
     }
-    Ok(Json(json!({
-        "authenticated": true,
-        "subject": identity.subject,
-        "issuer": identity.issuer,
-        "org": identity.org,
-        "groups": identity.groups,
-        "roles": identity.roles,
-        "scopes": identity.scopes,
-        "client_id": identity.client_id,
-        "jti": identity.jti,
-        "delegator": identity.delegator.as_ref().map(|delegator| delegator.sub.clone()),
-        "expires_at": identity.expires_at,
-    })))
+    Ok(Json(MeResponse::Authenticated(Box::new(AuthenticatedMe {
+        authenticated: true,
+        subject: identity.subject,
+        issuer: identity.issuer,
+        org: identity.org,
+        groups: identity.groups,
+        roles: identity.roles,
+        scopes: identity.scopes,
+        client_id: identity.client_id,
+        jti: identity.jti,
+        delegator: identity
+            .delegator
+            .as_ref()
+            .map(|delegator| delegator.sub.clone()),
+        expires_at: identity.expires_at,
+    }))))
 }
 
 async fn list_orgs(
@@ -442,11 +620,47 @@ async fn find_repo(state: &AppState, org: &OrgRecord, name: &str) -> Result<Repo
         .ok_or_else(|| ApiError::not_found(format!("repository `{}/{}` not found", org.name, name)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+struct OrgPath {
+    /// Organisation name.
+    org: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RepoPath {
+    /// Organisation name.
+    org: String,
+    /// Repository name.
+    repo: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct OrgBindingPath {
+    /// Organisation name.
+    org: String,
+    /// Binding identifier.
+    id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RepoBindingPath {
+    /// Organisation name.
+    org: String,
+    /// Repository name.
+    repo: String,
+    /// Binding identifier.
+    id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct CreateRepoBody {
+    /// Repository name: ASCII letters, digits, `.`, `_` and `-`, up to 100 characters.
     name: String,
+    /// Initial visibility preset; defaults to `private`.
     #[serde(default)]
     visibility: Option<VisibilityPreset>,
+    /// Initial default branch; accepts a short branch name or `refs/heads/...`
+    /// and defaults to `main` (`refs/heads/main`).
     #[serde(default)]
     default_branch: Option<String>,
 }
@@ -491,7 +705,7 @@ fn normalize_branch(input: &str) -> Result<String, ApiError> {
 async fn create_repo(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(org_name): Path<String>,
+    Path(OrgPath { org: org_name }): Path<OrgPath>,
     Json(body): Json<CreateRepoBody>,
 ) -> Result<(StatusCode, Json<RepoRecord>), ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
@@ -520,7 +734,7 @@ async fn create_repo(
 async fn list_repos(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(org_name): Path<String>,
+    Path(OrgPath { org: org_name }): Path<OrgPath>,
 ) -> Result<Json<Vec<RepoRecord>>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -545,7 +759,10 @@ async fn list_repos(
 async fn get_repo(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
 ) -> Result<Json<RepoRecord>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -561,10 +778,12 @@ async fn get_repo(
     Ok(Json(repo))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct PatchRepoBody {
+    /// New repository name; omitted to keep the current name.
     #[serde(default)]
     name: Option<String>,
+    /// New default branch; accepts a short name or `refs/heads/...`.
     #[serde(default)]
     default_branch: Option<String>,
 }
@@ -572,7 +791,10 @@ struct PatchRepoBody {
 async fn patch_repo(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
     Json(body): Json<PatchRepoBody>,
 ) -> Result<Json<RepoRecord>, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
@@ -624,7 +846,10 @@ async fn patch_repo(
 async fn delete_repo(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
 ) -> Result<StatusCode, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -646,15 +871,19 @@ async fn delete_repo(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct VisibilityBody {
+    /// Visibility preset to apply.
     preset: VisibilityPreset,
 }
 
 async fn set_visibility(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
     Json(body): Json<VisibilityBody>,
 ) -> Result<Json<RepoRecord>, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
@@ -672,10 +901,16 @@ async fn set_visibility(
     Ok(Json(updated))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct BindingBody {
+    /// Policy subject: `anonymous`, `authenticated`, `user:<sub>`, `group:<name>`,
+    /// `org:<name>`, `role:<name>` or `client:<id>`.
     subject: String,
+    /// Action to grant.
+    #[schemars(with = "Action")]
     action: String,
+    /// Optional ref glob pattern (`*` matches any run including `/`, `?` matches
+    /// one character); only valid for ref-scoped actions.
     #[serde(default)]
     ref_pattern: Option<String>,
 }
@@ -683,7 +918,10 @@ struct BindingBody {
 async fn list_repo_bindings(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
 ) -> Result<Json<Vec<BindingRecord>>, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -702,7 +940,10 @@ async fn list_repo_bindings(
 async fn add_repo_binding(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
     Json(body): Json<BindingBody>,
 ) -> Result<(StatusCode, Json<BindingRecord>), ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
@@ -734,7 +975,11 @@ async fn add_repo_binding(
 async fn delete_repo_binding(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name, id)): Path<(String, String, i64)>,
+    Path(RepoBindingPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+    }): Path<RepoBindingPath>,
 ) -> Result<StatusCode, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -757,7 +1002,7 @@ async fn delete_repo_binding(
 async fn list_org_bindings(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(org_name): Path<String>,
+    Path(OrgPath { org: org_name }): Path<OrgPath>,
 ) -> Result<Json<Vec<BindingRecord>>, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -768,7 +1013,7 @@ async fn list_org_bindings(
 async fn add_org_binding(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(org_name): Path<String>,
+    Path(OrgPath { org: org_name }): Path<OrgPath>,
     Json(body): Json<BindingBody>,
 ) -> Result<(StatusCode, Json<BindingRecord>), ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
@@ -792,7 +1037,7 @@ async fn add_org_binding(
 async fn delete_org_binding(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, id)): Path<(String, i64)>,
+    Path(OrgBindingPath { org: org_name, id }): Path<OrgBindingPath>,
 ) -> Result<StatusCode, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -879,38 +1124,53 @@ pub async fn authorize_read(
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct CommitsQuery {
+    /// Revision to list from: ref, branch, tag or commit; defaults to the
+    /// repository default branch.
     #[serde(rename = "ref")]
     rev: Option<String>,
+    /// Maximum commits to return; defaults to 50 and caps at 200.
     limit: Option<u32>,
+    /// Restrict commits to those touching this path.
     path: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct TreeQuery {
+    /// Revision to read: ref, branch, tag or commit; defaults to the
+    /// repository default branch.
     #[serde(rename = "ref")]
     rev: Option<String>,
+    /// Directory path within the tree; defaults to the root.
     path: Option<String>,
+    /// Maximum tree depth; defaults to 1.
     depth: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct BlobQuery {
+    /// Revision to read: ref, branch, tag or commit; defaults to the
+    /// repository default branch.
     #[serde(rename = "ref")]
     rev: Option<String>,
+    /// Path to the blob within the repository.
     path: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct DiffQuery {
+    /// Commit id to diff.
     commit: String,
 }
 
 async fn list_refs(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
 ) -> Result<Json<RefsView>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
@@ -960,7 +1220,10 @@ async fn list_refs(
 async fn list_commits(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
     Query(query): Query<CommitsQuery>,
 ) -> Result<Json<crate::enroute::CommitsView>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
@@ -985,7 +1248,10 @@ async fn list_commits(
 async fn list_tree(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
     Query(query): Query<TreeQuery>,
 ) -> Result<Json<TreeView>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
@@ -1009,7 +1275,10 @@ async fn list_tree(
 async fn get_blob(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
     Query(query): Query<BlobQuery>,
 ) -> Result<Response, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
@@ -1036,7 +1305,10 @@ async fn get_blob(
 async fn get_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((org_name, repo_name)): Path<(String, String)>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
     Query(query): Query<DiffQuery>,
 ) -> Result<Json<crate::enroute::DiffView>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
@@ -1072,6 +1344,447 @@ pub fn map_backend_error(error: BackendError) -> ApiError {
         }
         BackendError::Rpc(message) => ApiError::bad_gateway(message),
     }
+}
+
+fn response<'a, const N: u16, R>(
+    op: TransformOperation<'a>,
+    description: &'static str,
+) -> TransformOperation<'a>
+where
+    R: OperationOutput,
+{
+    op.response_with::<N, R, _>(move |res| res.description(description))
+}
+
+fn required_auth(op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op.security_requirement("bearerAuth")
+}
+
+fn optional_auth(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op.security_requirement("bearerAuth");
+    op.inner_mut().security.insert(0, Default::default());
+    op
+}
+
+fn error<'a, const N: u16>(
+    op: TransformOperation<'a>,
+    description: &'static str,
+) -> TransformOperation<'a> {
+    response::<N, Json<ErrorResponse>>(op, description)
+}
+
+fn blob_response(op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op.response_with::<200, Bytes, _>(|res| {
+        let mut res = res.description(
+            "Raw blob bytes up to 8 MiB. UTF-8 text without NUL bytes is served as \
+             `text/plain; charset=utf-8`; other content is `application/octet-stream`.",
+        );
+        res.inner()
+            .content
+            .insert("text/plain; charset=utf-8".to_string(), Default::default());
+        res
+    })
+}
+
+fn doc_healthz(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getHealth")
+        .tag("health")
+        .summary("Liveness check")
+        .description("Return `{\"status\":\"ok\"}` when the service is running. Public.");
+    response::<200, Json<HealthResponse>>(op, "Service is alive.")
+}
+
+fn doc_openapi(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getOpenApiDocument")
+        .tag("meta")
+        .summary("Public OpenAPI document")
+        .description(
+            "Return the generated OpenAPI 3.1 document for the public JSON API. \
+             Public metadata; internal Enroute hooks and HTML routes are excluded.",
+        );
+    response::<200, Json<OpenApiDocument>>(op, "OpenAPI 3.1 document.")
+}
+
+fn doc_me(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getMe")
+        .tag("identity")
+        .summary("Current caller identity")
+        .description(
+            "Validate an OIDC access token (as a Bearer header or Git Basic password) \
+             and return the caller's claims. Without credentials the response is \
+             `{\"authenticated\":false}`.",
+        );
+    op = optional_auth(op);
+    op = response::<200, Json<MeResponse>>(op, "Validated caller identity.");
+    error::<401>(op, "Malformed or invalid access token.")
+}
+
+fn doc_list_orgs(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listOrgs")
+        .tag("orgs")
+        .summary("List readable organisations")
+        .description(
+            "List organisations where the caller has `org:read` or read access to at \
+             least one repository.",
+        );
+    op = optional_auth(op);
+    op = response::<200, Json<Vec<OrgRecord>>>(op, "Organisations the caller may read.");
+    op = error::<401>(op, "Malformed or invalid access token.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_list_org_bindings(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listOrgBindings")
+        .tag("bindings")
+        .summary("List organisation bindings")
+        .description("List organisation-wide bindings. Requires `org:manage`.");
+    op = required_auth(op);
+    op = response::<200, Json<Vec<BindingRecord>>>(op, "Organisation bindings.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `org:manage` or a sufficient token scope.");
+    op = error::<404>(op, "Organisation not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_add_org_binding(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("addOrgBinding")
+        .tag("bindings")
+        .summary("Add organisation binding")
+        .description(
+            "Add a manual organisation-wide binding. Requires `org:manage`. \
+             A ref pattern is only valid for ref-scoped actions.",
+        );
+    op = required_auth(op);
+    op = response::<201, Json<BindingRecord>>(op, "Binding created.");
+    op = error::<400>(op, "Invalid action, subject or ref pattern.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `org:manage` or a sufficient token scope.");
+    op = error::<404>(op, "Organisation not found.");
+    op = error::<409>(op, "An identical binding already exists.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_delete_org_binding(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("deleteOrgBinding")
+        .tag("bindings")
+        .summary("Delete organisation binding")
+        .description("Delete an organisation-wide binding. Requires `org:manage`.");
+    op = required_auth(op);
+    op = response::<204, ()>(op, "Binding deleted.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `org:manage` or a sufficient token scope.");
+    op = error::<404>(op, "Organisation or binding not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_list_repos(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listRepos")
+        .tag("repositories")
+        .summary("List readable repositories")
+        .description("List repositories in an organisation that the caller may read.");
+    op = optional_auth(op);
+    op = response::<200, Json<Vec<RepoRecord>>>(op, "Repositories the caller may read.");
+    op = error::<401>(op, "Malformed or invalid access token.");
+    op = error::<404>(op, "Organisation not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_create_repo(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("createRepo")
+        .tag("repositories")
+        .summary("Create repository")
+        .description(
+            "Create a repository registry entry and its Enroute storage. \
+             Requires `repo:create`.",
+        );
+    op = required_auth(op);
+    op = response::<201, Json<RepoRecord>>(op, "Repository created.");
+    op = error::<400>(op, "Invalid repository name or default branch.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:create` or a sufficient token scope.",
+    );
+    op = error::<404>(op, "Organisation not found.");
+    op = error::<409>(op, "Repository already exists in the organisation.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_get_repo(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getRepo")
+        .tag("repositories")
+        .summary("Get repository")
+        .description("Return one repository registry record if the caller may read it.");
+    op = optional_auth(op);
+    op = response::<200, Json<RepoRecord>>(op, "Repository record.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for a private repository.",
+    );
+    op = error::<403>(op, "Authenticated caller lacks `contents:read`.");
+    op = error::<404>(op, "Organisation or repository not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_patch_repo(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("patchRepo")
+        .tag("repositories")
+        .summary("Update repository")
+        .description(
+            "Rename the repository and/or set its default branch. Requires `repo:manage`.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<RepoRecord>>(op, "Updated repository record.");
+    op = error::<400>(op, "Invalid repository name or default branch.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:manage` or a sufficient token scope.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<409>(op, "Target repository name already exists.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_delete_repo(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("deleteRepo")
+        .tag("repositories")
+        .summary("Delete repository")
+        .description(
+            "Delete the Enroute storage and registry entry for a repository. \
+             Requires `repo:manage`.",
+        );
+    op = required_auth(op);
+    op = response::<204, ()>(op, "Repository deleted.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:manage` or a sufficient token scope.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_set_visibility(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("setRepoVisibility")
+        .tag("repositories")
+        .summary("Set repository visibility preset")
+        .description(
+            "Change the visibility preset and replace only bindings created by the \
+             previous preset. Requires `repo:manage`.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<RepoRecord>>(op, "Updated repository record.");
+    op = error::<400>(op, "Invalid visibility preset.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:manage` or a sufficient token scope.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_list_repo_bindings(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listRepoBindings")
+        .tag("bindings")
+        .summary("List repository bindings")
+        .description(
+            "List repository bindings, including inherited organisation bindings. \
+             Requires `repo:manage`.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<Vec<BindingRecord>>>(op, "Repository bindings.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:manage` or a sufficient token scope.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_add_repo_binding(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("addRepoBinding")
+        .tag("bindings")
+        .summary("Add repository binding")
+        .description(
+            "Add a manual binding scoped to a repository. Requires `repo:manage`. \
+             A ref pattern is only valid for ref-scoped actions.",
+        );
+    op = required_auth(op);
+    op = response::<201, Json<BindingRecord>>(op, "Binding created.");
+    op = error::<400>(op, "Invalid action, subject or ref pattern.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:manage` or a sufficient token scope.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<409>(op, "An identical binding already exists.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_delete_repo_binding(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("deleteRepoBinding")
+        .tag("bindings")
+        .summary("Delete repository binding")
+        .description("Delete a binding scoped to a repository. Requires `repo:manage`.");
+    op = required_auth(op);
+    op = response::<204, ()>(op, "Binding deleted.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:manage` or a sufficient token scope.",
+    );
+    op = error::<404>(op, "Organisation, repository or binding not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_list_refs(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listRefs")
+        .tag("contents")
+        .summary("List visible refs")
+        .description(
+            "List refs filtered through the policy bindings and ref patterns. \
+             `default_branch` is empty when the caller cannot read it.",
+        );
+    op = optional_auth(op);
+    op = response::<200, Json<RefsView>>(op, "Visible refs and effective default branch.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for this repository.",
+    );
+    op = error::<403>(op, "Authenticated caller lacks `contents:read`.");
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_list_commits(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listCommits")
+        .tag("contents")
+        .summary("List commits")
+        .description(
+            "List commits reachable from a revision, optionally filtered by path. \
+             `limit` defaults to 50 and caps at 200.",
+        );
+    op = optional_auth(op);
+    op = response::<200, Json<crate::enroute::CommitsView>>(op, "Commits and page token.");
+    op = error::<400>(op, "Invalid revision or path.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for this repository.",
+    );
+    op = error::<403>(
+        op,
+        "Authenticated caller lacks `contents:read` for the revision.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_list_tree(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listTree")
+        .tag("contents")
+        .summary("List tree entries")
+        .description("List tree entries at a revision and path. `depth` defaults to 1.");
+    op = optional_auth(op);
+    op = response::<200, Json<TreeView>>(op, "Tree entries and page token.");
+    op = error::<400>(op, "Invalid revision or path.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for this repository.",
+    );
+    op = error::<403>(
+        op,
+        "Authenticated caller lacks `contents:read` for the revision.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_get_blob(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getBlob")
+        .tag("contents")
+        .summary("Read blob")
+        .description("Read raw blob bytes up to 8 MiB.");
+    op = optional_auth(op);
+    op = blob_response(op);
+    op = error::<400>(op, "Invalid revision or path.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for this repository.",
+    );
+    op = error::<403>(
+        op,
+        "Authenticated caller lacks `contents:read` for the revision.",
+    );
+    op = error::<404>(op, "Organisation, repository or blob not found.");
+    op = error::<413>(op, "Blob exceeds the 8 MiB API limit.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_get_diff(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getDiff")
+        .tag("contents")
+        .summary("Diff commit")
+        .description("Return file changes for a commit.");
+    op = optional_auth(op);
+    op = response::<200, Json<crate::enroute::DiffView>>(op, "File changes for the commit.");
+    op = error::<400>(op, "Invalid commit id.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for this repository.",
+    );
+    op = error::<403>(op, "Authenticated caller lacks `contents:read`.");
+    op = error::<404>(op, "Organisation, repository or commit not found.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+/// Shape of the generated OpenAPI document.
+#[derive(Serialize, JsonSchema)]
+struct OpenApiDocument {
+    /// OpenAPI specification version.
+    openapi: String,
+    /// API metadata.
+    info: Value,
+    /// Available paths and operations.
+    paths: Value,
+    /// Reusable schemas and security schemes.
+    components: Option<Value>,
+}
+
+async fn openapi_json(Extension(api): Extension<Arc<OpenApi>>) -> Response {
+    Json(api.as_ref()).into_response()
 }
 
 async fn enroute_hook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {

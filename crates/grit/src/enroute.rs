@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tonic::transport::{Channel, Endpoint};
 
@@ -20,20 +21,23 @@ pub enum BackendError {
     Invalid(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A Git ref and the object it points at.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RefView {
     pub name: String,
     pub object_id: String,
     pub updated_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Refs visible to the caller and the effective default branch.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RefsView {
     pub default_branch: String,
     pub refs: Vec<RefView>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Author or committer identity on a commit.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct IdentityView {
     pub name: String,
     pub email: String,
@@ -41,7 +45,8 @@ pub struct IdentityView {
     pub utc_offset_seconds: i32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A Git commit summary.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CommitView {
     pub id: String,
     pub parent_ids: Vec<String>,
@@ -52,13 +57,15 @@ pub struct CommitView {
     pub body: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A page of commits.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CommitsView {
     pub commits: Vec<CommitView>,
     pub next_page_token: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A single tree entry.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TreeEntryView {
     pub path: String,
     pub kind: String,
@@ -67,7 +74,8 @@ pub struct TreeEntryView {
     pub size: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A page of tree entries.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TreeView {
     pub entries: Vec<TreeEntryView>,
     pub truncated: bool,
@@ -81,7 +89,8 @@ pub struct BlobView {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// One path change in a commit diff.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FileChangeView {
     pub path: String,
     pub old_path: String,
@@ -96,7 +105,8 @@ pub struct FileChangeView {
     pub similarity_percent: u32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A page of file changes for a commit.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DiffView {
     pub changes: Vec<FileChangeView>,
     pub truncated: bool,

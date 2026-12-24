@@ -1,13 +1,14 @@
 use std::fmt;
 use std::str::FromStr;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// A permission in the forge's resource model.
 ///
 /// Roles and visibility presets are bundles of these actions, not separate
 /// authorization concepts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum Action {
     #[serde(rename = "org:read")]
     OrgRead,
@@ -102,12 +103,16 @@ pub fn role_actions(role: &str) -> Option<&'static [Action]> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A named visibility preset that expands into ordinary policy bindings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum VisibilityPreset {
+    /// Anyone may read the repository.
     #[serde(rename = "public")]
     Public,
+    /// Any authenticated caller may read the repository.
     #[serde(rename = "internal")]
     Internal,
+    /// Only callers with an explicit binding may read the repository.
     #[serde(rename = "private")]
     Private,
 }
@@ -254,20 +259,32 @@ impl Identity {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// An organisation registry record.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct OrgRecord {
+    /// Stable organisation identifier.
     pub id: i64,
+    /// Organisation name used in API paths.
     pub name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A repository registry record.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RepoRecord {
+    /// Stable repository identifier.
     pub id: i64,
+    /// Owning organisation identifier.
     pub org_id: i64,
+    /// Owning organisation name.
     pub org: String,
+    /// Repository name within the organisation.
     pub name: String,
+    /// Stable Enroute storage key; unchanged when the repository is renamed.
     pub storage_key: String,
+    /// Visibility preset that owns the generated `preset:*` bindings.
+    #[schemars(with = "VisibilityPreset")]
     pub visibility: String,
+    /// Full default branch ref, such as `refs/heads/main`.
     pub default_branch: String,
 }
 
@@ -277,14 +294,23 @@ impl RepoRecord {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A policy binding attached to an organisation or repository.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BindingRecord {
+    /// Stable binding identifier.
     pub id: i64,
+    /// Owning organisation identifier.
     pub org_id: i64,
+    /// Repository identifier, or `null` for an organisation-wide binding.
     pub repo_id: Option<i64>,
+    /// Policy subject in the forge's subject grammar.
     pub subject: String,
+    /// Action granted by this binding.
+    #[schemars(with = "Action")]
     pub action: String,
+    /// Optional glob pattern limiting ref-scoped actions.
     pub ref_pattern: Option<String>,
+    /// Binding origin: `manual`, `bootstrap` or `preset:*`.
     pub origin: String,
 }
 
