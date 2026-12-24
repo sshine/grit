@@ -17,7 +17,7 @@
       };
       grit-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit";
-        tag = "0.1.4";
+        tag = "0.1.5";
         contents = [
           grit
           pkgs.cacert

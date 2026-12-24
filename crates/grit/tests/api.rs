@@ -872,6 +872,43 @@ async fn me_reports_anonymous_or_token_claims() -> Result<()> {
 }
 
 #[tokio::test]
+async fn rename_org_requires_org_manage_and_moves_repository_paths() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    let _repo = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    harness
+        .store
+        .add_binding(org.id, None, "user:alice", Action::OrgManage, None, "test")?;
+
+    let forbidden = patch_json(
+        &harness.router,
+        "/api/v1/orgs/acme",
+        Some("bob-write"),
+        &json!({ "name": "grit" }),
+    )
+    .await?;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+
+    let renamed = patch_json(
+        &harness.router,
+        "/api/v1/orgs/acme",
+        Some("alice-owner"),
+        &json!({ "name": "grit" }),
+    )
+    .await?;
+    assert_eq!(renamed.status, StatusCode::OK);
+    let body = renamed.json()?;
+    assert_eq!(body["name"], "grit");
+
+    let moved = get(&harness.router, "/api/v1/orgs/grit/repos/widget", None).await?;
+    assert_eq!(moved.status, StatusCode::OK);
+    let old = get(&harness.router, "/api/v1/orgs/acme/repos/widget", None).await?;
+    assert_eq!(old.status, StatusCode::NOT_FOUND);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

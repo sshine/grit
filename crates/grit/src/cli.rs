@@ -48,6 +48,8 @@ enum Command {
     GitCredential(GitCredentialArgs),
     /// Show the identity the server sees for the stored token.
     Whoami,
+    /// Manage organisations.
+    Org(OrgArgs),
     /// Manage repositories.
     Repo(RepoArgs),
     /// Manage policy bindings.
@@ -192,6 +194,22 @@ impl VisibilityArg {
             VisibilityArg::Private => "private",
         }
     }
+}
+
+#[derive(clap::Args, Debug)]
+struct OrgArgs {
+    #[command(subcommand)]
+    command: OrgCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum OrgCommand {
+    Rename {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        new_name: String,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -1244,6 +1262,7 @@ async fn run_api(server: &str, command: Command) -> Result<()> {
                 .send(Method::GET, &["api", "v1", "me"], &[], None, false)
                 .await
         }
+        Command::Org(args) => run_org(&client, args).await,
         Command::Repo(args) => run_repo(&client, args).await,
         Command::Bindings(args) => run_bindings(&client, args).await,
         Command::Refs(args) => {
@@ -1309,6 +1328,18 @@ async fn run_api(server: &str, command: Command) -> Result<()> {
         | Command::Token(_)
         | Command::Logout(_)
         | Command::GitCredential(_) => bail!("internal error: non-API command reached API client"),
+    }
+}
+
+async fn run_org(client: &ApiClient, args: OrgArgs) -> Result<()> {
+    match args.command {
+        OrgCommand::Rename { org, new_name } => {
+            let segments = vec!["api", "v1", "orgs", org.as_str()];
+            let body = json!({ "name": new_name });
+            client
+                .send(Method::PATCH, &segments, &[], Some(body), false)
+                .await
+        }
     }
 }
 

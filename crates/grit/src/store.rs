@@ -156,6 +156,40 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn rename_org(&self, org_id: i64, new_name: &str) -> Result<OrgRecord, StoreError> {
+        let connection = self.lock()?;
+        match connection.execute(
+            "UPDATE orgs SET name = ?1 WHERE id = ?2",
+            params![new_name, org_id],
+        ) {
+            Ok(0) => {
+                return Err(StoreError::NotFound(format!("organisation id {org_id}")));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(match error {
+                    rusqlite::Error::SqliteFailure(_, Some(message))
+                        if message.contains("UNIQUE") =>
+                    {
+                        StoreError::Conflict(format!("organisation `{new_name}` already exists"))
+                    }
+                    other => StoreError::Db(other),
+                });
+            }
+        }
+        let record = connection.query_row(
+            "SELECT id, name FROM orgs WHERE id = ?1",
+            params![org_id],
+            |row| {
+                Ok(OrgRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            },
+        )?;
+        Ok(record)
+    }
+
     pub fn create_repo(
         &self,
         org: &OrgRecord,

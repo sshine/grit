@@ -10,6 +10,7 @@ const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/openapi.json",
     "/api/v1/me",
     "/api/v1/orgs",
+    "/api/v1/orgs/{org}",
     "/api/v1/orgs/{org}/bindings",
     "/api/v1/orgs/{org}/bindings/{id}",
     "/api/v1/orgs/{org}/repos",

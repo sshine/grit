@@ -98,6 +98,10 @@ impl AppState {
             .api_route("/api/v1/me", get_with(me, doc_me))
             .api_route("/api/v1/orgs", get_with(list_orgs, doc_list_orgs))
             .api_route(
+                "/api/v1/orgs/{org}",
+                aide::axum::routing::patch_with(rename_org, doc_rename_org),
+            )
+            .api_route(
                 "/api/v1/orgs/{org}/bindings",
                 get_with(list_org_bindings, doc_list_org_bindings)
                     .post_with(add_org_binding, doc_add_org_binding),
@@ -671,6 +675,43 @@ async fn list_orgs(
         }
     }
     Ok(Json(visible))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RenameOrgBody {
+    /// New organisation name: ASCII letters, digits, `.`, `_` and `-`, up to 100 characters.
+    name: String,
+}
+
+fn validate_org_name(name: &str) -> Result<(), ApiError> {
+    let valid = !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(
+            "organisation names may use ASCII letters, digits, `.`, `_` and `-`",
+        ))
+    }
+}
+
+async fn rename_org(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(OrgPath { org: org_name }): Path<OrgPath>,
+    Json(body): Json<RenameOrgBody>,
+) -> Result<Json<OrgRecord>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    require_allowed(&state, &identity, &org, None, Action::OrgManage, None)?;
+    validate_org_name(&body.name)?;
+    let updated = state.store.rename_org(org.id, &body.name)?;
+    Ok(Json(updated))
 }
 
 async fn find_org(state: &AppState, name: &str) -> Result<OrgRecord, ApiError> {
@@ -1548,6 +1589,25 @@ fn doc_delete_org_binding(mut op: TransformOperation<'_>) -> TransformOperation<
     op = error::<401>(op, "Missing, malformed or invalid credentials.");
     op = error::<403>(op, "Caller lacks `org:manage` or a sufficient token scope.");
     op = error::<404>(op, "Organisation or binding not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_rename_org(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("renameOrg")
+        .tag("orgs")
+        .summary("Rename organisation")
+        .description(
+            "Rename an organisation. Repository URLs change while storage keys remain stable. \
+             Requires `org:manage`.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<OrgRecord>>(op, "Updated organisation record.");
+    op = error::<400>(op, "Invalid organisation name.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `org:manage` or a sufficient token scope.");
+    op = error::<404>(op, "Organisation not found.");
+    op = error::<409>(op, "Target organisation name already exists.");
     error::<500>(op, "Internal server or storage error.")
 }
 
