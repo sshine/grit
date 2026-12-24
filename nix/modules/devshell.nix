@@ -1,0 +1,19 @@
+{
+  perSystem = { pkgs, ... }: {
+    devShells.default = pkgs.mkShell {
+      packages = [
+        pkgs.cargo
+        pkgs.rustc
+        pkgs.rustfmt
+        pkgs.clippy
+        pkgs.rust-analyzer
+        pkgs.git
+        pkgs.just
+        pkgs.kubernetes-helm
+        pkgs.nixfmt-rfc-style
+      ];
+
+      RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+    };
+  };
+}
