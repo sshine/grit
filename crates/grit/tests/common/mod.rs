@@ -283,6 +283,7 @@ pub struct BackendData {
     pub commits: CommitsView,
     pub tree: TreeView,
     pub blob: BlobView,
+    pub blob_missing: bool,
     pub diff: DiffView,
 }
 
@@ -367,6 +368,7 @@ impl FakeBackend {
                     size: blob_bytes.len() as u64,
                     bytes: blob_bytes,
                 },
+                blob_missing: false,
                 diff: DiffView {
                     changes: vec![FileChangeView {
                         path: "README.md".to_string(),
@@ -396,8 +398,14 @@ impl FakeBackend {
 
     pub fn set_blob(&self, bytes: Vec<u8>) {
         let mut data = self.data.lock().expect("fake backend data lock poisoned");
+        data.blob_missing = false;
         data.blob.size = bytes.len() as u64;
         data.blob.bytes = bytes;
+    }
+
+    pub fn set_blob_missing(&self, missing: bool) {
+        let mut data = self.data.lock().expect("fake backend data lock poisoned");
+        data.blob_missing = missing;
     }
 }
 
@@ -473,12 +481,14 @@ impl GitBackend for FakeBackend {
         if revision.ends_with(":too-large") {
             return Err(BackendError::TooLarge(8 * 1024 * 1024 + 1));
         }
-        Ok(self
+        let data = self
             .data
             .lock()
-            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
-            .blob
-            .clone())
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?;
+        if data.blob_missing {
+            return Err(BackendError::Invalid("blob not found".to_string()));
+        }
+        Ok(data.blob.clone())
     }
 
     async fn diff_commit(&self, _key: &str, _commit: &str) -> Result<DiffView, BackendError> {

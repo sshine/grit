@@ -6,7 +6,7 @@ Grit is a minimal OIDC-first Git forge. ZITADEL authenticates humans, services a
 
 - **ZITADEL** is the identity provider. Grit is an OIDC resource server: it validates access tokens and has no user directory of its own. There are no personal access tokens, passwords or SSH keys.
 - **Enroute** stores Git objects and refs and terminates Git smart HTTP connections. Every repository is stored under a stable key `repo-<uuid>`; Grit maps the `org/repo` name to that key so renaming a repository never changes the storage key.
-- **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, the `/api/v1` JSON API, the HTML read view, and a private gRPC client to Enroute.
+- **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md`), and a private gRPC client to Enroute.
 - **Scopes and bindings** combine by intersection. Token scopes cap what a call may do; policy bindings grant actions to subjects; ref patterns narrow both. Visibility presets expand into ordinary bindings rather than a separate visibility check.
 
 Detailed references: [docs/architecture.md](docs/architecture.md) and [docs/rbac.md](docs/rbac.md).

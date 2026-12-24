@@ -947,3 +947,99 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
 
     Ok(())
 }
+
+#[tokio::test]
+async fn html_repo_page_renders_readme_markdown() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    harness.backend.set_blob(
+        br#"# Title
+
+A paragraph with *emphasis* and **strong** text and `inline()` code.
+
+- first item
+- second item
+
+```rust
+fn main() {}
+```
+
+> quoted text
+
+[link](https://example.com/docs)
+"#
+        .to_vec(),
+    );
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("<section id=\"readme\"><h2>README.md</h2>"));
+    assert!(html.contains("<h1>Title</h1>"));
+    assert!(html.contains("<em>emphasis</em>"));
+    assert!(html.contains("<strong>strong</strong>"));
+    assert!(html.contains("<code>inline()</code>"));
+    assert!(html.contains("<ul>"));
+    assert!(html.contains("<li>first item</li>"));
+    assert!(html.contains("<li>second item</li>"));
+    assert!(html.contains("<pre><code class=\"language-rust\">fn main() {}\n</code></pre>"));
+    assert!(html.contains("<blockquote>"));
+    assert!(html.contains("quoted text"));
+    assert!(html.contains("<a href=\"https://example.com/docs\">link</a>"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_repo_page_omits_missing_readme() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    harness.backend.set_blob_missing(true);
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("acme/widget"));
+    assert!(!html.contains("<h2>README.md</h2>"));
+    assert!(!html.contains("id=\"readme\""));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_repo_page_neutralizes_readme_html_and_unsafe_links() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    harness.backend.set_blob(
+        br#"# Readme
+
+<script>alert(1)</script>
+
+Inline <img src=x onerror=alert(1)> HTML.
+
+[x](javascript:alert(1))
+
+[uppercase](JaVaScRiPt:alert(2))
+
+[data](data:text/html,<script>alert(3)</script>)
+
+[ok](https://example.com/)
+"#
+        .to_vec(),
+    );
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("<img"));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(!html.contains("href=\"JaVaScRiPt:"));
+    assert!(!html.contains("href=\"data:"));
+    assert!(!html.to_ascii_lowercase().contains("javascript:"));
+    assert!(html.contains("<a href=\"https://example.com/\">ok</a>"));
+
+    Ok(())
+}

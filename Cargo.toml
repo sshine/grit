@@ -19,6 +19,7 @@ http = "1"
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
 prost = "0.14"
 prost-types = "0.14"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 schemars = "0.9"

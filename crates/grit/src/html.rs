@@ -1,6 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
 use serde::Deserialize;
 
 use crate::enroute::BackendError;
@@ -145,6 +146,9 @@ pub async fn repo_page(
         escape(&repo.default_branch)
     );
     body.push_str(&command_section(&state, &identity, &org, &repo));
+    if let Some(section) = readme_section(&state, &repo, &target).await {
+        body.push_str(&section);
+    }
     let refs = match state.backend.list_refs(&repo.storage_key).await {
         Ok(refs) => refs,
         Err(error) => {
@@ -311,6 +315,76 @@ fn render_access_error(error: crate::server::ApiError) -> Response {
             &format!("<p>{}</p>", escape(&error.message)),
         ),
     )
+}
+
+async fn readme_section(
+    state: &AppState,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+) -> Option<String> {
+    let spec = format!("{}:README.md", target.spec());
+    let blob = state
+        .backend
+        .get_blob(&repo.storage_key, &spec)
+        .await
+        .ok()?;
+    if blob.bytes.contains(&0) {
+        return None;
+    }
+    let markdown = String::from_utf8(blob.bytes).ok()?;
+    Some(format!(
+        "<section id=\"readme\"><h2>README.md</h2>{}</section>",
+        render_markdown(&markdown)
+    ))
+}
+
+fn render_markdown(markdown: &str) -> String {
+    let events = Parser::new_ext(markdown, Options::empty()).map(|event| match event {
+        Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Link {
+            link_type,
+            dest_url: sanitize_link(dest_url),
+            title,
+            id,
+        }),
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Image {
+            link_type,
+            dest_url: sanitize_link(dest_url),
+            title,
+            id,
+        }),
+        other => other,
+    });
+    let mut rendered = String::new();
+    html::push_html(&mut rendered, events);
+    rendered
+}
+
+fn sanitize_link(url: CowStr<'_>) -> CowStr<'_> {
+    let normalized: String = url
+        .chars()
+        .filter(|character| !character.is_ascii_control() && !character.is_ascii_whitespace())
+        .collect();
+    if let Some(colon) = normalized.find(':') {
+        let before_slash = normalized.find(['/', '?', '#']);
+        if before_slash.is_none_or(|slash| colon < slash) {
+            let scheme = normalized[..colon].to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
+                return CowStr::Borrowed("#");
+            }
+        }
+    }
+    url
 }
 
 async fn render_blob(
