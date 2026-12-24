@@ -1,0 +1,935 @@
+mod common;
+
+use anyhow::{Result, anyhow};
+use axum::http::StatusCode;
+use base64::Engine as _;
+use common::{
+    FAR_FUTURE, Harness, TEST_ISSUER, add_binding, authorize, delete, denied, get,
+    get_with_auth_header, grant_org_repo_admin, granted, identity, make_simple_repo, patch_json,
+    post_json, put_json,
+};
+use grit::model::{Action, VisibilityPreset};
+use grit::proto::enroute::hook::v1alpha1 as hook;
+use grit::store::{BootstrapBinding, BootstrapConfig, StoreError};
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn create_repo_requires_scope_binding_and_valid_token() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    let uri = "/api/v1/orgs/acme/repos";
+    let body = json!({ "name": "widget", "visibility": "public" });
+
+    let response = post_json(&harness.router, uri, None, &body).await?;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+
+    let response = post_json(&harness.router, uri, Some("wrong-aud"), &body).await?;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+
+    let response = post_json(&harness.router, uri, Some("alice-owner"), &body).await?;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert!(harness.backend.calls().created.is_empty());
+
+    add_binding(
+        &harness.store,
+        &org,
+        None,
+        "user:alice",
+        Action::RepoCreate,
+        None,
+    )?;
+
+    let response = post_json(&harness.router, uri, Some("alice-read"), &body).await?;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert!(harness.backend.calls().created.is_empty());
+
+    let response = post_json(&harness.router, uri, Some("alice-owner"), &body).await?;
+    assert_eq!(response.status, StatusCode::CREATED);
+    let record = response.json()?;
+    assert_eq!(record["org"], "acme");
+    assert_eq!(record["name"], "widget");
+    assert_eq!(record["visibility"], "public");
+    assert_eq!(record["default_branch"], "refs/heads/main");
+    let key = record["storage_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("storage_key missing from create response"))?
+        .to_string();
+    assert!(key.starts_with("repo-"));
+    assert_ne!(key, "repo-");
+
+    let calls = harness.backend.calls();
+    assert_eq!(
+        calls.created,
+        vec![(key.clone(), "refs/heads/main".to_string())]
+    );
+
+    let fetched = get(&harness.router, "/api/v1/orgs/acme/repos/widget", None).await?;
+    assert_eq!(fetched.status, StatusCode::OK);
+    let fetched_json = fetched.json()?;
+    assert_eq!(fetched_json["storage_key"], key);
+    assert_eq!(fetched_json["id"], record["id"]);
+
+    let stored = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("repository was not stored"))?;
+    assert_eq!(stored.storage_key, key);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_repo_is_readable_anonymously() -> Result<()> {
+    let harness = Harness::new()?;
+    let (_org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+
+    let repo_response = get(&harness.router, "/api/v1/orgs/acme/repos/widget", None).await?;
+    assert_eq!(repo_response.status, StatusCode::OK);
+    assert_eq!(repo_response.json()?["storage_key"], repo.storage_key);
+
+    let refs = get(&harness.router, "/api/v1/orgs/acme/repos/widget/refs", None).await?;
+    assert_eq!(refs.status, StatusCode::OK);
+    let refs_json = refs.json()?;
+    assert_eq!(refs_json["default_branch"], "refs/heads/main");
+    assert_eq!(
+        refs_json["refs"]
+            .as_array()
+            .ok_or_else(|| anyhow!("refs is not an array"))?
+            .len(),
+        3
+    );
+
+    let tree = get(&harness.router, "/api/v1/orgs/acme/repos/widget/tree", None).await?;
+    assert_eq!(tree.status, StatusCode::OK);
+    assert_eq!(
+        tree.json()?["entries"]
+            .as_array()
+            .ok_or_else(|| anyhow!("entries is not an array"))?
+            .len(),
+        3
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_repo_denies_anonymous_and_allows_bound_reader() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Private)?;
+
+    for uri in [
+        "/api/v1/orgs/acme/repos/widget",
+        "/api/v1/orgs/acme/repos/widget/refs",
+        "/api/v1/orgs/acme/repos/widget/tree",
+    ] {
+        let response = get(&harness.router, uri, None).await?;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "uri {uri}");
+        assert!(
+            response
+                .header("www-authenticate")
+                .is_some_and(|value| value.contains("Bearer"))
+        );
+    }
+
+    let unbound = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(unbound.status, StatusCode::FORBIDDEN);
+
+    add_binding(
+        &harness.store,
+        &org,
+        Some(&repo),
+        "user:alice",
+        Action::ContentsRead,
+        None,
+    )?;
+
+    let allowed = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(allowed.status, StatusCode::OK);
+    assert_eq!(allowed.json()?["name"], "widget");
+    assert_eq!(
+        get(
+            &harness.router,
+            "/api/v1/orgs/acme/repos/widget/refs",
+            Some("alice-read")
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            &harness.router,
+            "/api/v1/orgs/acme/repos/widget/tree",
+            Some("alice-read")
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+
+    let invalid = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("bogus"),
+    )
+    .await?;
+    assert_eq!(invalid.status, StatusCode::UNAUTHORIZED);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn internal_repo_allows_any_authenticated_reader_with_scope() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "internal", VisibilityPreset::Internal)?;
+
+    let anonymous = get(&harness.router, "/api/v1/orgs/acme/repos/internal", None).await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let authenticated = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/internal",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(authenticated.status, StatusCode::OK);
+
+    harness.verifier.insert("no-scope", identity("alice", &[]));
+    let no_scope = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/internal",
+        Some("no-scope"),
+    )
+    .await?;
+    assert_eq!(no_scope.status, StatusCode::FORBIDDEN);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_visibility_to_private_removes_preset_and_keeps_manual_bindings() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    add_binding(
+        &harness.store,
+        &org,
+        None,
+        "user:alice",
+        Action::RepoManage,
+        None,
+    )?;
+    add_binding(
+        &harness.store,
+        &org,
+        Some(&repo),
+        "user:bob",
+        Action::ContentsRead,
+        None,
+    )?;
+
+    assert_eq!(
+        get(&harness.router, "/api/v1/orgs/acme/repos/widget", None)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            &harness.router,
+            "/api/v1/orgs/acme/repos/widget",
+            Some("bob-write")
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+
+    let updated = put_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/visibility",
+        Some("alice-owner"),
+        &json!({ "preset": "private" }),
+    )
+    .await?;
+    assert_eq!(updated.status, StatusCode::OK);
+    let updated_json = updated.json()?;
+    assert_eq!(updated_json["visibility"], "private");
+    assert_eq!(updated_json["storage_key"], repo.storage_key);
+
+    let anonymous = get(&harness.router, "/api/v1/orgs/acme/repos/widget", None).await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let manual = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("bob-write"),
+    )
+    .await?;
+    assert_eq!(manual.status, StatusCode::OK);
+
+    let bindings = harness.store.list_bindings_for_repo(org.id, repo.id)?;
+    assert!(
+        !bindings
+            .iter()
+            .any(|binding| binding.origin.starts_with("preset:") || binding.subject == "anonymous"),
+        "preset bindings should have been removed: {bindings:?}"
+    );
+    assert!(bindings.iter().any(|binding| {
+        binding.subject == "user:bob"
+            && binding.action == "contents:read"
+            && binding.origin == "manual"
+    }));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn token_scope_is_a_ceiling_over_owner_bindings() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Private)?;
+    add_binding(
+        &harness.store,
+        &org,
+        None,
+        "user:alice",
+        Action::RepoCreate,
+        None,
+    )?;
+    for action in [
+        Action::ContentsRead,
+        Action::ContentsWrite,
+        Action::RefForce,
+        Action::RefDelete,
+        Action::RepoManage,
+    ] {
+        add_binding(
+            &harness.store,
+            &org,
+            Some(&repo),
+            "user:alice",
+            action,
+            None,
+        )?;
+    }
+
+    let readable = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(readable.status, StatusCode::OK);
+
+    let bindings_before = harness.store.list_bindings_for_repo(org.id, repo.id)?.len();
+    let denied_binding = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/bindings",
+        Some("alice-read"),
+        &json!({ "subject": "user:bob", "action": "contents:write" }),
+    )
+    .await?;
+    assert_eq!(denied_binding.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness.store.list_bindings_for_repo(org.id, repo.id)?.len(),
+        bindings_before
+    );
+
+    let denied_visibility = put_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/visibility",
+        Some("alice-read"),
+        &json!({ "preset": "public" }),
+    )
+    .await?;
+    assert_eq!(denied_visibility.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness
+            .store
+            .find_repo("acme", "widget")?
+            .ok_or_else(|| anyhow!("repository disappeared"))?
+            .visibility,
+        "private"
+    );
+
+    let denied_create = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-read"),
+        &json!({ "name": "second" }),
+    )
+    .await?;
+    assert_eq!(denied_create.status, StatusCode::FORBIDDEN);
+    assert!(harness.backend.calls().created.is_empty());
+
+    let write_authorize = authorize(
+        &harness,
+        "/acme/widget",
+        Some("alice-read"),
+        hook::Access::Write,
+    )
+    .await?;
+    assert_eq!(
+        denied(&write_authorize)?.denial,
+        hook::Denial::Forbidden as i32
+    );
+
+    let allowed_binding = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/bindings",
+        Some("alice-owner"),
+        &json!({ "subject": "user:bob", "action": "contents:write" }),
+    )
+    .await?;
+    assert_eq!(allowed_binding.status, StatusCode::CREATED);
+    assert_eq!(allowed_binding.json()?["origin"], "manual");
+
+    let allowed_visibility = put_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/visibility",
+        Some("alice-owner"),
+        &json!({ "preset": "internal" }),
+    )
+    .await?;
+    assert_eq!(allowed_visibility.status, StatusCode::OK);
+    assert_eq!(allowed_visibility.json()?["visibility"], "internal");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_read_endpoints_return_backend_data_and_authorize() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+
+    let refs = get(&harness.router, "/api/v1/orgs/acme/repos/widget/refs", None).await?;
+    assert_eq!(refs.status, StatusCode::OK);
+    let refs_json = refs.json()?;
+    assert_eq!(refs_json["default_branch"], "refs/heads/main");
+    let names: Vec<&str> = refs_json["refs"]
+        .as_array()
+        .ok_or_else(|| anyhow!("refs is not an array"))?
+        .iter()
+        .filter_map(|reference| reference["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "refs/heads/main",
+            "refs/heads/feature/login",
+            "refs/tags/v1.0.0"
+        ]
+    );
+
+    let commits = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/commits?ref=refs/heads/main",
+        None,
+    )
+    .await?;
+    assert_eq!(commits.status, StatusCode::OK);
+    let commits_json = commits.json()?;
+    let commit = &commits_json["commits"][0];
+    assert_eq!(commit["id"], "c".repeat(40));
+    assert_eq!(commit["summary"], "Initial commit");
+    assert_eq!(commit["author"]["name"], "Alice");
+
+    let tree = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/tree?ref=refs/heads/main",
+        None,
+    )
+    .await?;
+    assert_eq!(tree.status, StatusCode::OK);
+    let tree_json = tree.json()?;
+    let paths: Vec<&str> = tree_json["entries"]
+        .as_array()
+        .ok_or_else(|| anyhow!("entries is not an array"))?
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["README.md", "index.html", "src"]);
+
+    let blob = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/blob?ref=refs/heads/main&path=README.md",
+        None,
+    )
+    .await?;
+    assert_eq!(blob.status, StatusCode::OK);
+    assert_eq!(blob.body.as_ref(), b"hello from grit\n");
+    assert!(
+        blob.header("content-type")
+            .is_some_and(|content_type| content_type.starts_with("text/plain"))
+    );
+
+    let diff = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/diff?commit=abc",
+        None,
+    )
+    .await?;
+    assert_eq!(diff.status, StatusCode::OK);
+    let diff_json = diff.json()?;
+    assert_eq!(diff_json["changes"][0]["path"], "README.md");
+    assert_eq!(diff_json["changes"][0]["new_object_id"], "e".repeat(40));
+    assert_eq!(diff_json["truncated"], false);
+
+    let too_large = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/blob?ref=refs/heads/main&path=too-large",
+        None,
+    )
+    .await?;
+    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let _ = make_simple_repo(&harness.store, "secret", VisibilityPreset::Private)?;
+    for uri in [
+        "/api/v1/orgs/acme/repos/secret",
+        "/api/v1/orgs/acme/repos/secret/refs",
+        "/api/v1/orgs/acme/repos/secret/commits?ref=refs/heads/main",
+        "/api/v1/orgs/acme/repos/secret/tree?ref=refs/heads/main",
+        "/api/v1/orgs/acme/repos/secret/blob?ref=refs/heads/main&path=README.md",
+        "/api/v1/orgs/acme/repos/secret/diff?commit=abc",
+    ] {
+        let response = get(&harness.router, uri, None).await?;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "uri {uri}");
+        assert!(
+            response
+                .header("www-authenticate")
+                .is_some_and(|value| value.contains("Bearer"))
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn refs_and_revisions_filter_hidden_refs_by_binding_pattern() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "filtered", VisibilityPreset::Private)?;
+    add_binding(
+        &harness.store,
+        &org,
+        Some(&repo),
+        "user:alice",
+        Action::ContentsRead,
+        Some("refs/heads/feature/*"),
+    )?;
+
+    let refs = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/filtered/refs",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(refs.status, StatusCode::OK);
+    let refs_json = refs.json()?;
+    assert_eq!(refs_json["default_branch"], "");
+    let visible = refs_json["refs"]
+        .as_array()
+        .ok_or_else(|| anyhow!("refs is not an array"))?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["name"], "refs/heads/feature/login");
+
+    for uri in [
+        "/api/v1/orgs/acme/repos/filtered/commits",
+        "/api/v1/orgs/acme/repos/filtered/tree?ref=refs/heads/main",
+        "/api/v1/orgs/acme/repos/filtered/blob?ref=refs/heads/main&path=README.md",
+    ] {
+        let response = get(&harness.router, uri, Some("alice-read")).await?;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "uri {uri}");
+    }
+
+    let visible_tree = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/filtered/tree?ref=refs/heads/feature/login",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(visible_tree.status, StatusCode::OK);
+
+    let anonymous = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/filtered/refs",
+        None,
+    )
+    .await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rename_delete_and_default_branch_update_repo_and_backend() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    grant_org_repo_admin(&harness.store, &org, "user:alice")?;
+
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "widget", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let created_json = created.json()?;
+    let key = created_json["storage_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("storage_key missing"))?
+        .to_string();
+    let id = created_json["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("id missing"))?;
+    assert_eq!(
+        harness.backend.calls().created,
+        vec![(key.clone(), "refs/heads/main".to_string())]
+    );
+
+    let renamed = patch_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("alice-owner"),
+        &json!({ "name": "gadget" }),
+    )
+    .await?;
+    assert_eq!(renamed.status, StatusCode::OK);
+    let renamed_json = renamed.json()?;
+    assert_eq!(renamed_json["name"], "gadget");
+    assert_eq!(renamed_json["storage_key"], key);
+    assert_eq!(renamed_json["id"], id);
+    assert!(harness.store.find_repo("acme", "widget")?.is_none());
+    let stored = harness
+        .store
+        .find_repo("acme", "gadget")?
+        .ok_or_else(|| anyhow!("renamed repository missing"))?;
+    assert_eq!(stored.storage_key, key);
+    assert_eq!(stored.id, id);
+
+    assert_eq!(
+        get(&harness.router, "/api/v1/orgs/acme/repos/widget", None)
+            .await?
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&harness.router, "/api/v1/orgs/acme/repos/gadget", None)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+
+    let old_path = authorize(&harness, "/acme/widget", None, hook::Access::Read).await?;
+    assert_eq!(denied(&old_path)?.denial, hook::Denial::NotFound as i32);
+    let new_path = authorize(&harness, "/acme/gadget", None, hook::Access::Read).await?;
+    let grant = granted(&new_path)?;
+    assert_eq!(
+        grant.repo.as_ref().map(|repo| repo.key.as_str()),
+        Some(key.as_str())
+    );
+    assert_eq!(grant.actor, "anonymous");
+
+    let patched = patch_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/gadget",
+        Some("alice-owner"),
+        &json!({ "default_branch": "develop" }),
+    )
+    .await?;
+    assert_eq!(patched.status, StatusCode::OK);
+    assert_eq!(patched.json()?["default_branch"], "refs/heads/develop");
+    assert!(
+        harness
+            .backend
+            .calls()
+            .default_branches
+            .contains(&(key.clone(), "refs/heads/develop".to_string()))
+    );
+
+    let denied_delete = delete(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/gadget",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(denied_delete.status, StatusCode::FORBIDDEN);
+    assert!(harness.backend.calls().deleted.is_empty());
+
+    let deleted = delete(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/gadget",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert!(deleted.body.is_empty());
+    assert!(harness.backend.calls().deleted.contains(&key));
+    assert!(harness.store.find_repo("acme", "gadget")?.is_none());
+    assert_eq!(
+        get(&harness.router, "/api/v1/orgs/acme/repos/gadget", None)
+            .await?
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let after_delete = authorize(&harness, "/acme/gadget", None, hook::Access::Read).await?;
+    assert_eq!(denied(&after_delete)?.denial, hook::Denial::NotFound as i32);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_seeds_orgs_and_bindings_idempotently() -> Result<()> {
+    let harness = Harness::new()?;
+    let first = BootstrapConfig {
+        orgs: vec!["acme".to_string(), "beta".to_string()],
+        bindings: Vec::new(),
+    };
+    harness.store.apply_bootstrap(&first)?;
+    let orgs = harness.store.list_orgs()?;
+    assert_eq!(
+        orgs.iter().map(|org| org.name.as_str()).collect::<Vec<_>>(),
+        vec!["acme", "beta"]
+    );
+
+    let acme = harness
+        .store
+        .find_org("acme")?
+        .ok_or_else(|| anyhow!("acme org missing"))?;
+    let widget = harness.store.create_repo(
+        &acme,
+        "widget",
+        "repo-bootstrap-widget",
+        "refs/heads/main",
+        &VisibilityPreset::Private,
+    )?;
+
+    let second = BootstrapConfig {
+        orgs: vec!["acme".to_string(), "beta".to_string()],
+        bindings: vec![
+            BootstrapBinding {
+                org: "acme".to_string(),
+                repo: Some("widget".to_string()),
+                subject: "user:alice".to_string(),
+                action: "contents:read".to_string(),
+                ref_pattern: None,
+            },
+            BootstrapBinding {
+                org: "acme".to_string(),
+                repo: Some("widget".to_string()),
+                subject: "user:bob".to_string(),
+                action: "contents:write".to_string(),
+                ref_pattern: Some("refs/heads/feature/*".to_string()),
+            },
+        ],
+    };
+    harness.store.apply_bootstrap(&second)?;
+    harness.store.apply_bootstrap(&second)?;
+
+    let bindings = harness.store.list_bindings_for_repo(acme.id, widget.id)?;
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.iter().all(|binding| binding.origin == "bootstrap"));
+    assert!(
+        bindings.iter().any(|binding| {
+            binding.subject == "user:alice" && binding.action == "contents:read"
+        })
+    );
+    assert!(bindings.iter().any(|binding| {
+        binding.subject == "user:bob"
+            && binding.action == "contents:write"
+            && binding.ref_pattern.as_deref() == Some("refs/heads/feature/*")
+    }));
+
+    let repo_response = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(repo_response.status, StatusCode::OK);
+    assert_eq!(
+        repo_response.json()?["storage_key"],
+        "repo-bootstrap-widget"
+    );
+    assert_eq!(
+        get(&harness.router, "/api/v1/orgs/acme/repos/widget", None)
+            .await?
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let repos = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(repos.status, StatusCode::OK);
+    assert_eq!(
+        repos
+            .json()?
+            .as_array()
+            .ok_or_else(|| anyhow!("repos is not an array"))?
+            .len(),
+        1
+    );
+
+    let missing_org = BootstrapConfig {
+        orgs: Vec::new(),
+        bindings: vec![BootstrapBinding {
+            org: "missing".to_string(),
+            repo: None,
+            subject: "user:alice".to_string(),
+            action: "org:read".to_string(),
+            ref_pattern: None,
+        }],
+    };
+    let missing_org_result = harness.store.apply_bootstrap(&missing_org);
+    assert!(
+        matches!(missing_org_result, Err(StoreError::Invalid(_))),
+        "missing org should be invalid: {missing_org_result:?}"
+    );
+
+    let missing_repo = BootstrapConfig {
+        orgs: vec!["acme".to_string()],
+        bindings: vec![BootstrapBinding {
+            org: "acme".to_string(),
+            repo: Some("nope".to_string()),
+            subject: "user:alice".to_string(),
+            action: "contents:read".to_string(),
+            ref_pattern: None,
+        }],
+    };
+    let missing_repo_result = harness.store.apply_bootstrap(&missing_repo);
+    assert!(
+        matches!(missing_repo_result, Err(StoreError::Invalid(_))),
+        "missing repo should be invalid: {missing_repo_result:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn me_reports_anonymous_or_token_claims() -> Result<()> {
+    let harness = Harness::new()?;
+
+    let anonymous = get(&harness.router, "/api/v1/me", None).await?;
+    assert_eq!(anonymous.status, StatusCode::OK);
+    let anonymous_json = anonymous.json()?;
+    assert_eq!(anonymous_json["authenticated"], false);
+    assert!(anonymous_json.get("subject").is_none());
+
+    let alice = get(&harness.router, "/api/v1/me", Some("alice-read")).await?;
+    assert_eq!(alice.status, StatusCode::OK);
+    let alice_json = alice.json()?;
+    assert_eq!(alice_json["authenticated"], true);
+    assert_eq!(alice_json["subject"], "alice");
+    assert_eq!(alice_json["issuer"], TEST_ISSUER);
+    assert_eq!(alice_json["org"], "acme");
+    assert_eq!(alice_json["client_id"], "grit-cli");
+    assert_eq!(alice_json["jti"], "jti-alice-1");
+    assert_eq!(alice_json["delegator"], Value::Null);
+    assert_eq!(alice_json["expires_at"], FAR_FUTURE);
+    assert!(
+        alice_json["scopes"]
+            .as_array()
+            .ok_or_else(|| anyhow!("scopes is not an array"))?
+            .iter()
+            .any(|scope| scope == "repo:read")
+    );
+
+    let delegated = get(&harness.router, "/api/v1/me", Some("delegated-agent")).await?;
+    assert_eq!(delegated.status, StatusCode::OK);
+    let delegated_json = delegated.json()?;
+    assert_eq!(delegated_json["subject"], "agent-7");
+    assert_eq!(delegated_json["delegator"], "alice");
+
+    let invalid = get(&harness.router, "/api/v1/me", Some("wrong-aud")).await?;
+    assert_eq!(invalid.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        invalid
+            .header("www-authenticate")
+            .is_some_and(|value| value.contains("Bearer"))
+    );
+
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("x:alice-read")
+    );
+    let basic_response = get_with_auth_header(&harness.router, "/api/v1/me", &basic).await?;
+    assert_eq!(basic_response.status, StatusCode::OK);
+    assert_eq!(basic_response.json()?["subject"], "alice");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    harness
+        .backend
+        .set_blob(b"<script>alert(\"xss\")</script>".to_vec());
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.header("content-type")
+            .is_some_and(|content_type| content_type.starts_with("text/html"))
+    );
+    let html = page.text();
+    assert!(html.contains("acme/widget"));
+    assert!(html.contains("README.md"));
+    assert!(html.contains("Initial commit"));
+    assert!(html.contains("refs/heads/main"));
+
+    let blob_page = get(&harness.router, "/r/acme/widget?path=README.md", None).await?;
+    assert_eq!(blob_page.status, StatusCode::OK);
+    let blob_html = blob_page.text();
+    assert!(
+        blob_html.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"),
+        "escaped blob content missing: {blob_html}"
+    );
+    assert!(
+        !blob_html.contains("<script>alert"),
+        "raw script leaked: {blob_html}"
+    );
+
+    let too_large = get(&harness.router, "/r/acme/widget?path=too-large", None).await?;
+    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let _ = make_simple_repo(&harness.store, "secret", VisibilityPreset::Private)?;
+    let homepage = get(&harness.router, "/", None).await?;
+    assert_eq!(homepage.status, StatusCode::OK);
+    let homepage_html = homepage.text();
+    assert!(homepage_html.contains("/r/acme/widget"));
+    assert!(!homepage_html.contains("/r/acme/secret"));
+
+    let private_page = get(&harness.router, "/r/acme/secret", None).await?;
+    assert_eq!(private_page.status, StatusCode::UNAUTHORIZED);
+    assert!(private_page.text().contains("Access denied"));
+
+    let invalid = get(&harness.router, "/r/acme/widget", Some("bogus")).await?;
+    assert_eq!(invalid.status, StatusCode::UNAUTHORIZED);
+
+    assert_eq!(
+        get(&harness.router, "/r/acme/missing", None).await?.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&harness.router, "/r/missing/widget", None)
+            .await?
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    Ok(())
+}

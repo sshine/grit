@@ -1,0 +1,816 @@
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use base64::Engine as _;
+use ed25519_dalek::pkcs8::EncodePublicKey;
+use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
+use ed25519_dalek::{Signer as _, SigningKey};
+use grit::auth::{AuthError, TokenVerifier};
+use grit::enroute::{
+    BackendError, BlobView, CommitView, CommitsView, DiffView, FileChangeView, GitBackend,
+    IdentityView, RefView, RefsView, TreeEntryView, TreeView,
+};
+use grit::hook_sig::{self, HookVerifyingKey};
+use grit::model::{
+    Action, BindingRecord, Delegator, Identity, OrgRecord, RepoRecord, VisibilityPreset,
+};
+use grit::proto::enroute::common::v1alpha1::{ObjectId, RepoKey};
+use grit::proto::enroute::hook::v1alpha1 as hook;
+use grit::server::AppState;
+use grit::store::Store;
+use prost::Message as _;
+use serde_json::Value;
+use tower::ServiceExt as _;
+
+pub const TEST_ISSUER: &str = "https://idp.test";
+pub const FAR_FUTURE: u64 = 4_102_444_800;
+pub const HOOK_URL: &str = "http://grit.test/api/enroute/hooks";
+
+#[derive(Clone, Debug)]
+pub struct TestResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl TestResponse {
+    pub fn json(&self) -> Result<Value> {
+        serde_json::from_slice(&self.body).with_context(|| {
+            format!(
+                "response body is not JSON (status {}): {}",
+                self.status,
+                self.text()
+            )
+        })
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+}
+
+async fn send_request(router: &Router, request: Request<Body>) -> Result<TestResponse> {
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .map_err(|never| anyhow!("router is infallible: {never:?}"))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    Ok(TestResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+pub async fn get(router: &Router, uri: &str, token: Option<&str>) -> Result<TestResponse> {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::empty())?;
+    send_request(router, request).await
+}
+
+pub async fn get_with_auth_header(
+    router: &Router,
+    uri: &str,
+    authorization: &str,
+) -> Result<TestResponse> {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header(header::AUTHORIZATION, authorization)
+        .body(Body::empty())?;
+    send_request(router, request).await
+}
+
+pub async fn delete(router: &Router, uri: &str, token: Option<&str>) -> Result<TestResponse> {
+    let mut builder = Request::builder().method(Method::DELETE).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::empty())?;
+    send_request(router, request).await
+}
+
+pub async fn send_json(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    value: &Value,
+) -> Result<TestResponse> {
+    let payload = serde_json::to_vec(value)?;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::from(payload))?;
+    send_request(router, request).await
+}
+
+pub async fn post_json(
+    router: &Router,
+    uri: &str,
+    token: Option<&str>,
+    value: &Value,
+) -> Result<TestResponse> {
+    send_json(router, Method::POST, uri, token, value).await
+}
+
+pub async fn put_json(
+    router: &Router,
+    uri: &str,
+    token: Option<&str>,
+    value: &Value,
+) -> Result<TestResponse> {
+    send_json(router, Method::PUT, uri, token, value).await
+}
+
+pub async fn patch_json(
+    router: &Router,
+    uri: &str,
+    token: Option<&str>,
+    value: &Value,
+) -> Result<TestResponse> {
+    send_json(router, Method::PATCH, uri, token, value).await
+}
+
+pub fn identity(subject: &str, scopes: &[&str]) -> Identity {
+    Identity {
+        subject: subject.to_string(),
+        issuer: TEST_ISSUER.to_string(),
+        org: Some("acme".to_string()),
+        groups: Vec::new(),
+        roles: Vec::new(),
+        scopes: scopes.iter().map(|scope| (*scope).to_string()).collect(),
+        client_id: Some("grit-cli".to_string()),
+        jti: None,
+        delegator: None,
+        expires_at: Some(FAR_FUTURE),
+        anonymous: false,
+    }
+}
+
+pub fn identity_with_jti(subject: &str, scopes: &[&str], jti: &str) -> Identity {
+    let mut identity = identity(subject, scopes);
+    identity.jti = Some(jti.to_string());
+    identity
+}
+
+pub struct TestVerifier {
+    tokens: Mutex<HashMap<String, Identity>>,
+}
+
+impl TestVerifier {
+    pub fn new() -> Self {
+        Self {
+            tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_defaults() -> Self {
+        let verifier = Self::new();
+        verifier.insert(
+            "alice-read",
+            identity_with_jti("alice", &["repo:read"], "jti-alice-1"),
+        );
+        verifier.insert(
+            "alice-owner",
+            identity_with_jti(
+                "alice",
+                &[
+                    "repo:read",
+                    "repo:write",
+                    "repo:maintain",
+                    "repo:manage",
+                    "repo:create",
+                    "org:read",
+                    "org:manage",
+                ],
+                "jti-alice-2",
+            ),
+        );
+        verifier.insert(
+            "bob-write",
+            identity_with_jti("bob", &["repo:read", "repo:write"], "jti-bob-1"),
+        );
+        verifier.insert(
+            "ci-branch",
+            identity_with_jti(
+                "ci",
+                &["repo:acme/widget:contents:write@refs/heads/feature/*"],
+                "jti-ci-1",
+            ),
+        );
+        verifier.insert(
+            "maintainer",
+            identity_with_jti(
+                "maintainer",
+                &["repo:read", "repo:write", "repo:maintain"],
+                "jti-maint-1",
+            ),
+        );
+        let mut agent = identity_with_jti("agent-7", &["repo:read", "repo:write"], "jti-agent-1");
+        agent.delegator = Some(Delegator {
+            sub: "alice".to_string(),
+            org: Some("acme".to_string()),
+            groups: Vec::new(),
+            roles: Vec::new(),
+        });
+        verifier.insert("delegated-agent", agent);
+
+        let mut expired = identity_with_jti("alice", &["repo:read", "repo:write"], "jti-expired-1");
+        expired.expires_at = Some(1_000_000_000);
+        verifier.insert("expired", expired);
+        verifier
+    }
+
+    pub fn insert(&self, token: &str, mut identity: Identity) {
+        if identity.jti.is_none() {
+            identity.jti = Some(format!("jti-{}", identity.subject));
+        }
+        self.tokens
+            .lock()
+            .expect("test verifier lock poisoned")
+            .insert(token.to_string(), identity);
+    }
+}
+
+#[async_trait]
+impl TokenVerifier for TestVerifier {
+    async fn verify(&self, token: &str) -> Result<Identity, AuthError> {
+        if token == "wrong-aud" {
+            return Err(AuthError::Invalid(
+                "token audience does not include grit".to_string(),
+            ));
+        }
+        self.tokens
+            .lock()
+            .map_err(|_| AuthError::Unavailable("verifier lock poisoned".to_string()))?
+            .get(token)
+            .cloned()
+            .ok_or_else(|| AuthError::Invalid("unknown token".to_string()))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendCalls {
+    pub created: Vec<(String, String)>,
+    pub deleted: Vec<String>,
+    pub default_branches: Vec<(String, String)>,
+}
+
+pub struct BackendData {
+    pub refs: RefsView,
+    pub commits: CommitsView,
+    pub tree: TreeView,
+    pub blob: BlobView,
+    pub diff: DiffView,
+}
+
+pub struct FakeBackend {
+    calls: Mutex<BackendCalls>,
+    data: Mutex<BackendData>,
+}
+
+impl FakeBackend {
+    pub fn new() -> Self {
+        let identity_view = IdentityView {
+            name: "Alice".to_string(),
+            email: "alice@example.test".to_string(),
+            timestamp: Some(1_700_000_000),
+            utc_offset_seconds: 0,
+        };
+        let blob_bytes = b"hello from grit\n".to_vec();
+        Self {
+            calls: Mutex::new(BackendCalls::default()),
+            data: Mutex::new(BackendData {
+                refs: RefsView {
+                    default_branch: "refs/heads/main".to_string(),
+                    refs: vec![
+                        RefView {
+                            name: "refs/heads/main".to_string(),
+                            object_id: "1".repeat(40),
+                            updated_at: Some(1_700_000_000),
+                        },
+                        RefView {
+                            name: "refs/heads/feature/login".to_string(),
+                            object_id: "2".repeat(40),
+                            updated_at: Some(1_700_000_001),
+                        },
+                        RefView {
+                            name: "refs/tags/v1.0.0".to_string(),
+                            object_id: "3".repeat(40),
+                            updated_at: Some(1_700_000_002),
+                        },
+                    ],
+                },
+                commits: CommitsView {
+                    commits: vec![CommitView {
+                        id: "c".repeat(40),
+                        parent_ids: Vec::new(),
+                        tree_id: "d".repeat(40),
+                        author: identity_view.clone(),
+                        committer: identity_view,
+                        summary: "Initial commit".to_string(),
+                        body: "Body text".to_string(),
+                    }],
+                    next_page_token: String::new(),
+                },
+                tree: TreeView {
+                    entries: vec![
+                        TreeEntryView {
+                            path: "README.md".to_string(),
+                            kind: "blob".to_string(),
+                            object_id: "e".repeat(40),
+                            file_mode: "regular".to_string(),
+                            size: 16,
+                        },
+                        TreeEntryView {
+                            path: "index.html".to_string(),
+                            kind: "blob".to_string(),
+                            object_id: "f".repeat(40),
+                            file_mode: "regular".to_string(),
+                            size: 26,
+                        },
+                        TreeEntryView {
+                            path: "src".to_string(),
+                            kind: "tree".to_string(),
+                            object_id: "0".repeat(40),
+                            file_mode: "regular".to_string(),
+                            size: 0,
+                        },
+                    ],
+                    truncated: false,
+                    next_page_token: String::new(),
+                },
+                blob: BlobView {
+                    kind: "blob".to_string(),
+                    size: blob_bytes.len() as u64,
+                    bytes: blob_bytes,
+                },
+                diff: DiffView {
+                    changes: vec![FileChangeView {
+                        path: "README.md".to_string(),
+                        old_path: "README.md".to_string(),
+                        old_object_id: Some("1".repeat(40)),
+                        new_object_id: Some("e".repeat(40)),
+                        old_kind: "blob".to_string(),
+                        new_kind: "blob".to_string(),
+                        old_mode: "regular".to_string(),
+                        new_mode: "regular".to_string(),
+                        old_size: Some(0),
+                        new_size: Some(16),
+                        similarity_percent: 100,
+                    }],
+                    truncated: false,
+                },
+            }),
+        }
+    }
+
+    pub fn calls(&self) -> BackendCalls {
+        self.calls
+            .lock()
+            .expect("fake backend calls lock poisoned")
+            .clone()
+    }
+
+    pub fn set_blob(&self, bytes: Vec<u8>) {
+        let mut data = self.data.lock().expect("fake backend data lock poisoned");
+        data.blob.size = bytes.len() as u64;
+        data.blob.bytes = bytes;
+    }
+}
+
+#[async_trait]
+impl GitBackend for FakeBackend {
+    async fn create_repository(&self, key: &str, default_branch: &str) -> Result<(), BackendError> {
+        self.calls
+            .lock()
+            .map_err(|_| BackendError::Invalid("calls lock poisoned".to_string()))?
+            .created
+            .push((key.to_string(), default_branch.to_string()));
+        Ok(())
+    }
+
+    async fn delete_repository(&self, key: &str) -> Result<(), BackendError> {
+        self.calls
+            .lock()
+            .map_err(|_| BackendError::Invalid("calls lock poisoned".to_string()))?
+            .deleted
+            .push(key.to_string());
+        Ok(())
+    }
+
+    async fn set_default_branch(&self, key: &str, branch: &str) -> Result<(), BackendError> {
+        self.calls
+            .lock()
+            .map_err(|_| BackendError::Invalid("calls lock poisoned".to_string()))?
+            .default_branches
+            .push((key.to_string(), branch.to_string()));
+        Ok(())
+    }
+
+    async fn list_refs(&self, _key: &str) -> Result<RefsView, BackendError> {
+        Ok(self
+            .data
+            .lock()
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
+            .refs
+            .clone())
+    }
+
+    async fn list_commits(
+        &self,
+        _key: &str,
+        _revision: &str,
+        _limit: u32,
+        _path: Option<&str>,
+    ) -> Result<CommitsView, BackendError> {
+        Ok(self
+            .data
+            .lock()
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
+            .commits
+            .clone())
+    }
+
+    async fn list_tree(
+        &self,
+        _key: &str,
+        _revision: &str,
+        _path: &str,
+        _depth: Option<u32>,
+    ) -> Result<TreeView, BackendError> {
+        Ok(self
+            .data
+            .lock()
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
+            .tree
+            .clone())
+    }
+
+    async fn get_blob(&self, _key: &str, revision: &str) -> Result<BlobView, BackendError> {
+        if revision.ends_with(":too-large") {
+            return Err(BackendError::TooLarge(8 * 1024 * 1024 + 1));
+        }
+        Ok(self
+            .data
+            .lock()
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
+            .blob
+            .clone())
+    }
+
+    async fn diff_commit(&self, _key: &str, _commit: &str) -> Result<DiffView, BackendError> {
+        Ok(self
+            .data
+            .lock()
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
+            .diff
+            .clone())
+    }
+}
+
+#[derive(Clone)]
+pub struct HookSigner {
+    signing_key: SigningKey,
+    keyid: String,
+    authority: String,
+    path: String,
+}
+
+impl HookSigner {
+    pub fn new(seed: [u8; 32]) -> Result<(Self, HookVerifyingKey)> {
+        let signing_key = SigningKey::from_bytes(&seed);
+        let verifying = signing_key.verifying_key();
+        let pem = verifying.to_public_key_pem(LineEnding::LF)?;
+        let key = HookVerifyingKey::from_pem(&pem)
+            .map_err(|error| anyhow!("generated hook key did not parse: {error}"))?;
+        Ok((
+            Self {
+                signing_key,
+                keyid: hook_sig::thumbprint(&verifying),
+                authority: "grit.test".to_string(),
+                path: "/api/enroute/hooks".to_string(),
+            },
+            key,
+        ))
+    }
+
+    pub fn sign_headers(&self, body: &[u8]) -> Result<HeaderMap> {
+        let digest = hook_sig::content_digest(body);
+        let created = hook_sig::now_unix_secs();
+        let params = format!(
+            "(\"@method\" \"@authority\" \"@path\" \"content-digest\");created={created};keyid=\"{}\"",
+            self.keyid
+        );
+        let base = format!(
+            "\"@method\": POST\n\"@authority\": {}\n\"@path\": {}\n\"content-digest\": {digest}\n\"@signature-params\": {params}",
+            self.authority, self.path
+        );
+        let signature = self.signing_key.sign(base.as_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
+        );
+        headers.insert("content-digest", HeaderValue::from_str(&digest)?);
+        headers.insert(
+            "signature-input",
+            HeaderValue::from_str(&format!("sig1={params}"))?,
+        );
+        headers.insert(
+            "signature",
+            HeaderValue::from_str(&format!(
+                "sig1=:{}:",
+                base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
+            ))?,
+        );
+        Ok(headers)
+    }
+
+    pub async fn call(&self, router: &Router, request: &hook::HookRequest) -> Result<HookOutcome> {
+        let body = request.encode_to_vec();
+        let headers = self.sign_headers(&body)?;
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(self.path.as_str());
+        for (name, value) in headers.iter() {
+            builder = builder.header(name, value);
+        }
+        let request = builder.body(Body::from(body))?;
+        let response = send_request(router, request).await?;
+        if !response.status.is_success() {
+            bail!(
+                "signed hook call failed with {}: {}",
+                response.status,
+                response.text()
+            );
+        }
+        let decoded = hook::HookResponse::decode(response.body.as_ref())?;
+        Ok(HookOutcome {
+            status: response.status,
+            headers: response.headers,
+            response: decoded,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct HookOutcome {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub response: hook::HookResponse,
+}
+
+pub struct Harness {
+    pub router: Router,
+    pub state: AppState,
+    pub store: Arc<Store>,
+    pub backend: Arc<FakeBackend>,
+    pub verifier: Arc<TestVerifier>,
+    pub signer: HookSigner,
+}
+
+impl Harness {
+    pub fn new() -> Result<Self> {
+        let store = Store::open_in_memory().context("open in-memory store")?;
+        Self::from_store(Arc::new(store))
+    }
+
+    pub fn from_store(store: Arc<Store>) -> Result<Self> {
+        let verifier = Arc::new(TestVerifier::with_defaults());
+        let backend = Arc::new(FakeBackend::new());
+        let (signer, key) = HookSigner::new([7u8; 32])?;
+        let token_verifier: Arc<dyn TokenVerifier> = verifier.clone();
+        let git_backend: Arc<dyn GitBackend> = backend.clone();
+        let state = AppState::new(
+            store.clone(),
+            token_verifier,
+            git_backend,
+            vec![key],
+            HOOK_URL,
+            "http://grit.test".to_string(),
+        )
+        .map_err(|error| anyhow!(error))?;
+        let router = state.clone().router();
+        Ok(Self {
+            router,
+            state,
+            store,
+            backend,
+            verifier,
+            signer,
+        })
+    }
+
+    pub async fn call_hook(&self, request: &hook::HookRequest) -> Result<HookOutcome> {
+        self.signer.call(&self.router, request).await
+    }
+}
+
+pub fn repo_key(key: &str) -> RepoKey {
+    RepoKey {
+        key: key.to_string(),
+    }
+}
+
+pub fn ref_command(
+    refname: &str,
+    old_object: Option<&str>,
+    new_object: Option<&str>,
+    force: bool,
+) -> hook::RefCommand {
+    hook::RefCommand {
+        refname: refname.to_string(),
+        old_object_id: old_object.map(|hex| ObjectId {
+            hex: hex.to_string(),
+        }),
+        new_object_id: new_object.map(|hex| ObjectId {
+            hex: hex.to_string(),
+        }),
+        force,
+    }
+}
+
+pub fn bearer_header(token: &str) -> hook::Header {
+    hook::Header {
+        name: "authorization".to_string(),
+        value: format!("Bearer {token}"),
+    }
+}
+
+pub async fn authorize(
+    harness: &Harness,
+    repo_path: &str,
+    token: Option<&str>,
+    access: hook::Access,
+) -> Result<hook::AuthorizeResponse> {
+    let headers = token.map(bearer_header).into_iter().collect();
+    let request = hook::HookRequest {
+        call: Some(hook::hook_request::Call::Authorize(
+            hook::AuthorizeRequest {
+                repo_path: repo_path.to_string(),
+                headers,
+                access: access as i32,
+            },
+        )),
+    };
+    let outcome = harness.call_hook(&request).await?;
+    match outcome.response.answer {
+        Some(hook::hook_response::Answer::Authorize(response)) => Ok(response),
+        other => bail!("unexpected authorize hook answer: {other:?}"),
+    }
+}
+
+pub fn granted(response: &hook::AuthorizeResponse) -> Result<&hook::Granted> {
+    match &response.outcome {
+        Some(hook::authorize_response::Outcome::Granted(granted)) => Ok(granted),
+        other => bail!("expected granted authorize outcome, got {other:?}"),
+    }
+}
+
+pub fn denied(response: &hook::AuthorizeResponse) -> Result<&hook::Denied> {
+    match &response.outcome {
+        Some(hook::authorize_response::Outcome::Denied(denied)) => Ok(denied),
+        other => bail!("expected denied authorize outcome, got {other:?}"),
+    }
+}
+
+pub async fn authorize_context(
+    harness: &Harness,
+    repo_path: &str,
+    token: Option<&str>,
+    access: hook::Access,
+) -> Result<Vec<u8>> {
+    let response = authorize(harness, repo_path, token, access).await?;
+    Ok(granted(&response)?.context.clone())
+}
+
+pub async fn pre_receive(
+    harness: &Harness,
+    key: &str,
+    context: Vec<u8>,
+    commands: Vec<hook::RefCommand>,
+) -> Result<hook::PreReceiveResponse> {
+    let request = hook::HookRequest {
+        call: Some(hook::hook_request::Call::PreReceive(
+            hook::PreReceiveRequest {
+                repo: Some(repo_key(key)),
+                actor: "test-actor".to_string(),
+                commands,
+                context,
+                push_options: Vec::new(),
+            },
+        )),
+    };
+    let outcome = harness.call_hook(&request).await?;
+    match outcome.response.answer {
+        Some(hook::hook_response::Answer::PreReceive(response)) => Ok(response),
+        other => bail!("unexpected pre_receive hook answer: {other:?}"),
+    }
+}
+
+pub async fn visible_refs(
+    harness: &Harness,
+    key: &str,
+    context: Vec<u8>,
+    access: hook::Access,
+    refnames: &[&str],
+) -> Result<hook::VisibleRefsResponse> {
+    let request = hook::HookRequest {
+        call: Some(hook::hook_request::Call::VisibleRefs(
+            hook::VisibleRefsRequest {
+                repo: Some(repo_key(key)),
+                actor: "test-actor".to_string(),
+                access: access as i32,
+                refnames: refnames.iter().map(|name| (*name).to_string()).collect(),
+                context,
+            },
+        )),
+    };
+    let outcome = harness.call_hook(&request).await?;
+    match outcome.response.answer {
+        Some(hook::hook_response::Answer::VisibleRefs(response)) => Ok(response),
+        other => bail!("unexpected visible_refs hook answer: {other:?}"),
+    }
+}
+
+pub fn make_simple_repo(
+    store: &Store,
+    repo_name: &str,
+    visibility: VisibilityPreset,
+) -> Result<(OrgRecord, RepoRecord)> {
+    let org = store.ensure_org("acme")?;
+    let key = format!("repo-acme-{repo_name}");
+    let repo = store.create_repo(&org, repo_name, &key, "refs/heads/main", &visibility)?;
+    Ok((org, repo))
+}
+
+pub fn add_binding(
+    store: &Store,
+    org: &OrgRecord,
+    repo: Option<&RepoRecord>,
+    subject: &str,
+    action: Action,
+    ref_pattern: Option<&str>,
+) -> Result<BindingRecord> {
+    Ok(store.add_binding(
+        org.id,
+        repo.map(|record| record.id),
+        subject,
+        action,
+        ref_pattern,
+        "manual",
+    )?)
+}
+
+pub fn grant_repo_owner(
+    store: &Store,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    subject: &str,
+) -> Result<()> {
+    for action in [
+        Action::ContentsRead,
+        Action::ContentsWrite,
+        Action::RefForce,
+        Action::RefDelete,
+        Action::RepoManage,
+    ] {
+        add_binding(store, org, Some(repo), subject, action, None)?;
+    }
+    Ok(())
+}
+
+pub fn grant_org_repo_admin(store: &Store, org: &OrgRecord, subject: &str) -> Result<()> {
+    for action in [
+        Action::RepoCreate,
+        Action::RepoManage,
+        Action::OrgRead,
+        Action::OrgManage,
+    ] {
+        add_binding(store, org, None, subject, action, None)?;
+    }
+    Ok(())
+}

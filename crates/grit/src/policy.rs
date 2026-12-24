@@ -1,0 +1,545 @@
+use crate::model::{
+    Action, BindingRecord, Delegator, Identity, RepoRecord, SubjectRef, VisibilityPreset,
+};
+use std::str::FromStr;
+
+pub struct Policy;
+
+impl Policy {
+    /// Evaluate the full permission expression for one request:
+    /// token capability ∩ subject/group bindings ∩ resource policy ∩ ref
+    /// constraints. A `None` refname asks whether a grant could apply to at
+    /// least one ref (the Git request-level check); the exact ref is checked
+    /// again on `pre_receive`.
+    pub fn evaluate(
+        identity: &Identity,
+        bindings: &[BindingRecord],
+        action: Action,
+        org: &str,
+        repo: Option<&RepoRecord>,
+        refname: Option<&str>,
+    ) -> Result<(), String> {
+        if !identity.anonymous
+            && !scope_allows(
+                &identity.scopes,
+                action,
+                org,
+                repo.map(|record| record.name.as_str()),
+                refname,
+            )
+        {
+            return Err(format!(
+                "token scope does not allow `{action}` on {}{}",
+                resource_name(org, repo),
+                ref_suffix(refname)
+            ));
+        }
+
+        if !binding_allows(identity, bindings, action, refname) {
+            return Err(format!(
+                "no policy binding allows `{action}` on {}{}",
+                resource_name(org, repo),
+                ref_suffix(refname)
+            ));
+        }
+
+        if let Some(delegator) = &identity.delegator
+            && !delegator_binding_allows(delegator, bindings, action, refname)
+        {
+            return Err(format!(
+                "delegator `{}` is not allowed `{action}` on {}{}",
+                delegator.sub,
+                resource_name(org, repo),
+                ref_suffix(refname)
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn token_scope_allows(
+        identity: &Identity,
+        action: Action,
+        org: &str,
+        repo: Option<&str>,
+        refname: Option<&str>,
+    ) -> bool {
+        identity.anonymous || scope_allows(&identity.scopes, action, org, repo, refname)
+    }
+
+    pub fn scope_allows(
+        scopes: &[String],
+        action: Action,
+        org: &str,
+        repo: Option<&str>,
+        refname: Option<&str>,
+    ) -> bool {
+        scope_allows(scopes, action, org, repo, refname)
+    }
+}
+
+fn resource_name(org: &str, repo: Option<&RepoRecord>) -> String {
+    match repo {
+        Some(repo) => format!("{org}/{}", repo.name),
+        None => org.to_string(),
+    }
+}
+
+fn ref_suffix(refname: Option<&str>) -> String {
+    refname.map_or_else(String::new, |name| format!(" at `{name}`"))
+}
+
+fn binding_allows(
+    identity: &Identity,
+    bindings: &[BindingRecord],
+    action: Action,
+    refname: Option<&str>,
+) -> bool {
+    bindings.iter().any(|binding| {
+        binding.action == action.as_str()
+            && binding_ref_matches(binding, refname)
+            && subject_matches(identity, &binding.subject)
+    })
+}
+
+fn delegator_binding_allows(
+    delegator: &Delegator,
+    bindings: &[BindingRecord],
+    action: Action,
+    refname: Option<&str>,
+) -> bool {
+    bindings.iter().any(|binding| {
+        binding.action == action.as_str()
+            && binding_ref_matches(binding, refname)
+            && delegator_matches(delegator, &binding.subject)
+    })
+}
+
+fn binding_ref_matches(binding: &BindingRecord, refname: Option<&str>) -> bool {
+    match &binding.ref_pattern {
+        Some(pattern) => refname.is_none_or(|name| ref_matches(pattern, name)),
+        None => true,
+    }
+}
+
+fn subject_matches(identity: &Identity, subject: &str) -> bool {
+    let Ok(subject) = SubjectRef::from_str(subject) else {
+        return false;
+    };
+    match subject {
+        SubjectRef::Anonymous => identity.anonymous,
+        SubjectRef::Authenticated => !identity.anonymous,
+        SubjectRef::User(value) => identity.subject == value,
+        SubjectRef::Group(value) => identity.groups.iter().any(|group| group == &value),
+        SubjectRef::Org(value) => identity.org.as_deref() == Some(value.as_str()),
+        SubjectRef::Role(value) => identity.roles.iter().any(|role| role == &value),
+        SubjectRef::Client(value) => identity.client_id.as_deref() == Some(value.as_str()),
+    }
+}
+
+fn delegator_matches(delegator: &Delegator, subject: &str) -> bool {
+    let Ok(subject) = SubjectRef::from_str(subject) else {
+        return false;
+    };
+    match subject {
+        SubjectRef::Anonymous => false,
+        SubjectRef::Authenticated => true,
+        SubjectRef::User(value) => delegator.sub == value,
+        SubjectRef::Group(value) => delegator.groups.iter().any(|group| group == &value),
+        SubjectRef::Org(value) => delegator.org.as_deref() == Some(value.as_str()),
+        SubjectRef::Role(value) => delegator.roles.iter().any(|role| role == &value),
+        SubjectRef::Client(_) => false,
+    }
+}
+
+fn scope_allows(
+    scopes: &[String],
+    action: Action,
+    org: &str,
+    repo: Option<&str>,
+    refname: Option<&str>,
+) -> bool {
+    scopes
+        .iter()
+        .any(|scope| single_scope_allows(scope, action, org, repo, refname))
+}
+
+fn single_scope_allows(
+    scope: &str,
+    action: Action,
+    org: &str,
+    repo: Option<&str>,
+    refname: Option<&str>,
+) -> bool {
+    if !scope.contains(':') {
+        return false;
+    }
+
+    if scope == "org:read" {
+        return action == Action::OrgRead;
+    }
+    if scope == "org:manage" {
+        return action == Action::OrgManage;
+    }
+    if scope == "repo:create" {
+        return action == Action::RepoCreate;
+    }
+
+    if let Some(org_scope) = scope.strip_prefix("org:") {
+        let Some((name, capability)) = org_scope.rsplit_once(':') else {
+            return false;
+        };
+        if name != org {
+            return false;
+        }
+        return capability == "read" && action == Action::OrgRead
+            || capability == "manage" && action == Action::OrgManage;
+    }
+
+    let Some(repo_scope) = scope.strip_prefix("repo:") else {
+        return false;
+    };
+    let Some((resource, capability)) = repo_scope.split_once(':') else {
+        // Global repository scopes.
+        return match repo_scope {
+            "read" => action == Action::ContentsRead,
+            "write" => matches!(action, Action::ContentsRead | Action::ContentsWrite),
+            "maintain" => matches!(
+                action,
+                Action::ContentsRead | Action::ContentsWrite | Action::RefForce | Action::RefDelete
+            ),
+            "manage" => matches!(action, Action::RepoManage | Action::ContentsRead),
+            _ => false,
+        };
+    };
+    let Some((scope_org, scope_repo)) = resource.split_once('/') else {
+        return false;
+    };
+    if scope_org != org || repo != Some(scope_repo) {
+        return false;
+    }
+    let (capability, ref_pattern) = match capability.split_once('@') {
+        Some((capability, pattern)) => (capability, Some(pattern)),
+        None => (capability, None),
+    };
+    if let Some(pattern) = ref_pattern
+        && refname.is_some_and(|name| !ref_matches(pattern, name))
+    {
+        return false;
+    }
+    capability_grants(capability, action)
+}
+
+fn capability_grants(capability: &str, action: Action) -> bool {
+    match capability {
+        "read" | "contents:read" => action == Action::ContentsRead,
+        "write" | "contents:write" => {
+            matches!(action, Action::ContentsRead | Action::ContentsWrite)
+        }
+        "maintain" => matches!(
+            action,
+            Action::ContentsRead | Action::ContentsWrite | Action::RefForce | Action::RefDelete
+        ),
+        "manage" => matches!(action, Action::RepoManage | Action::ContentsRead),
+        other => Action::from_str(other).is_ok_and(|parsed| parsed == action),
+    }
+}
+
+/// Glob matching for ref namespaces. `*` matches any run of characters,
+/// including `/`; `?` matches one character.
+pub fn ref_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let mut previous = vec![false; name.len() + 1];
+    previous[0] = true;
+    for token in &pattern {
+        let mut current = vec![false; name.len() + 1];
+        if *token == '*' {
+            current[0] = previous[0];
+            for position in 1..=name.len() {
+                current[position] = previous[position] || current[position - 1];
+            }
+        } else {
+            for position in 1..=name.len() {
+                let matched = *token == '?' || *token == name[position - 1];
+                current[position] = matched && previous[position - 1];
+            }
+        }
+        previous = current;
+    }
+    previous[name.len()]
+}
+
+/// Expand a visibility preset into bindings. Presets are policy data, not an
+/// enum consulted by authorization.
+pub fn visibility_bindings(preset: &VisibilityPreset) -> Vec<(&'static str, Action)> {
+    match preset {
+        VisibilityPreset::Public => vec![
+            ("anonymous", Action::ContentsRead),
+            ("authenticated", Action::ContentsRead),
+        ],
+        VisibilityPreset::Internal => vec![("authenticated", Action::ContentsRead)],
+        VisibilityPreset::Private => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(subject: &str, scopes: &[&str]) -> Identity {
+        Identity {
+            subject: subject.to_string(),
+            issuer: "https://idp.example".to_string(),
+            org: None,
+            groups: Vec::new(),
+            roles: Vec::new(),
+            scopes: scopes.iter().map(|scope| (*scope).to_string()).collect(),
+            client_id: Some("cli".to_string()),
+            jti: Some("jti-1".to_string()),
+            delegator: None,
+            expires_at: Some(u64::MAX),
+            anonymous: false,
+        }
+    }
+
+    fn binding(subject: &str, action: Action, pattern: Option<&str>) -> BindingRecord {
+        BindingRecord {
+            id: 1,
+            org_id: 1,
+            repo_id: Some(1),
+            subject: subject.to_string(),
+            action: action.as_str().to_string(),
+            ref_pattern: pattern.map(str::to_string),
+            origin: "test".to_string(),
+        }
+    }
+
+    fn repo() -> RepoRecord {
+        RepoRecord {
+            id: 1,
+            org_id: 1,
+            org: "acme".to_string(),
+            name: "widget".to_string(),
+            storage_key: "repo-1".to_string(),
+            visibility: "private".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+        }
+    }
+
+    #[test]
+    fn read_only_scope_cannot_write_even_with_owner_bindings() {
+        let alice = identity("alice", &["repo:read"]);
+        let bindings = [binding("user:alice", Action::ContentsWrite, None)];
+        let decision = Policy::evaluate(
+            &alice,
+            &bindings,
+            Action::ContentsWrite,
+            "acme",
+            Some(&repo()),
+            Some("refs/heads/main"),
+        );
+        assert!(decision.is_err());
+    }
+
+    #[test]
+    fn write_scope_allows_normal_push_and_refuses_force_without_force_scope() {
+        let bob = identity("bob", &["repo:write"]);
+        let bindings = [binding("user:bob", Action::ContentsWrite, None)];
+        assert!(
+            Policy::evaluate(
+                &bob,
+                &bindings,
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main")
+            )
+            .is_ok()
+        );
+        assert!(
+            Policy::evaluate(
+                &bob,
+                &bindings,
+                Action::RefForce,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ref_scoped_scope_and_binding_both_bound_the_push() {
+        let token = identity(
+            "ci",
+            &["repo:acme/widget:contents:write@refs/heads/feature/*"],
+        );
+        let bindings = [binding(
+            "user:ci",
+            Action::ContentsWrite,
+            Some("refs/heads/feature/*"),
+        )];
+        assert!(
+            Policy::evaluate(
+                &token,
+                &bindings,
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/feature/add")
+            )
+            .is_ok()
+        );
+        assert!(
+            Policy::evaluate(
+                &token,
+                &bindings,
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn force_and_delete_are_separate_actions() {
+        let maintainer = identity("m", &["repo:maintain"]);
+        let bindings = [
+            binding("user:m", Action::ContentsWrite, None),
+            binding("user:m", Action::RefForce, None),
+            binding("user:m", Action::RefDelete, None),
+        ];
+        assert!(
+            Policy::evaluate(
+                &maintainer,
+                &bindings,
+                Action::RefDelete,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main")
+            )
+            .is_ok()
+        );
+        let writer = identity("w", &["repo:write"]);
+        let writer_bindings = [binding("user:w", Action::ContentsWrite, None)];
+        assert!(
+            Policy::evaluate(
+                &writer,
+                &writer_bindings,
+                Action::RefForce,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn delegation_intersects_both_subjects() {
+        let mut agent = identity("agent-7", &["repo:write"]);
+        agent.delegator = Some(Delegator {
+            sub: "alice".to_string(),
+            org: None,
+            groups: Vec::new(),
+            roles: Vec::new(),
+        });
+        let bindings = [
+            binding("user:agent-7", Action::ContentsWrite, None),
+            binding("user:alice", Action::ContentsWrite, None),
+        ];
+        assert!(
+            Policy::evaluate(
+                &agent,
+                &bindings,
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main")
+            )
+            .is_ok()
+        );
+
+        let without_user = [binding("user:agent-7", Action::ContentsWrite, None)];
+        assert!(
+            Policy::evaluate(
+                &agent,
+                &without_user,
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn visibility_presets_are_bindings() {
+        let public = visibility_bindings(&VisibilityPreset::Public);
+        assert_eq!(
+            public,
+            vec![
+                ("anonymous", Action::ContentsRead),
+                ("authenticated", Action::ContentsRead)
+            ]
+        );
+        let internal = visibility_bindings(&VisibilityPreset::Internal);
+        assert_eq!(internal, vec![("authenticated", Action::ContentsRead)]);
+        assert!(visibility_bindings(&VisibilityPreset::Private).is_empty());
+
+        let anonymous = Identity::anonymous();
+        let bindings = [
+            binding("anonymous", Action::ContentsRead, None),
+            binding("authenticated", Action::ContentsRead, None),
+        ];
+        assert!(
+            Policy::evaluate(
+                &anonymous,
+                &bindings,
+                Action::ContentsRead,
+                "acme",
+                Some(&repo()),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            Policy::evaluate(
+                &anonymous,
+                &bindings,
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                None
+            )
+            .is_err()
+        );
+
+        let alice = identity("alice", &["repo:read"]);
+        assert!(
+            Policy::evaluate(
+                &alice,
+                &bindings,
+                Action::ContentsRead,
+                "acme",
+                Some(&repo()),
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn glob_matches_namespaces() {
+        assert!(ref_matches("refs/heads/feature/*", "refs/heads/feature/a"));
+        assert!(!ref_matches("refs/heads/feature/*", "refs/heads/main"));
+        assert!(ref_matches("refs/tags/v?", "refs/tags/v1"));
+        assert!(!ref_matches("refs/tags/v?", "refs/tags/v10"));
+        assert!(ref_matches("*", "refs/heads/main"));
+    }
+}
