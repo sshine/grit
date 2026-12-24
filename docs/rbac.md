@@ -1,0 +1,188 @@
+# RBAC and token scopes
+
+Grit has one permission vocabulary: eight actions. Roles and visibility presets are bundles of actions and expand into ordinary bindings. Every decision also requires the caller's token scope to allow the action; scopes are an upper bound and bindings can narrow them, never widen them.
+
+## Actions
+
+| Action | Applies to | Meaning |
+|---|---|---|
+| `org:read` | organisation | List or read an organisation |
+| `org:manage` | organisation | Manage organisation bindings |
+| `repo:create` | organisation | Create a repository in the organisation |
+| `repo:manage` | repository | Rename, change default branch, delete a repository, change visibility, manage repository bindings |
+| `contents:read` | repository/ref | Read refs, commits, trees, blobs, diffs, Git fetch/advertise |
+| `contents:write` | repository/ref | Create or update refs, accept pushes and receive-pack advertisements |
+| `ref:force` | repository/ref | Allow a non-fast-forward update (also requires `contents:write`) |
+| `ref:delete` | repository/ref | Delete a ref |
+
+There is no admin role or implicit ordering between actions. A binding for `repo:manage` does not grant `contents:read`; grant each action or preset you intend.
+
+## Role presets
+
+Presets are named bundles for writing bindings. The API and bootstrap store individual action rows, so a preset is applied by adding its actions as bindings.
+
+| Preset | Actions |
+|---|---|
+| `reader` | `contents:read` |
+| `writer` | `contents:read`, `contents:write` |
+| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage` |
+| `owner` | all eight actions |
+
+`writer` does not include `ref:force` or `ref:delete`. Force-pushing needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`.
+
+## Bindings
+
+A binding has an organisation, an optional repository, a subject, one action, an optional ref pattern and an origin (`manual`, `bootstrap`, `preset:<visibility>`).
+
+- Organisation bindings have `repo: null`. They are returned by repository binding listings and apply to every repository in the organisation.
+- Repository bindings apply to one repository.
+- A unique index on organisation, repository, subject, action, ref pattern and origin prevents exact duplicates; adding a duplicate returns `409`.
+- Organisation bindings are listed and changed with `/api/v1/orgs/{org}/bindings` and require `org:manage`.
+- Repository bindings are listed and changed with `/api/v1/orgs/{org}/repos/{repo}/bindings` and require `repo:manage`.
+- `ref_pattern` is accepted only for ref-scoped actions (`contents:read`, `contents:write`, `ref:force`, `ref:delete`). Supplying one for an organisation or repository action is rejected with `400`.
+
+Binding request body:
+
+```json
+{
+  "subject": "group:platform",
+  "action": "contents:write",
+  "ref_pattern": "refs/heads/feature/*"
+}
+```
+
+## Subjects
+
+Subjects are matched against claims in the validated OIDC token. Grit does not keep its own user list.
+
+| Subject | Matches |
+|---|---|
+| `anonymous` | A request with no token |
+| `authenticated` | Any request with a valid token |
+| `user:<sub>` or `sub:<sub>` | Token `sub` equals `<sub>` |
+| `group:<name>` | Group list from the token contains `<name>` |
+| `org:<name>` | Token org claim (or `org_id`) equals `<name>` |
+| `role:<name>` | Role list from the token contains `<name>` |
+| `client:<id>` | Token `client_id` or `azp` equals `<id>` |
+
+For a delegated token with an `act` claim, the same action must also be allowed for the delegator using `user`/`group`/`org`/`role` subjects; a delegator cannot match `client` and an `anonymous` binding does not match a delegator.
+
+## Ref patterns
+
+Ref patterns match full ref names such as `refs/heads/main` and `refs/tags/v1`:
+
+- `*` matches any run of characters, including `/`.
+- `?` matches exactly one character.
+
+A binding or scope with no ref pattern applies to all refs. A pattern restricts the action to refs that match. When a request does not name a ref (for example repository listing, `authorize` at request level, or blob reads by raw commit id), a ref-scoped binding or scope with a pattern still counts as a possible grant; the exact ref is checked again during `visible_refs` and `pre_receive` and during ref-aware reads. `list_refs` and HTML ref lists filter each ref name individually.
+
+Ref-scoped checks include:
+
+- `authorize` checks the repository-level capability without a ref name; anonymous write is refused before this.
+- `visible_refs` checks every candidate ref with its exact name.
+- `pre_receive` checks each command: delete needs `ref:delete`; force needs `contents:write` plus `ref:force`; other updates/creates need `contents:write`.
+- `GET .../refs`, commits, tree, blob and HTML reads resolve a ref when one is supplied and check `contents:read` for that ref. Diff checks repository-level `contents:read` because it takes a commit id rather than a ref.
+
+## Visibility presets
+
+Visibility is stored as a preset on the repository and expanded into bindings with origin `preset:<preset>`:
+
+| Preset | Binding added |
+|---|---|
+| `public` | `anonymous` → `contents:read`, `authenticated` → `contents:read` |
+| `internal` | `authenticated` → `contents:read` |
+| `private` | none |
+
+`PUT /api/v1/orgs/{org}/repos/{repo}/visibility` with `{"preset":"public"|"internal"|"private"}` requires `repo:manage`. Changing the preset removes bindings with origin `preset:*` for that repository and inserts the new ones; manual and bootstrap bindings are unchanged. Public read is therefore policy data that can be replaced with any other binding, such as requiring authentication or a group.
+
+## Token scope grammar
+
+A non-anonymous token must carry a scope that allows the requested action. If no scope matches, the request is denied even when a binding would allow it. Anonymous requests skip the scope check and rely on bindings only.
+
+### Global scopes
+
+| Scope | Actions allowed |
+|---|---|
+| `repo:read` | `contents:read` |
+| `repo:write` | `contents:read`, `contents:write` |
+| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete` |
+| `repo:manage` | `repo:manage`, `contents:read` |
+| `repo:create` | `repo:create` |
+| `org:read` | `org:read` |
+| `org:manage` | `org:manage` |
+
+Global repository scopes apply to any organisation and repository. `repo:write` does not allow force-push or delete; those need `repo:maintain` or a scope naming `ref:force`/`ref:delete`.
+
+### Repository-specific scopes
+
+```
+repo:<org>/<repo>:<capability>[@<ref-pattern>]
+```
+
+`<capability>` is one of:
+
+| Capability | Actions allowed |
+|---|---|
+| `read` or `contents:read` | `contents:read` |
+| `write` or `contents:write` | `contents:read`, `contents:write` |
+| `maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete` |
+| `manage` | `repo:manage`, `contents:read` |
+| `ref:force` | `ref:force` |
+| `ref:delete` | `ref:delete` |
+
+The optional `@<ref-pattern>` uses the same `*`/`?` matching and restricts the scope to that ref pattern. Both the token scope pattern and any binding ref pattern must match the ref, so the effective refs are the intersection. `contents:write` alone does not grant `ref:force` or `ref:delete`; a force push with explicit capabilities needs both `contents:write` and `ref:force` (or `write` plus `ref:force`), and a delete needs `ref:delete`.
+
+Examples:
+
+- `repo:acme/widget:contents:write@refs/heads/feature/*` allows normal pushes to feature branches only.
+- `repo:acme/widget:contents:write repo:acme/widget:ref:force@refs/heads/feature/*` allows force-pushing feature branches but nothing on `main`.
+- `repo:acme/widget:read` allows reads in `acme/widget` only.
+
+### Organisation-specific scopes
+
+```
+org:<name>:read
+org:<name>:manage
+```
+
+These allow `org:read` or `org:manage` only when the requested organisation name matches `<name>`. `org:read` and `org:manage` without a name are the global forms.
+
+## Evaluation summary
+
+For an API request or hook decision on an action, organisation, optional repository and optional ref:
+
+1. If the identity is not anonymous, at least one token scope must allow the action on that organisation/repository/ref.
+2. At least one binding for the applicable organisation/repository must name a matching subject, action and ref pattern.
+3. If the token has an `act` delegator, at least one additional matching binding must allow the delegator the same action and ref pattern.
+4. The result is written to `audit_events` with the identity, resource, action, refname, decision and denial reason.
+
+## Bootstrap JSON
+
+Startup applies the file named by `GRIT_BOOTSTRAP`:
+
+```json
+{
+  "orgs": ["acme"],
+  "bindings": [
+    {
+      "org": "acme",
+      "repo": null,
+      "subject": "user:<sub>",
+      "action": "org:manage"
+    }
+  ]
+}
+```
+
+Fields:
+
+- `orgs` — list of organisation names to create if missing.
+- `bindings[].org` — required organisation name; must exist in `orgs` or already in the database.
+- `bindings[].repo` — optional repository name; when present the repository must already exist in that organisation.
+- `bindings[].subject` — required subject in the grammar above.
+- `bindings[].action` — required action name.
+- `bindings[].ref_pattern` — optional ref pattern.
+
+The bootstrap step fails loudly on unknown `org` or `repo`, unknown subject/action or malformed JSON, and startup does not continue. It is idempotent: missing organisations are created and bindings are inserted with `INSERT OR IGNORE` under origin `bootstrap`, so repeated startups leave existing rows untouched.
+
+A typical initial setup grants an owner `org:manage`, `org:read`, `repo:create` and repository actions, and grants readers or writers a repository binding or visibility preset.
