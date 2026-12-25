@@ -65,6 +65,14 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
     );
 
     assert_eq!(
+        doc["paths"]["/api/v1/orgs"]["post"]["operationId"],
+        "createOrg"
+    );
+    assert!(
+        doc["paths"]["/api/v1/orgs"]["post"]["requestBody"].is_object(),
+        "create organisation request body missing"
+    );
+    assert_eq!(
         doc["paths"]["/api/v1/orgs/{org}/repos"]["post"]["operationId"],
         "createRepo"
     );

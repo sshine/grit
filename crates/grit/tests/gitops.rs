@@ -6,8 +6,8 @@ use anyhow::{Result, anyhow, ensure};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::{
-    Harness, add_binding, authorize_context, get, grant_org_repo_admin, identity, post_json,
-    post_receive, pre_receive, put_json, ref_command,
+    Harness, add_binding, authorize_context, form_body, get, grant_org_repo_admin, identity,
+    post_form, post_json, post_receive, pre_receive, put_json, ref_command,
 };
 use grit::config_files::{self, CONFIG_REPO, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG, repo_file_path};
 use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, GitBackend};
@@ -1084,6 +1084,912 @@ async fn initialize_seeds_config_repos_from_bootstrap_once() -> Result<()> {
         harness.backend.commits(&config_repo_before).len(),
         commits_after_delete,
         "initialize must not create another config repo commit"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn header_create_menu_only_shows_available_actions() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+
+    let anonymous = get(&harness.router, "/", None).await?;
+    assert_eq!(anonymous.status, StatusCode::OK);
+    let anonymous_html = anonymous.text();
+    assert!(!anonymous_html.contains("New repository"));
+    assert!(!anonymous_html.contains("New organization"));
+    assert!(!anonymous_html.contains("href=\"/new\""));
+    assert!(!anonymous_html.contains("href=\"/new/org\""));
+
+    let reader = get(&harness.router, "/", Some("alice-read")).await?;
+    assert_eq!(reader.status, StatusCode::OK);
+    let reader_html = reader.text();
+    assert!(!reader_html.contains("New repository"));
+    assert!(!reader_html.contains("New organization"));
+    assert!(!reader_html.contains("create-dropdown"));
+
+    add_binding(
+        &harness.store,
+        &org,
+        None,
+        "user:alice",
+        Action::RepoCreate,
+        None,
+    )?;
+    let repository_only = get(&harness.router, "/", Some("alice-owner")).await?;
+    assert_eq!(repository_only.status, StatusCode::OK);
+    let repository_html = repository_only.text();
+    assert!(repository_html.contains("create-dropdown"));
+    assert!(repository_html.contains("href=\"/new\""));
+    assert!(repository_html.contains("New repository"));
+    assert!(!repository_html.contains("New organization"));
+    assert!(!repository_html.contains("href=\"/new/org\""));
+
+    add_binding(
+        &harness.store,
+        &org,
+        None,
+        "user:alice",
+        Action::OrgManage,
+        None,
+    )?;
+    let both = get(&harness.router, "/", Some("alice-owner")).await?;
+    assert_eq!(both.status, StatusCode::OK);
+    let both_html = both.text();
+    assert!(both_html.contains("href=\"/new\""));
+    assert!(both_html.contains("New repository"));
+    assert!(both_html.contains("href=\"/new/org\""));
+    assert!(both_html.contains("New organization"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_repository_form_creates_one_config_commit_and_validates_input() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    grant_org_repo_admin(&harness.store, &org, "user:alice")?;
+
+    let anonymous = get(&harness.router, "/new?org=acme", None).await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let reader = get(&harness.router, "/new?org=acme", Some("alice-read")).await?;
+    assert_eq!(reader.status, StatusCode::FORBIDDEN);
+
+    let page = get(&harness.router, "/new?org=acme", Some("alice-owner")).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("Create a new repository"));
+    assert!(html.contains("<span class=\"step-number\">1</span> General"));
+    assert!(html.contains("<span class=\"step-number\">2</span> Configuration"));
+    assert!(html.contains("name=\"org\""));
+    assert!(html.contains("value=\"acme\" selected"));
+    assert!(html.contains("name=\"name\""));
+    assert!(html.contains("name=\"description\""));
+    assert!(html.contains("0 / 350 characters"));
+    assert!(html.contains("name=\"visibility\""));
+    assert!(html.contains("value=\"public\">Public</option>"));
+    assert!(html.contains("value=\"internal\">Internal</option>"));
+    assert!(html.contains("value=\"private\" selected>Private</option>"));
+    assert!(html.contains("name=\"default_branch\""));
+    assert!(html.contains("value=\"main\""));
+    assert!(html.contains(">Create repository</button>"));
+    for omitted in [
+        "Start with a template",
+        "Add README",
+        ".gitignore",
+        "Choose a license",
+        "Hash algorithm",
+    ] {
+        assert!(!html.contains(omitted), "unexpected field: {omitted}");
+    }
+
+    let request = form_body(&[
+        ("org", "acme"),
+        ("name", "widget"),
+        ("description", "A widget repository"),
+        ("visibility", "internal"),
+        ("default_branch", "trunk"),
+    ]);
+    let created = post_form(&harness.router, "/new", Some("alice-owner"), &request).await?;
+    assert_eq!(created.status, StatusCode::FOUND);
+    assert_eq!(created.header("location"), Some("/r/acme/widget"));
+
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let commits = harness.backend.commits(&config_repo.storage_key);
+    let last = commits
+        .last()
+        .ok_or_else(|| anyhow!("missing config commit"))?;
+    assert_eq!(last.message, "Create repository acme/widget");
+    assert_eq!(last.author.name, "alice");
+    assert_eq!(last.author.email, "alice@oidc.invalid");
+    let files = harness.backend.latest_files(&config_repo.storage_key);
+    let parsed = config_files::validate_org_files(
+        &files
+            .iter()
+            .map(|(path, content)| Ok((path.clone(), String::from_utf8(content.clone())?)))
+            .collect::<Result<BTreeMap<_, _>>>()?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    let widget = parsed
+        .repos
+        .get("widget")
+        .ok_or_else(|| anyhow!("widget config missing"))?;
+    assert_eq!(widget.description, "A widget repository");
+    assert_eq!(widget.visibility, VisibilityPreset::Internal);
+    assert_eq!(widget.default_branch, "refs/heads/trunk");
+    let widget_record = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget record missing"))?;
+    assert_eq!(
+        widget.storage_key.as_deref(),
+        Some(widget_record.storage_key.as_str())
+    );
+    assert!(
+        harness
+            .backend
+            .commits(&widget_record.storage_key)
+            .is_empty(),
+        "new repository must start empty"
+    );
+
+    let commit_count = commits.len();
+    let duplicate = post_form(&harness.router, "/new", Some("alice-owner"), &request).await?;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    let duplicate_html = duplicate.text();
+    assert!(duplicate_html.contains("already exists"));
+    assert!(duplicate_html.contains("value=\"widget\""));
+    assert!(duplicate_html.contains("A widget repository"));
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commit_count
+    );
+
+    let long_description = "x".repeat(351);
+    let too_long = form_body(&[
+        ("org", "acme"),
+        ("name", "longdesc"),
+        ("description", &long_description),
+        ("visibility", "public"),
+        ("default_branch", "main"),
+    ]);
+    let too_long_response =
+        post_form(&harness.router, "/new", Some("alice-owner"), &too_long).await?;
+    assert_eq!(too_long_response.status, StatusCode::BAD_REQUEST);
+    assert!(too_long_response.text().contains("350"));
+
+    let bad_name = form_body(&[
+        ("org", "acme"),
+        ("name", "bad/name"),
+        ("description", "x"),
+        ("visibility", "public"),
+        ("default_branch", "main"),
+    ]);
+    let bad_name_response =
+        post_form(&harness.router, "/new", Some("alice-owner"), &bad_name).await?;
+    assert_eq!(bad_name_response.status, StatusCode::BAD_REQUEST);
+    assert!(
+        bad_name_response
+            .text()
+            .contains("repository names may use")
+    );
+
+    let unauthorized = post_form(
+        &harness.router,
+        "/new",
+        Some("alice-read"),
+        &form_body(&[
+            ("org", "acme"),
+            ("name", "forbidden"),
+            ("visibility", "public"),
+            ("default_branch", "main"),
+        ]),
+    )
+    .await?;
+    assert_eq!(unauthorized.status, StatusCode::FORBIDDEN);
+
+    let api_too_long = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "apilong", "description": long_description }),
+    )
+    .await?;
+    assert_eq!(api_too_long.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commit_count
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_organization_form_and_api_seed_root_and_org_config() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    grant_org_repo_admin(&harness.store, &org, "user:alice")?;
+    harness.state.gitops.initialize(None).await?;
+
+    let anonymous = get(&harness.router, "/new/org", None).await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let reader = get(&harness.router, "/new/org", Some("alice-read")).await?;
+    assert_eq!(reader.status, StatusCode::FORBIDDEN);
+    let page = get(&harness.router, "/new/org", Some("alice-owner")).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("Create a new organization"));
+    assert!(html.contains("Organization name"));
+    assert!(html.contains("Default repository visibility"));
+    assert!(html.contains("Default repository branch"));
+    assert!(html.contains("value=\"main\""));
+    assert!(html.contains(">Create organization</button>"));
+
+    // Put a template binding in _root/_config/org-template.toml.
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+    let root_doc = get(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(root_doc.status, StatusCode::OK);
+    let root_doc_json = root_doc.json()?;
+    let template_file = root_doc_json["files"]
+        .as_array()
+        .ok_or_else(|| anyhow!("files missing"))?
+        .iter()
+        .find(|file| file["path"] == "org-template.toml")
+        .ok_or_else(|| anyhow!("org-template.toml missing"))?;
+    let mut template = config_files::parse_org_file(
+        template_file["content"]
+            .as_str()
+            .ok_or_else(|| anyhow!("template content missing"))?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    template.bindings.push(config_files::BindingSpec {
+        subject: "group:devs".to_string(),
+        action: "org:read".to_string(),
+        ref_pattern: None,
+    });
+    let template_rendered =
+        config_files::render_org_file(&template).map_err(|error| anyhow!(error))?;
+    let updated_template = put_json(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": root_doc_json["head"],
+            "files": [{ "path": "org-template.toml", "content": template_rendered }]
+        }),
+    )
+    .await?;
+    assert_eq!(updated_template.status, StatusCode::OK);
+    let root_commits_before = harness.backend.commits(&root_repo.storage_key).len();
+
+    let created = post_form(
+        &harness.router,
+        "/new/org",
+        Some("alice-owner"),
+        &form_body(&[
+            ("name", "beta"),
+            ("description", "Beta organisation"),
+            ("visibility", "public"),
+            ("default_branch", "develop"),
+        ]),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::FOUND);
+    assert_eq!(
+        created.header("location"),
+        Some("/r/beta/_config?view=settings")
+    );
+    let root_commits = harness.backend.commits(&root_repo.storage_key);
+    assert_eq!(root_commits.len(), root_commits_before + 1);
+    let root_last = root_commits
+        .last()
+        .ok_or_else(|| anyhow!("missing root commit"))?;
+    assert_eq!(root_last.message, "Create organisation beta");
+    assert_eq!(root_last.author.name, "alice");
+    let root_files = harness.backend.latest_files(&root_repo.storage_key);
+    let orgs_toml = String::from_utf8(
+        root_files
+            .get("orgs.toml")
+            .cloned()
+            .ok_or_else(|| anyhow!("orgs.toml missing"))?,
+    )?;
+    let orgs = config_files::parse_orgs_file(&orgs_toml).map_err(|error| anyhow!(error))?;
+    assert_eq!(orgs.orgs, vec!["acme".to_string(), "beta".to_string()]);
+
+    let beta = harness
+        .store
+        .find_org("beta")?
+        .ok_or_else(|| anyhow!("beta org missing"))?;
+    assert_eq!(beta.description, "Beta organisation");
+    let beta_repo = harness
+        .store
+        .find_repo("beta", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("beta/_config missing"))?;
+    let beta_commits = harness.backend.commits(&beta_repo.storage_key);
+    assert_eq!(beta_commits.len(), 1);
+    assert_eq!(
+        beta_commits[0].message,
+        "Initialize organisation configuration"
+    );
+    assert_eq!(beta_commits[0].author.name, "alice");
+    let beta_files = harness.backend.latest_files(&beta_repo.storage_key);
+    let beta_org = config_files::parse_org_file(std::str::from_utf8(
+        beta_files
+            .get(ORG_FILE)
+            .ok_or_else(|| anyhow!("beta org.toml missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(beta_org.org.description, "Beta organisation");
+    let binding_pairs = beta_org
+        .bindings
+        .iter()
+        .map(|binding| (binding.subject.as_str(), binding.action.as_str()))
+        .collect::<Vec<_>>();
+    assert!(binding_pairs.contains(&("group:devs", "org:read")));
+    assert!(binding_pairs.contains(&("user:alice", "org:manage")));
+    assert!(binding_pairs.contains(&("user:alice", "repo:create")));
+    assert_eq!(
+        beta_org.bindings.len(),
+        3,
+        "template and creator bindings should be deduplicated"
+    );
+    let beta_defaults = config_files::parse_repo_defaults(std::str::from_utf8(
+        beta_files
+            .get("defaults.toml")
+            .ok_or_else(|| anyhow!("beta defaults.toml missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(beta_defaults.repo.visibility.as_deref(), Some("public"));
+    assert_eq!(
+        beta_defaults.repo.default_branch.as_deref(),
+        Some("refs/heads/develop")
+    );
+    assert!(beta_files.contains_key(&repo_file_path(CONFIG_REPO)));
+    let store_bindings = harness.store.list_bindings_for_org(beta.id)?;
+    assert!(
+        store_bindings
+            .iter()
+            .any(|binding| { binding.subject == "user:alice" && binding.action == "org:manage" })
+    );
+    assert!(
+        store_bindings
+            .iter()
+            .any(|binding| { binding.subject == "user:alice" && binding.action == "repo:create" })
+    );
+
+    let root_commits_after = harness.backend.commits(&root_repo.storage_key).len();
+    let repeated_root = post_form(
+        &harness.router,
+        "/new/org",
+        Some("alice-owner"),
+        &form_body(&[
+            ("name", "_root"),
+            ("description", "nope"),
+            ("visibility", "public"),
+            ("default_branch", "main"),
+        ]),
+    )
+    .await?;
+    assert_eq!(repeated_root.status, StatusCode::BAD_REQUEST);
+    assert!(repeated_root.text().contains("_root"));
+    assert_eq!(
+        harness.backend.commits(&root_repo.storage_key).len(),
+        root_commits_after
+    );
+    let existing = post_form(
+        &harness.router,
+        "/new/org",
+        Some("alice-owner"),
+        &form_body(&[
+            ("name", "acme"),
+            ("description", "duplicate"),
+            ("visibility", "public"),
+            ("default_branch", "main"),
+        ]),
+    )
+    .await?;
+    assert_eq!(existing.status, StatusCode::CONFLICT);
+    assert!(existing.text().contains("already exists"));
+    assert_eq!(
+        harness.backend.commits(&root_repo.storage_key).len(),
+        root_commits_after
+    );
+
+    let api_anonymous = post_json(
+        &harness.router,
+        "/api/v1/orgs",
+        None,
+        &json!({ "name": "gamma" }),
+    )
+    .await?;
+    assert_eq!(api_anonymous.status, StatusCode::UNAUTHORIZED);
+    let api_forbidden = post_json(
+        &harness.router,
+        "/api/v1/orgs",
+        Some("alice-read"),
+        &json!({ "name": "gamma" }),
+    )
+    .await?;
+    assert_eq!(api_forbidden.status, StatusCode::FORBIDDEN);
+    let api_created = post_json(
+        &harness.router,
+        "/api/v1/orgs",
+        Some("alice-owner"),
+        &json!({
+            "name": "gamma",
+            "description": "Gamma",
+            "visibility": "private",
+            "default_branch": "main"
+        }),
+    )
+    .await?;
+    assert_eq!(api_created.status, StatusCode::CREATED);
+    let api_json = api_created.json()?;
+    assert_eq!(api_json["name"], "gamma");
+    assert_eq!(api_json["description"], "Gamma");
+    let gamma_repo = harness
+        .store
+        .find_repo("gamma", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("gamma/_config missing"))?;
+    let gamma_files = harness.backend.latest_files(&gamma_repo.storage_key);
+    let gamma_defaults = config_files::parse_repo_defaults(std::str::from_utf8(
+        gamma_files
+            .get("defaults.toml")
+            .ok_or_else(|| anyhow!("gamma defaults missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(gamma_defaults.repo.visibility.as_deref(), Some("private"));
+    assert_eq!(
+        gamma_defaults.repo.default_branch.as_deref(),
+        Some("refs/heads/main")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Result<()> {
+    let (harness, org) = seeded_harness().await?;
+    let _ = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "widget", "visibility": "public" }),
+    )
+    .await?;
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+
+    let normal_repo_page = get(&harness.router, "/r/acme/widget", Some("alice-owner")).await?;
+    assert_eq!(normal_repo_page.status, StatusCode::OK);
+    let normal_html = normal_repo_page.text();
+    assert!(!normal_html.contains("view=settings"));
+    assert!(normal_html.contains("class=\"repo-tabs\""));
+
+    let edit_page = get(
+        &harness.router,
+        "/r/acme/_config?view=edit",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(edit_page.status, StatusCode::OK);
+    let edit_html = edit_page.text();
+    assert!(edit_html.contains("href=\"/r/acme/_config?view=settings\""));
+    let edit_index = edit_html
+        .find("> Edit</a>")
+        .ok_or_else(|| anyhow!("Edit tab missing"))?;
+    let settings_index = edit_html
+        .find("> Settings</a>")
+        .ok_or_else(|| anyhow!("Settings tab missing"))?;
+    assert!(edit_index < settings_index);
+
+    let settings_page = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(settings_page.status, StatusCode::OK);
+    let settings_html = settings_page.text();
+    assert!(
+        settings_html.contains("class=\"repo-tab active\" href=\"/r/acme/_config?view=settings\"")
+    );
+    assert!(settings_html.contains("action=\"/r/acme/_config?view=settings\""));
+    assert!(settings_html.contains("Organisation description"));
+    assert!(settings_html.contains("Default repository visibility"));
+    assert!(settings_html.contains("Default repository branch"));
+    assert!(settings_html.contains("value=\"user:alice\""));
+    assert!(settings_html.contains("name=\"binding_action\""));
+    assert!(settings_html.contains("data-add-binding"));
+
+    let read_only = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(read_only.status, StatusCode::OK);
+    let read_only_html = read_only.text();
+    assert_eq!(read_only_html.matches("settings-banner").count(), 1);
+    assert!(read_only_html.contains("Read-only"));
+    assert!(read_only_html.contains("disabled"));
+
+    let (head, before_files) = harness.state.gitops.load_files(&config_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("config head missing"))?;
+    let config_file_before = before_files
+        .get(&repo_file_path(CONFIG_REPO))
+        .cloned()
+        .ok_or_else(|| anyhow!("repos/_config.toml missing"))?;
+    let widget_file_before = before_files
+        .get(&repo_file_path("widget"))
+        .cloned()
+        .ok_or_else(|| anyhow!("repos/widget.toml missing"))?;
+    let commits_before = harness.backend.commits(&config_repo.storage_key).len();
+
+    let body = form_body(&[
+        ("base_commit", &head),
+        ("description", "Acme updated"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+        ("binding_subject", "user:alice"),
+        ("binding_action", "org:manage"),
+        ("binding_ref_pattern", ""),
+        ("binding_subject", "group:devs"),
+        ("binding_action", "contents:write"),
+        ("binding_ref_pattern", "refs/heads/feature/*"),
+    ]);
+    let saved = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &body,
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    assert_eq!(
+        saved.header("location"),
+        Some("/r/acme/_config?view=settings")
+    );
+    let commits = harness.backend.commits(&config_repo.storage_key);
+    assert_eq!(commits.len(), commits_before + 1);
+    let last = commits.last().ok_or_else(|| anyhow!("missing commit"))?;
+    assert_eq!(last.message, "Update organisation settings");
+    assert_eq!(last.author.name, "alice");
+    let files = harness.backend.latest_files(&config_repo.storage_key);
+    let resolved = config_files::validate_org_files(
+        &files
+            .iter()
+            .map(|(path, content)| Ok((path.clone(), String::from_utf8(content.clone())?)))
+            .collect::<Result<BTreeMap<_, _>>>()?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(resolved.description, "Acme updated");
+    assert_eq!(resolved.org_bindings.len(), 2);
+    assert!(
+        resolved.org_bindings.iter().any(|binding| {
+            binding.subject == "user:alice" && binding.action == Action::OrgManage
+        })
+    );
+    assert!(resolved.org_bindings.iter().any(|binding| {
+        binding.subject == "group:devs"
+            && binding.action == Action::ContentsWrite
+            && binding.ref_pattern.as_deref() == Some("refs/heads/feature/*")
+    }));
+    let defaults = config_files::parse_repo_defaults(std::str::from_utf8(
+        files
+            .get("defaults.toml")
+            .ok_or_else(|| anyhow!("defaults.toml missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(defaults.repo.visibility.as_deref(), Some("private"));
+    assert_eq!(
+        defaults.repo.default_branch.as_deref(),
+        Some("refs/heads/trunk")
+    );
+    assert_eq!(
+        String::from_utf8(files[&repo_file_path(CONFIG_REPO)].clone())?,
+        config_file_before
+    );
+    assert_eq!(
+        String::from_utf8(files[&repo_file_path("widget")].clone())?,
+        widget_file_before
+    );
+    assert_eq!(
+        harness
+            .store
+            .find_org("acme")?
+            .ok_or_else(|| anyhow!("acme missing"))?
+            .description,
+        "Acme updated"
+    );
+    let org_bindings = harness.store.list_bindings_for_org(org.id)?;
+    assert!(org_bindings.iter().any(|binding| {
+        binding.subject == "group:devs"
+            && binding.action == "contents:write"
+            && binding.ref_pattern.as_deref() == Some("refs/heads/feature/*")
+    }));
+
+    let commit_count = commits.len();
+    let stale = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &body,
+    )
+    .await?;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert!(
+        stale
+            .text()
+            .contains("configuration changed since it was loaded")
+    );
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commit_count
+    );
+
+    let (current_head, _) = harness.state.gitops.load_files(&config_repo).await?;
+    let current_head = current_head.ok_or_else(|| anyhow!("head missing"))?;
+    let invalid_binding = form_body(&[
+        ("base_commit", &current_head),
+        ("description", "Acme updated"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+        ("binding_subject", "not-a-subject"),
+        ("binding_action", "org:manage"),
+    ]);
+    let invalid_binding_response = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &invalid_binding,
+    )
+    .await?;
+    assert_eq!(invalid_binding_response.status, StatusCode::BAD_REQUEST);
+    assert!(
+        invalid_binding_response
+            .text()
+            .contains("invalid binding subject")
+    );
+
+    let invalid_branch = form_body(&[
+        ("base_commit", &current_head),
+        ("description", "Acme updated"),
+        ("visibility", "private"),
+        ("default_branch", "bad branch"),
+        ("binding_subject", "user:alice"),
+        ("binding_action", "org:manage"),
+    ]);
+    let invalid_branch_response = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &invalid_branch,
+    )
+    .await?;
+    assert_eq!(invalid_branch_response.status, StatusCode::BAD_REQUEST);
+
+    let forbidden = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-read"),
+        &invalid_branch,
+    )
+    .await?;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commit_count
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+
+    let page = get(
+        &harness.router,
+        "/r/_root/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("class=\"repo-tab active\" href=\"/r/_root/_config?view=settings\""));
+    assert!(html.contains("Instance settings"));
+    assert!(html.contains("name=\"site_title\""));
+    assert!(html.contains("name=\"site_subtitle\""));
+    assert!(html.contains("name=\"site_description\""));
+    assert!(html.contains("name=\"allow_mutations\""));
+    assert!(html.contains("name=\"hide_underscore_repos\""));
+    assert!(html.contains("name=\"hide_unauthorized_pages\""));
+    assert!(html.contains("value=\"grit\""));
+
+    let read_only = get(
+        &harness.router,
+        "/r/_root/_config?view=settings",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(read_only.status, StatusCode::OK);
+    let read_only_html = read_only.text();
+    assert_eq!(read_only_html.matches("settings-banner").count(), 1);
+    assert!(read_only_html.contains("Read-only"));
+
+    let (head, before_files) = harness.state.gitops.load_files(&root_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("root head missing"))?;
+    let orgs_before = before_files.get("orgs.toml").cloned();
+    let template_before = before_files.get("org-template.toml").cloned();
+    let repo_defaults_before = before_files.get("repo-defaults.toml").cloned();
+    let commits_before = harness.backend.commits(&root_repo.storage_key).len();
+
+    let body = form_body(&[
+        ("base_commit", &head),
+        ("site_title", "Gritty Forge"),
+        ("site_subtitle", "Git home"),
+        ("site_description", "A configured description"),
+        ("allow_mutations", "true"),
+        ("hide_underscore_repos", "false"),
+        ("hide_unauthorized_pages", "false"),
+    ]);
+    let saved = post_form(
+        &harness.router,
+        "/r/_root/_config?view=settings",
+        Some("alice-owner"),
+        &body,
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    assert_eq!(
+        saved.header("location"),
+        Some("/r/_root/_config?view=settings")
+    );
+    let commits = harness.backend.commits(&root_repo.storage_key);
+    assert_eq!(commits.len(), commits_before + 1);
+    let last = commits
+        .last()
+        .ok_or_else(|| anyhow!("root commit missing"))?;
+    assert_eq!(last.message, "Update root configuration settings");
+    assert_eq!(last.author.name, "alice");
+    let files = harness.backend.latest_files(&root_repo.storage_key);
+    let config = config_files::parse_root_config(std::str::from_utf8(
+        files
+            .get(ROOT_CONFIG_FILE)
+            .ok_or_else(|| anyhow!("config.toml missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(config.site.title, "Gritty Forge");
+    assert_eq!(config.site.subtitle, "Git home");
+    assert_eq!(config.site.description, "A configured description");
+    assert!(config.gitops.allow_mutations);
+    assert!(!config.display.hide_underscore_repos);
+    assert!(!config.display.hide_unauthorized_pages);
+    assert_eq!(
+        files
+            .get("orgs.toml")
+            .map(|value| String::from_utf8_lossy(value).into_owned()),
+        orgs_before
+    );
+    assert_eq!(
+        files
+            .get("org-template.toml")
+            .map(|value| String::from_utf8_lossy(value).into_owned()),
+        template_before
+    );
+    assert_eq!(
+        files
+            .get("repo-defaults.toml")
+            .map(|value| String::from_utf8_lossy(value).into_owned()),
+        repo_defaults_before
+    );
+    let settings = harness.state.gitops.site_settings()?;
+    assert_eq!(settings.title, "Gritty Forge");
+    assert!(!harness.state.gitops.hide_underscore_repos()?);
+    assert!(!harness.state.gitops.hide_unauthorized_pages()?);
+    let landing = get(&harness.router, "/", None).await?;
+    assert_eq!(landing.status, StatusCode::OK);
+    assert!(landing.text().contains("Gritty Forge"));
+
+    let commit_count = commits.len();
+    let stale = post_form(
+        &harness.router,
+        "/r/_root/_config?view=settings",
+        Some("alice-owner"),
+        &body,
+    )
+    .await?;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert!(
+        stale
+            .text()
+            .contains("configuration changed since it was loaded")
+    );
+    assert_eq!(
+        harness.backend.commits(&root_repo.storage_key).len(),
+        commit_count
+    );
+
+    let forbidden = post_form(
+        &harness.router,
+        "/r/_root/_config?view=settings",
+        Some("alice-read"),
+        &form_body(&[
+            ("base_commit", &head),
+            ("site_title", "Nope"),
+            ("site_subtitle", "Nope"),
+            ("site_description", "Nope"),
+        ]),
+    )
+    .await?;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness.backend.commits(&root_repo.storage_key).len(),
+        commit_count
+    );
+
+    let current_head = harness
+        .backend
+        .commits(&root_repo.storage_key)
+        .last()
+        .ok_or_else(|| anyhow!("root head missing"))?
+        .id
+        .clone();
+    let disable_mutations = form_body(&[
+        ("base_commit", &current_head),
+        ("site_title", "Gritty Forge"),
+        ("site_subtitle", "Git home"),
+        ("site_description", "A configured description"),
+        ("allow_mutations", "false"),
+        ("hide_underscore_repos", "false"),
+        ("hide_unauthorized_pages", "false"),
+    ]);
+    let disabled = post_form(
+        &harness.router,
+        "/r/_root/_config?view=settings",
+        Some("alice-owner"),
+        &disable_mutations,
+    )
+    .await?;
+    assert_eq!(disabled.status, StatusCode::FOUND);
+    assert!(!harness.state.gitops.mutations_allowed()?);
+    let acme_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme config missing"))?;
+    let acme_commits_before = harness.backend.commits(&acme_repo.storage_key).len();
+    let blocked = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", "whatever"),
+            ("description", "Blocked"),
+            ("visibility", "private"),
+            ("default_branch", "main"),
+        ]),
+    )
+    .await?;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness.backend.commits(&acme_repo.storage_key).len(),
+        acme_commits_before
     );
     Ok(())
 }

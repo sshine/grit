@@ -951,6 +951,230 @@ impl GitOps {
         Ok(())
     }
 
+    /// Create a new organisation by committing it to `_root/_config/orgs.toml`
+    /// and immediately seeding its own `_config` repository with the chosen
+    /// description, defaults, and creator bindings.
+    pub async fn create_org(
+        &self,
+        name: &str,
+        description: &str,
+        visibility: VisibilityPreset,
+        default_branch: &str,
+        creator_subject: &str,
+        identity: &CommitIdentity,
+    ) -> Result<OrgRecord, GitOpsError> {
+        config_files::validate_org_name(name).map_err(GitOpsError::Config)?;
+        if name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "the reserved `_root` organisation cannot be created".to_string(),
+            ));
+        }
+        let default_branch =
+            config_files::normalize_branch(default_branch).map_err(GitOpsError::Config)?;
+        if self.store.find_org(name)?.is_some() {
+            return Err(GitOpsError::Conflict(format!(
+                "organisation `{name}` already exists"
+            )));
+        }
+
+        let names = self
+            .store
+            .list_orgs()?
+            .into_iter()
+            .filter(|org| org.name != ROOT_ORG)
+            .map(|org| org.name)
+            .collect::<BTreeSet<_>>();
+        let root_repo = self.ensure_root_config(&names).await?;
+        let root_org = self.ensure_root_org().await?;
+        let (head, mut root_files) = self.load_files(&root_repo).await?;
+        let root_bundle =
+            config_files::validate_root_files(&root_files).map_err(GitOpsError::Config)?;
+        if root_bundle.orgs.iter().any(|existing| existing == name)
+            || self.store.find_org(name)?.is_some()
+        {
+            return Err(GitOpsError::Conflict(format!(
+                "organisation `{name}` already exists"
+            )));
+        }
+        let mut orgs = root_bundle.orgs.clone();
+        orgs.push(name.to_string());
+        root_files.insert(
+            ROOT_ORGS_FILE.to_string(),
+            config_files::render_orgs_file(&orgs).map_err(GitOpsError::Config)?,
+        );
+        self.commit_tree(
+            &root_org,
+            &root_repo,
+            head.as_deref(),
+            &root_files,
+            false,
+            &format!("Create organisation {name}"),
+            identity,
+        )
+        .await?;
+
+        let org = self
+            .store
+            .find_org(name)?
+            .ok_or_else(|| GitOpsError::NotFound(format!("organisation `{name}`")))?;
+        let config_repo = self
+            .ensure_config_repo_record(&org, VisibilityPreset::Internal)
+            .await?;
+
+        let mut org_file = root_bundle.org_template.clone();
+        org_file.org.description = description.to_string();
+        let mut bindings = org_file.bindings;
+        bindings.push(BindingSpec {
+            subject: format!("user:{creator_subject}"),
+            action: Action::OrgManage.as_str().to_string(),
+            ref_pattern: None,
+        });
+        bindings.push(BindingSpec {
+            subject: format!("user:{creator_subject}"),
+            action: Action::RepoCreate.as_str().to_string(),
+            ref_pattern: None,
+        });
+        org_file.bindings = dedup_specs(bindings);
+
+        let defaults_file = RepoDefaultsFile {
+            repo: RepoDefaults {
+                visibility: Some(visibility.as_str().to_string()),
+                default_branch: Some(default_branch),
+                archived: root_bundle.repo_defaults.repo.archived,
+            },
+        };
+        let config_repo_file = RepoFile {
+            repo: RepoSection {
+                description: config_repo.description.clone(),
+                storage_key: Some(config_repo.storage_key.clone()),
+                extends: None,
+                visibility: Some(config_repo.visibility.clone()),
+                default_branch: Some(config_repo.default_branch.clone()),
+                archived: Some(config_repo.archived),
+            },
+            bindings: Vec::new(),
+        };
+        let initial = BTreeMap::from([
+            (
+                ORG_FILE.to_string(),
+                config_files::render_org_file(&org_file).map_err(GitOpsError::Config)?,
+            ),
+            (
+                DEFAULTS_FILE.to_string(),
+                config_files::render_repo_defaults(&defaults_file).map_err(GitOpsError::Config)?,
+            ),
+            (
+                repo_file_path(CONFIG_REPO),
+                config_files::render_repo_file(&config_repo_file).map_err(GitOpsError::Config)?,
+            ),
+        ]);
+        self.commit_tree(
+            &org,
+            &config_repo,
+            None,
+            &initial,
+            false,
+            "Initialize organisation configuration",
+            identity,
+        )
+        .await?;
+        self.store
+            .find_org(name)?
+            .ok_or_else(|| GitOpsError::NotFound(format!("organisation `{name}`")))
+    }
+
+    /// Update an organisation's settings in one `_config` commit, touching
+    /// only `org.toml` and `defaults.toml` and preserving other fields.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_org_settings(
+        &self,
+        org: &OrgRecord,
+        repo: &RepoRecord,
+        base: Option<&str>,
+        description: &str,
+        visibility: VisibilityPreset,
+        default_branch: &str,
+        bindings: &[BindingSpec],
+        identity: &CommitIdentity,
+    ) -> Result<CreatedCommit, GitOpsError> {
+        if org.name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "use root settings for the reserved `_root` organisation".to_string(),
+            ));
+        }
+        let default_branch =
+            config_files::normalize_branch(default_branch).map_err(GitOpsError::Config)?;
+        let (_, mut files) = self.load_files(repo).await?;
+        let org_text = files
+            .get(ORG_FILE)
+            .ok_or_else(|| GitOpsError::Config(format!("{ORG_FILE} is required")))?;
+        let mut org_file = config_files::parse_org_file(org_text).map_err(GitOpsError::Config)?;
+        org_file.org.description = description.to_string();
+        let mut validated = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let validated_binding = binding.validate().map_err(GitOpsError::Config)?;
+            validated.push(BindingSpec {
+                subject: validated_binding.subject,
+                action: validated_binding.action.to_string(),
+                ref_pattern: validated_binding.ref_pattern,
+            });
+        }
+        org_file.bindings = validated;
+        files.insert(
+            ORG_FILE.to_string(),
+            config_files::render_org_file(&org_file).map_err(GitOpsError::Config)?,
+        );
+        let defaults_text = files
+            .get(DEFAULTS_FILE)
+            .ok_or_else(|| GitOpsError::Config(format!("{DEFAULTS_FILE} is required")))?;
+        let mut defaults =
+            config_files::parse_repo_defaults(defaults_text).map_err(GitOpsError::Config)?;
+        defaults.repo.visibility = Some(visibility.as_str().to_string());
+        defaults.repo.default_branch = Some(default_branch);
+        files.insert(
+            DEFAULTS_FILE.to_string(),
+            config_files::render_repo_defaults(&defaults).map_err(GitOpsError::Config)?,
+        );
+        self.commit_tree(
+            org,
+            repo,
+            base,
+            &files,
+            false,
+            "Update organisation settings",
+            identity,
+        )
+        .await
+    }
+
+    /// Update `_root/_config/config.toml` in one root configuration commit,
+    /// preserving all other root configuration files.
+    pub async fn update_root_settings(
+        &self,
+        repo: &RepoRecord,
+        base: Option<&str>,
+        config: RootConfigFile,
+        identity: &CommitIdentity,
+    ) -> Result<CreatedCommit, GitOpsError> {
+        let root_org = self.ensure_root_org().await?;
+        let (_, mut files) = self.load_files(repo).await?;
+        config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
+        files.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            config_files::render_root_config(&config).map_err(GitOpsError::Config)?,
+        );
+        self.commit_tree(
+            &root_org,
+            repo,
+            base,
+            &files,
+            false,
+            "Update root configuration settings",
+            identity,
+        )
+        .await
+    }
+
     pub async fn apply_config_push(
         &self,
         repo: &RepoRecord,

@@ -29,6 +29,7 @@ use crate::model::{
     Action, AuditEvent, BindingRecord, Identity, OrgRecord, RepoRecord, VisibilityPreset,
 };
 use crate::policy::Policy;
+use crate::profile::ProfileService;
 use crate::proto::enroute::common::v1alpha1::RepoKey;
 use crate::proto::enroute::hook::v1alpha1 as hook;
 use crate::store::{Store, StoreError};
@@ -62,6 +63,7 @@ pub struct AppState {
     pub oidc_client_id: String,
     pub oidc_audience: String,
     pub web_auth: Arc<WebAuth>,
+    pub profiles: Arc<ProfileService>,
 }
 
 impl AppState {
@@ -97,6 +99,7 @@ impl AppState {
             oidc_client_id: oidc.client_id,
             oidc_audience: oidc.audience,
             web_auth,
+            profiles: Arc::new(ProfileService::new()),
         })
     }
 
@@ -106,7 +109,10 @@ impl AppState {
             .api_route("/healthz", get_with(healthz, doc_healthz))
             .api_route("/api/v1/openapi.json", get_with(openapi_json, doc_openapi))
             .api_route("/api/v1/me", get_with(me, doc_me))
-            .api_route("/api/v1/orgs", get_with(list_orgs, doc_list_orgs))
+            .api_route(
+                "/api/v1/orgs",
+                get_with(list_orgs, doc_list_orgs).post_with(create_org, doc_create_org),
+            )
             .api_route(
                 "/api/v1/orgs/{org}",
                 aide::axum::routing::patch_with(rename_org, doc_rename_org)
@@ -181,6 +187,10 @@ impl AppState {
             .route("/ui/site.js", axum::routing::get(crate::html::ui_site_js))
             .route("/ui/logo/{name}", axum::routing::get(crate::html::ui_logo))
             .route(
+                "/ui/avatar/{key}",
+                axum::routing::get(crate::html::ui_avatar),
+            )
+            .route(
                 "/r/{org}/{repo}/commits",
                 axum::routing::get(crate::html::commits_page),
             )
@@ -206,11 +216,19 @@ impl AppState {
             .route("/logout", axum::routing::get(crate::html::logout))
             .route(
                 "/r/{org}/{repo}",
-                axum::routing::get(crate::html::repo_page),
+                axum::routing::get(crate::html::repo_page).post(crate::html::repo_settings_post),
             )
             .route(
                 "/r/{org}/{repo}/config",
                 axum::routing::get(crate::html::config_page),
+            )
+            .route(
+                "/new",
+                axum::routing::get(crate::html::new_repo_page).post(crate::html::create_repo_form),
+            )
+            .route(
+                "/new/org",
+                axum::routing::get(crate::html::new_org_page).post(crate::html::create_org_form),
             );
         let router = app.finish_api_with(&mut api, |api| {
             api.security_scheme(
@@ -459,18 +477,24 @@ pub fn extract_token(headers: &HeaderMap) -> Result<Option<String>, String> {
     Err(format!("unsupported authorization scheme `{scheme}`"))
 }
 
+pub(crate) async fn verify_identity(state: &AppState, token: &str) -> Result<Identity, AuthError> {
+    let identity = state.verifier.verify(token).await?;
+    Ok(state
+        .profiles
+        .enrich(&state.store, state.verifier.as_ref(), token, identity)
+        .await)
+}
+
 pub async fn authenticate_optional(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Identity, ApiError> {
     match extract_token(headers) {
-        Ok(Some(token)) => state
-            .verifier
-            .verify(&token)
+        Ok(Some(token)) => verify_identity(state, &token)
             .await
             .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
         Ok(None) => match session_token(headers) {
-            Some(token) => match state.verifier.verify(&token).await {
+            Some(token) => match verify_identity(state, &token).await {
                 Ok(identity) => Ok(identity),
                 Err(_) => Ok(Identity::anonymous()),
             },
@@ -485,15 +509,11 @@ pub async fn authenticate_required(
     headers: &HeaderMap,
 ) -> Result<Identity, ApiError> {
     match extract_token(headers) {
-        Ok(Some(token)) => state
-            .verifier
-            .verify(&token)
+        Ok(Some(token)) => verify_identity(state, &token)
             .await
             .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
         Ok(None) => match session_token(headers) {
-            Some(token) => state
-                .verifier
-                .verify(&token)
+            Some(token) => verify_identity(state, &token)
                 .await
                 .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
             None => Err(ApiError::unauthorized("missing bearer token")),
@@ -507,13 +527,11 @@ pub async fn authenticate_html(
     headers: &HeaderMap,
 ) -> Result<Identity, ApiError> {
     match extract_token(headers) {
-        Ok(Some(token)) => state
-            .verifier
-            .verify(&token)
+        Ok(Some(token)) => verify_identity(state, &token)
             .await
             .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
         Ok(None) => match session_token(headers) {
-            Some(token) => match state.verifier.verify(&token).await {
+            Some(token) => match verify_identity(state, &token).await {
                 Ok(identity) => Ok(identity),
                 Err(_) => Ok(Identity::anonymous()),
             },
@@ -735,7 +753,10 @@ fn require_allowed(
         .map_err(|error| map_access_error(error, identity.anonymous))
 }
 
-fn require_mutations_enabled(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn require_mutations_enabled(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
     if state.gitops.mutations_allowed()? {
         return Ok(());
     }
@@ -842,7 +863,7 @@ async fn commit_org_config(
         .map_err(ApiError::from)
 }
 
-fn identity_manages_org(
+pub(crate) fn identity_manages_org(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,
@@ -859,13 +880,102 @@ fn identity_manages_repo(
     policy_allows(state, identity, org, Some(repo), Action::RepoManage, None)
 }
 
-fn identity_manages_any_org(state: &AppState, identity: &Identity) -> Result<bool, ApiError> {
+pub(crate) fn identity_manages_any_org(
+    state: &AppState,
+    identity: &Identity,
+) -> Result<bool, ApiError> {
     for org in state.store.list_orgs()? {
         if identity_manages_org(state, identity, &org)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+pub(crate) fn repo_creatable_orgs(
+    state: &AppState,
+    identity: &Identity,
+) -> Result<Vec<OrgRecord>, ApiError> {
+    let mut orgs = Vec::new();
+    for org in state.store.list_orgs()? {
+        if org.name == ROOT_ORG {
+            continue;
+        }
+        if policy_allows(state, identity, &org, None, Action::RepoCreate, None)? {
+            orgs.push(org);
+        }
+    }
+    Ok(orgs)
+}
+
+pub(crate) fn config_settings_editable(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+) -> Result<bool, ApiError> {
+    if identity.anonymous {
+        return Ok(false);
+    }
+    if org.name == ROOT_ORG {
+        identity_manages_any_org(state, identity)
+    } else {
+        identity_manages_org(state, identity, org)
+    }
+}
+
+/// Require `org:manage` for the target organisation, or on at least one
+/// organisation for the reserved `_root` configuration. Also records the
+/// audited policy decision.
+pub(crate) fn require_config_settings_manage(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+) -> Result<(), ApiError> {
+    if identity.anonymous {
+        return Err(ApiError::unauthorized(
+            "sign in to change configuration settings",
+        ));
+    }
+    if org.name != ROOT_ORG {
+        return require_allowed(state, identity, org, None, Action::OrgManage, None);
+    }
+    let mut managed = None;
+    for candidate in state.store.list_orgs()? {
+        if policy_allows(state, identity, &candidate, None, Action::OrgManage, None)? {
+            managed = Some(candidate);
+            break;
+        }
+    }
+    if let Some(candidate) = managed {
+        return evaluate_access(state, identity, &candidate, None, Action::OrgManage, None)
+            .map_err(|error| map_access_error(error, identity.anonymous));
+    }
+    Err(ApiError::forbidden(
+        "caller lacks `org:manage` on any organisation or a sufficient token scope",
+    ))
+}
+
+pub(crate) fn require_any_org_manage(
+    state: &AppState,
+    identity: &Identity,
+) -> Result<(), ApiError> {
+    if identity.anonymous {
+        return Err(ApiError::unauthorized("sign in to create an organisation"));
+    }
+    let mut managed = None;
+    for candidate in state.store.list_orgs()? {
+        if policy_allows(state, identity, &candidate, None, Action::OrgManage, None)? {
+            managed = Some(candidate);
+            break;
+        }
+    }
+    if let Some(candidate) = managed {
+        return evaluate_access(state, identity, &candidate, None, Action::OrgManage, None)
+            .map_err(|error| map_access_error(error, identity.anonymous));
+    }
+    Err(ApiError::forbidden(
+        "caller lacks `org:manage` on any organisation or a sufficient token scope",
+    ))
 }
 
 fn config_file_editable(
@@ -977,6 +1087,12 @@ struct AuthenticatedMe {
     subject: String,
     /// Token issuer.
     issuer: String,
+    /// Display name from OIDC profile claims, if available.
+    name: Option<String>,
+    /// Email from OIDC profile claims, if available.
+    email: Option<String>,
+    /// Preferred username from OIDC profile claims, if available.
+    preferred_username: Option<String>,
     /// Organisation claim, if present.
     org: Option<String>,
     /// Group claims.
@@ -1015,6 +1131,9 @@ async fn me(
         authenticated: true,
         subject: identity.subject,
         issuer: identity.issuer,
+        name: identity.name,
+        email: identity.email,
+        preferred_username: identity.preferred_username,
         org: identity.org,
         groups: identity.groups,
         roles: identity.roles,
@@ -1087,6 +1206,52 @@ async fn list_orgs(
 struct RenameOrgBody {
     /// New organisation name: ASCII letters, digits, `.`, `_` and `-`, up to 100 characters.
     name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateOrgBody {
+    /// Organisation name: ASCII letters, digits, `.`, `_` and `-`, up to 100 characters.
+    name: String,
+    /// Optional organisation description.
+    #[serde(default)]
+    description: Option<String>,
+    /// Default repository visibility for new repositories; defaults to `internal`.
+    #[serde(default)]
+    visibility: Option<VisibilityPreset>,
+    /// Default repository branch for new repositories; accepts a short branch
+    /// name or `refs/heads/...` and defaults to `main` (`refs/heads/main`).
+    #[serde(default)]
+    default_branch: Option<String>,
+}
+
+async fn create_org(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateOrgBody>,
+) -> Result<(StatusCode, Json<OrgRecord>), ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    validate_org_name(&body.name)?;
+    if body.name == ROOT_ORG {
+        return Err(ApiError::bad_request(
+            "the reserved `_root` organisation cannot be created",
+        ));
+    }
+    require_any_org_manage(&state, &identity)?;
+    require_mutations_enabled(&state, &headers)?;
+    let visibility = body.visibility.unwrap_or(VisibilityPreset::Internal);
+    let default_branch = body.default_branch.unwrap_or_else(|| "main".to_string());
+    let org = state
+        .gitops
+        .create_org(
+            &body.name,
+            body.description.as_deref().unwrap_or_default(),
+            visibility,
+            &default_branch,
+            &identity.subject,
+            &identity.commit_identity(),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(org)))
 }
 
 fn validate_org_name(name: &str) -> Result<(), ApiError> {
@@ -1216,7 +1381,7 @@ struct CreateRepoBody {
     /// and defaults to `main` (`refs/heads/main`).
     #[serde(default)]
     default_branch: Option<String>,
-    /// Optional repository description.
+    /// Optional repository description; at most 350 characters.
     #[serde(default)]
     description: Option<String>,
 }
@@ -1258,6 +1423,66 @@ fn normalize_branch(input: &str) -> Result<String, ApiError> {
     Ok(branch)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_repo_for_org(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    name: &str,
+    description: &str,
+    visibility: VisibilityPreset,
+    default_branch: &str,
+    headers: &HeaderMap,
+) -> Result<RepoRecord, ApiError> {
+    validate_repo_name(name)?;
+    if config_files::is_reserved_repo_name(name) {
+        return Err(ApiError::conflict(format!(
+            "repository name `{name}` is reserved"
+        )));
+    }
+    require_allowed(state, identity, org, None, Action::RepoCreate, None)?;
+    require_mutations_enabled(state, headers)?;
+    config_files::validate_repo_description(description)?;
+    let default_branch = normalize_branch(default_branch)?;
+    if state.store.find_repo(&org.name, name)?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "repository `{}/{}` already exists",
+            org.name, name
+        )));
+    }
+    let (config_repo, head, mut files) = load_org_config(state, org).await?;
+    let repo_file = RepoFile {
+        repo: RepoSection {
+            description: description.to_string(),
+            storage_key: Some(format!("repo-{}", Uuid::new_v4())),
+            extends: None,
+            visibility: Some(visibility.as_str().to_string()),
+            default_branch: Some(default_branch),
+            archived: Some(false),
+        },
+        bindings: Vec::new(),
+    };
+    files.insert(
+        config_files::repo_file_path(name),
+        config_files::render_repo_file(&repo_file)?,
+    );
+    commit_org_config(
+        state,
+        org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        false,
+        &format!("Create repository {}/{}", org.name, name),
+        identity,
+    )
+    .await?;
+    state
+        .store
+        .find_repo(&org.name, name)?
+        .ok_or_else(|| ApiError::internal("repository was not projected from configuration"))
+}
+
 async fn create_repo(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1266,55 +1491,17 @@ async fn create_repo(
 ) -> Result<(StatusCode, Json<RepoRecord>), ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
-    validate_repo_name(&body.name)?;
-    if config_files::is_reserved_repo_name(&body.name) {
-        return Err(ApiError::conflict(format!(
-            "repository name `{}` is reserved",
-            body.name
-        )));
-    }
-    require_allowed(&state, &identity, &org, None, Action::RepoCreate, None)?;
-    require_mutations_enabled(&state, &headers)?;
-    let default_branch =
-        normalize_branch(body.default_branch.as_deref().unwrap_or("refs/heads/main"))?;
-    let visibility = body.visibility.unwrap_or(VisibilityPreset::Private);
-    if state.store.find_repo(&org.name, &body.name)?.is_some() {
-        return Err(ApiError::conflict(format!(
-            "repository `{}/{}` already exists",
-            org.name, body.name
-        )));
-    }
-    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
-    let repo_file = RepoFile {
-        repo: RepoSection {
-            description: body.description.clone().unwrap_or_default(),
-            storage_key: Some(format!("repo-{}", Uuid::new_v4())),
-            extends: None,
-            visibility: Some(visibility.as_str().to_string()),
-            default_branch: Some(default_branch.clone()),
-            archived: Some(false),
-        },
-        bindings: Vec::new(),
-    };
-    files.insert(
-        config_files::repo_file_path(&body.name),
-        config_files::render_repo_file(&repo_file)?,
-    );
-    commit_org_config(
+    let repo = create_repo_for_org(
         &state,
-        &org,
-        &config_repo,
-        head.as_deref(),
-        &files,
-        false,
-        &format!("Create repository {}/{}", org.name, body.name),
         &identity,
+        &org,
+        &body.name,
+        body.description.as_deref().unwrap_or_default(),
+        body.visibility.unwrap_or(VisibilityPreset::Private),
+        body.default_branch.as_deref().unwrap_or("refs/heads/main"),
+        &headers,
     )
     .await?;
-    let repo = state
-        .store
-        .find_repo(&org.name, &body.name)?
-        .ok_or_else(|| ApiError::internal("repository was not projected from configuration"))?;
     Ok((StatusCode::CREATED, Json(repo)))
 }
 
@@ -1445,6 +1632,7 @@ async fn patch_repo(
         repo_file.repo.default_branch = Some(normalize_branch(&branch)?);
     }
     if let Some(description) = body.description {
+        config_files::validate_repo_description(&description)?;
         repo_file.repo.description = description;
     }
     if let Some(archived) = body.archived {
@@ -2387,6 +2575,29 @@ fn doc_list_orgs(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
     op = response::<200, Json<Vec<OrgRecord>>>(op, "Organisations the caller may read.");
     op = error::<401>(op, "Malformed or invalid access token.");
     error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_create_org(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("createOrg")
+        .tag("orgs")
+        .summary("Create organisation")
+        .description(
+            "Create an organisation in `_root/_config/orgs.toml`, seed its `_config` \
+             repository, and grant the creator `org:manage` and `repo:create`. Requires \
+             `org:manage` on at least one existing organisation.",
+        );
+    op = required_auth(op);
+    op = response::<201, Json<OrgRecord>>(op, "Organisation created.");
+    op = error::<400>(op, "Invalid organisation name or default branch.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `org:manage` on any organisation or a sufficient token scope.",
+    );
+    op = error::<409>(op, "Organisation already exists.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
 }
 
 fn doc_list_org_bindings(mut op: TransformOperation<'_>) -> TransformOperation<'_> {

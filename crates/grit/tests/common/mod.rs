@@ -137,6 +137,29 @@ pub async fn post_json(
     send_json(router, Method::POST, uri, token, value).await
 }
 
+pub async fn post_form(
+    router: &Router,
+    uri: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Result<TestResponse> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::from(body.to_string()))?;
+    send_request(router, request).await
+}
+
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
+}
+
 pub async fn put_json(
     router: &Router,
     uri: &str,
@@ -161,6 +184,9 @@ pub fn identity(subject: &str, scopes: &[&str]) -> Identity {
         issuer: TEST_ISSUER.to_string(),
         name: None,
         email: None,
+        preferred_username: None,
+        picture_url: None,
+        avatar_key: None,
         org: Some("acme".to_string()),
         groups: Vec::new(),
         roles: Vec::new(),

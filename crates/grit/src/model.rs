@@ -226,6 +226,12 @@ pub struct Identity {
     pub name: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+    #[serde(default)]
+    pub preferred_username: Option<String>,
+    #[serde(default)]
+    pub picture_url: Option<String>,
+    #[serde(default)]
+    pub avatar_key: Option<String>,
     pub org: Option<String>,
     pub groups: Vec<String>,
     pub roles: Vec<String>,
@@ -244,6 +250,9 @@ impl Identity {
             issuer: "anonymous".to_string(),
             name: None,
             email: None,
+            preferred_username: None,
+            picture_url: None,
+            avatar_key: None,
             org: None,
             groups: Vec::new(),
             roles: Vec::new(),

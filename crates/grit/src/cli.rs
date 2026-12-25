@@ -216,6 +216,16 @@ struct OrgArgs {
 
 #[derive(Subcommand, Debug)]
 enum OrgCommand {
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, value_enum)]
+        visibility: Option<VisibilityArg>,
+        #[arg(long)]
+        default_branch: Option<String>,
+    },
     Rename {
         #[arg(long)]
         org: String,
@@ -265,6 +275,8 @@ enum RepoCommand {
         org: String,
         #[arg(long)]
         name: String,
+        #[arg(long)]
+        description: Option<String>,
         #[arg(long, value_enum)]
         visibility: Option<VisibilityArg>,
         #[arg(long)]
@@ -734,7 +746,12 @@ async fn discover(http: &Client, issuer: &str) -> Result<Discovery> {
 }
 
 fn request_scopes(extra: &[String]) -> Vec<String> {
-    let mut scopes = vec!["openid".to_string(), "offline_access".to_string()];
+    let mut scopes = vec![
+        "openid".to_string(),
+        "offline_access".to_string(),
+        "profile".to_string(),
+        "email".to_string(),
+    ];
     let mut add = |scope: String| {
         if !scope.is_empty() && !scopes.iter().any(|existing| existing == &scope) {
             scopes.push(scope);
@@ -1401,6 +1418,34 @@ async fn run_api(server: &str, allow_config_mutations: bool, command: Command) -
 
 async fn run_org(client: &ApiClient, args: OrgArgs) -> Result<()> {
     match args.command {
+        OrgCommand::Create {
+            name,
+            description,
+            visibility,
+            default_branch,
+        } => {
+            let segments = vec!["api", "v1", "orgs"];
+            let mut body = Map::new();
+            body.insert("name".to_string(), json!(name));
+            if let Some(description) = description {
+                body.insert("description".to_string(), json!(description));
+            }
+            if let Some(visibility) = visibility {
+                body.insert("visibility".to_string(), json!(visibility.as_str()));
+            }
+            if let Some(default_branch) = default_branch {
+                body.insert("default_branch".to_string(), json!(default_branch));
+            }
+            client
+                .send(
+                    Method::POST,
+                    &segments,
+                    &[],
+                    Some(Value::Object(body)),
+                    false,
+                )
+                .await
+        }
         OrgCommand::Rename { org, new_name } => {
             let segments = vec!["api", "v1", "orgs", org.as_str()];
             let body = json!({ "name": new_name });
@@ -1472,12 +1517,16 @@ async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {
         RepoCommand::Create {
             org,
             name,
+            description,
             visibility,
             default_branch,
         } => {
             let segments = vec!["api", "v1", "orgs", org.as_str(), "repos"];
             let mut body = Map::new();
             body.insert("name".to_string(), json!(name));
+            if let Some(description) = description {
+                body.insert("description".to_string(), json!(description));
+            }
             if let Some(visibility) = visibility {
                 body.insert("visibility".to_string(), json!(visibility.as_str()));
             }

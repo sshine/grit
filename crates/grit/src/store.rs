@@ -26,6 +26,18 @@ pub struct Store {
     connection: Mutex<Connection>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProfileRecord {
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub preferred_username: Option<String>,
+    pub picture_url: Option<String>,
+    pub avatar_bytes: Option<Vec<u8>>,
+    pub avatar_content_type: Option<String>,
+    pub avatar_key: Option<String>,
+    pub fetched_at: i64,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
@@ -103,6 +115,21 @@ impl Store {
                 decision INTEGER NOT NULL,
                 reason TEXT
             );
+            CREATE TABLE IF NOT EXISTS oidc_profiles (
+                issuer TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                display_name TEXT,
+                email TEXT,
+                preferred_username TEXT,
+                picture_url TEXT,
+                avatar_bytes BLOB,
+                avatar_content_type TEXT,
+                avatar_key TEXT,
+                fetched_at INTEGER NOT NULL,
+                PRIMARY KEY (issuer, subject)
+            );
+            CREATE INDEX IF NOT EXISTS oidc_profiles_avatar_key
+                ON oidc_profiles(avatar_key);
             ",
         )?;
         ensure_column(
@@ -172,6 +199,96 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn find_profile(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<ProfileRecord>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT display_name, email, preferred_username, picture_url,
+                        avatar_bytes, avatar_content_type, avatar_key, fetched_at
+                 FROM oidc_profiles WHERE issuer = ?1 AND subject = ?2",
+                params![issuer, subject],
+                |row| {
+                    Ok(ProfileRecord {
+                        display_name: row.get(0)?,
+                        email: row.get(1)?,
+                        preferred_username: row.get(2)?,
+                        picture_url: row.get(3)?,
+                        avatar_bytes: row.get(4)?,
+                        avatar_content_type: row.get(5)?,
+                        avatar_key: row.get(6)?,
+                        fetched_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn upsert_profile(
+        &self,
+        issuer: &str,
+        subject: &str,
+        profile: &ProfileRecord,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO oidc_profiles(
+                issuer, subject, display_name, email, preferred_username, picture_url,
+                avatar_bytes, avatar_content_type, avatar_key, fetched_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(issuer, subject) DO UPDATE SET
+                display_name = excluded.display_name,
+                email = excluded.email,
+                preferred_username = excluded.preferred_username,
+                picture_url = excluded.picture_url,
+                avatar_bytes = excluded.avatar_bytes,
+                avatar_content_type = excluded.avatar_content_type,
+                avatar_key = excluded.avatar_key,
+                fetched_at = excluded.fetched_at",
+            params![
+                issuer,
+                subject,
+                profile.display_name.as_deref(),
+                profile.email.as_deref(),
+                profile.preferred_username.as_deref(),
+                profile.picture_url.as_deref(),
+                profile.avatar_bytes.as_deref(),
+                profile.avatar_content_type.as_deref(),
+                profile.avatar_key.as_deref(),
+                profile.fetched_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_profile_avatar(
+        &self,
+        avatar_key: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT avatar_bytes, avatar_content_type
+                 FROM oidc_profiles WHERE avatar_key = ?1 LIMIT 1",
+                params![avatar_key],
+                |row| {
+                    let bytes: Option<Vec<u8>> = row.get(0)?;
+                    let content_type: Option<String> = row.get(1)?;
+                    match (bytes, content_type) {
+                        (Some(bytes), Some(content_type)) => Ok(Some((bytes, content_type))),
+                        _ => Ok(None),
+                    }
+                },
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(StoreError::from)
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {

@@ -1,16 +1,23 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::config_files::{CONFIG_REPO, SiteSettings};
+use crate::config_files::{
+    self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE,
+    RootConfigFile, SiteSettings,
+};
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
-use crate::model::{Action, Identity, OrgRecord, RepoRecord};
+use crate::gitops::GitOpsError;
+use crate::model::{Action, Identity, OrgRecord, RepoRecord, VisibilityPreset};
 use crate::server::{
     AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read,
-    config_write_allowed, evaluate_access, map_access_error, resolve_revision,
+    config_settings_editable, config_write_allowed, create_repo_for_org, evaluate_access,
+    identity_manages_any_org, map_access_error, repo_creatable_orgs, require_any_org_manage,
+    require_config_settings_manage, require_mutations_enabled, resolve_revision, verify_identity,
 };
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
@@ -60,6 +67,27 @@ pub async fn ui_logo(Path(name): Path<String>) -> Response {
         }
     };
     static_response("image/png", bytes)
+}
+
+pub async fn ui_avatar(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+    match state.store.find_profile_avatar(&key) {
+        Ok(Some((bytes, content_type))) => {
+            let mut headers = HeaderMap::new();
+            let content_type = header::HeaderValue::from_str(&content_type)
+                .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream"));
+            headers.insert(header::CONTENT_TYPE, content_type);
+            headers.insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-cache"),
+            );
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Ok(None) => html_response(StatusCode::NOT_FOUND, "not found"),
+        Err(error) => {
+            tracing::warn!(%error, "failed to load cached avatar");
+            html_response(StatusCode::INTERNAL_SERVER_ERROR, "avatar unavailable")
+        }
+    }
 }
 
 fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response {
@@ -209,7 +237,7 @@ pub async fn landing(
     let profile_handle = if identity.anonymous {
         site.subtitle.clone()
     } else {
-        identity.subject.clone()
+        identity_handle(&identity)
     };
     let profile_bio = if identity.anonymous {
         site.description.clone()
@@ -270,10 +298,18 @@ pub async fn landing(
             rows
         )
     };
+    let profile_avatar = if identity.anonymous {
+        format!(
+            "<span class=\"gh-avatar gh-avatar-xl\" aria-hidden=\"true\">{}</span>",
+            escape(&initial_from_name(&site.title))
+        )
+    } else {
+        identity_avatar_html(&identity, "gh-avatar-xl")
+    };
     let body = format!(
         "<div class=\"profile-layout\">\
          <aside class=\"profile-sidebar\">\
-         <span class=\"gh-avatar gh-avatar-xl\" aria-hidden=\"true\">{}</span>\
+         {}\
          <h1 class=\"profile-name\">{}</h1>\
          <div class=\"profile-handle\">{}</div>\
          <p class=\"profile-bio\">{}</p>\
@@ -289,11 +325,7 @@ pub async fn landing(
          {}</div>\
          {}\
          </div></div>",
-        escape(&if identity.anonymous {
-            initial_from_name(&site.title)
-        } else {
-            identity_initial(&identity)
-        }),
+        profile_avatar,
         escape(&profile_name),
         escape(&profile_handle),
         escape(&profile_bio),
@@ -328,7 +360,7 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
     let handle = if identity.anonymous {
         "Not signed in".to_string()
     } else {
-        format!("@{}", identity.subject)
+        format!("@{}", identity_handle(&identity))
     };
     let account_note = if identity.anonymous {
         "<a class=\"btn btn-sm\" href=\"/login\">Sign in</a>"
@@ -377,11 +409,16 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
             escape(description)
         ));
     }
+    let settings_avatar = if identity.anonymous {
+        "<span class=\"gh-avatar gh-avatar-lg\" aria-hidden=\"true\">?</span>".to_string()
+    } else {
+        identity_avatar_html(&identity, "gh-avatar-lg")
+    };
     let body = format!(
         "<div class=\"settings-layout\">\
          <aside class=\"settings-sidebar\">\
          <div class=\"settings-account\">\
-         <span class=\"gh-avatar gh-avatar-lg\" aria-hidden=\"true\">{}</span>\
+         {}\
          <div><div class=\"account-name\">{}</div><div class=\"account-handle\">{}</div></div>\
          </div>\
          <nav class=\"settings-nav\" aria-label=\"Settings\">\
@@ -402,11 +439,7 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
          </div>\
          <div class=\"theme-grid\">{}</div>\
          </section></div>",
-        escape(&if identity.anonymous {
-            "?".to_string()
-        } else {
-            identity_initial(&identity)
-        }),
+        settings_avatar,
         escape(&display),
         escape(&handle),
         icon("repo"),
@@ -497,7 +530,7 @@ pub async fn auth_callback(
             );
         }
     };
-    if let Err(error) = state.verifier.verify(&token).await {
+    if let Err(error) = verify_identity(&state, &token).await {
         return html_response(
             StatusCode::UNAUTHORIZED,
             &page(
@@ -561,16 +594,39 @@ pub async fn repo_page(
             );
         }
     };
-    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
-        return not_found_response(&state, &identity);
+    let org = match state.store.find_org(&org_name).ok().flatten() {
+        Some(org) => org,
+        None if org_name == config_files::ROOT_ORG && repo_name == CONFIG_REPO => {
+            match resolve_config_repo_page(&state, &identity, &org_name, &repo_name).await {
+                Ok((org, _)) => org,
+                Err(response) => return response,
+            }
+        }
+        None => return not_found_response(&state, &identity),
     };
-    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
-        return not_found_response(&state, &identity);
+    let repo = match state.store.find_repo(&org.name, &repo_name).ok().flatten() {
+        Some(repo) => repo,
+        None if repo_name == CONFIG_REPO => {
+            match resolve_config_repo_page(&state, &identity, &org_name, &repo_name).await {
+                Ok((_, repo)) => repo,
+                Err(response) => return response,
+            }
+        }
+        None => return not_found_response(&state, &identity),
     };
     if repo.name == CONFIG_REPO {
-        let can_edit = config_write_allowed(&state, &identity, &org, &repo).unwrap_or(false);
-        if show_config_editor(query.view.as_deref(), can_edit) {
-            return render_config_page(&state, &identity, &org, &repo).await;
+        let normalized_view = query.view.as_deref().map(str::to_ascii_lowercase);
+        if normalized_view.as_deref() == Some("settings") {
+            return render_config_settings_page(&state, &identity, &org, &repo, None, None).await;
+        }
+        if normalized_view.as_deref() != Some("repo")
+            && normalized_view.as_deref() != Some("repository")
+            && normalized_view.as_deref() != Some("code")
+        {
+            let can_edit = config_write_allowed(&state, &identity, &org, &repo).unwrap_or(false);
+            if show_config_editor(query.view.as_deref(), can_edit) {
+                return render_config_page(&state, &identity, &org, &repo).await;
+            }
         }
     }
     let target = match resolve_revision(&state, &repo, query.rev.as_deref()).await {
@@ -1424,6 +1480,1284 @@ async fn render_config_page(
     (StatusCode::OK, headers, page).into_response()
 }
 
+async fn resolve_config_repo_page(
+    state: &AppState,
+    identity: &Identity,
+    org_name: &str,
+    repo_name: &str,
+) -> Result<(OrgRecord, RepoRecord), Response> {
+    if repo_name != CONFIG_REPO {
+        return Err(not_found_response(state, identity));
+    }
+    let org = match state.store.find_org(org_name).ok().flatten() {
+        Some(org) => org,
+        None if org_name == config_files::ROOT_ORG => {
+            let org = match state.gitops.ensure_root_org().await {
+                Ok(org) => org,
+                Err(error) => {
+                    return Err(internal_page_response(state, identity, &error.to_string()));
+                }
+            };
+            let names = state
+                .store
+                .list_orgs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|org| org.name != config_files::ROOT_ORG)
+                .map(|org| org.name)
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Err(error) = state.gitops.ensure_root_config(&names).await {
+                return Err(internal_page_response(state, identity, &error.to_string()));
+            }
+            org
+        }
+        None => return Err(not_found_response(state, identity)),
+    };
+    let repo = match state.store.find_repo(&org.name, CONFIG_REPO).ok().flatten() {
+        Some(repo) => repo,
+        None if org.name == config_files::ROOT_ORG => {
+            let names = state
+                .store
+                .list_orgs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|org| org.name != config_files::ROOT_ORG)
+                .map(|org| org.name)
+                .collect::<std::collections::BTreeSet<_>>();
+            match state.gitops.ensure_root_config(&names).await {
+                Ok(repo) => repo,
+                Err(error) => {
+                    return Err(internal_page_response(state, identity, &error.to_string()));
+                }
+            }
+        }
+        None => match state.gitops.ensure_org_config(&org, None).await {
+            Ok(repo) => repo,
+            Err(error) => {
+                return Err(internal_page_response(state, identity, &error.to_string()));
+            }
+        },
+    };
+    Ok((org, repo))
+}
+
+fn internal_page_response(state: &AppState, identity: &Identity, message: &str) -> Response {
+    html_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &page(
+            state,
+            "Server error",
+            Some(identity),
+            &format!("<p>{}</p>", escape(message)),
+        ),
+    )
+}
+
+fn sign_in_required_page(state: &AppState, message: &str) -> Response {
+    html_response(
+        StatusCode::UNAUTHORIZED,
+        &page(
+            state,
+            "Unauthorized",
+            None,
+            &format!(
+                "<h1>Sign in required</h1><p>{}</p><p><a class=\"btn btn-sm\" href=\"/login\">Sign in</a></p>",
+                escape(message)
+            ),
+        ),
+    )
+}
+
+fn access_denied_page(
+    state: &AppState,
+    identity: &Identity,
+    status: StatusCode,
+    message: &str,
+) -> Response {
+    html_response(
+        status,
+        &page(
+            state,
+            "Access denied",
+            Some(identity),
+            &format!("<h1>Access denied</h1><p>{}</p>", escape(message)),
+        ),
+    )
+}
+
+fn parse_form_pairs(body: &[u8]) -> Vec<(String, String)> {
+    url::form_urlencoded::parse(body)
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect()
+}
+
+fn form_value(pairs: &[(String, String)], key: &str) -> Option<String> {
+    pairs
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
+
+fn form_value_alias(pairs: &[(String, String)], keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| form_value(pairs, key))
+}
+
+fn form_bool(pairs: &[(String, String)], key: &str) -> bool {
+    pairs
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .is_some_and(|(_, value)| matches!(value.as_str(), "true" | "on" | "1" | "yes"))
+}
+
+fn form_bool_alias(pairs: &[(String, String)], keys: &[&str]) -> bool {
+    keys.iter()
+        .find(|key| pairs.iter().any(|(name, _)| name == *key))
+        .is_some_and(|key| form_bool(pairs, key))
+}
+
+fn form_values(pairs: &[(String, String)], key: &str) -> Vec<String> {
+    pairs
+        .iter()
+        .filter(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+        .collect()
+}
+
+fn form_values_alias(pairs: &[(String, String)], keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        let values = form_values(pairs, key);
+        if !values.is_empty() {
+            return values;
+        }
+    }
+    Vec::new()
+}
+
+fn visibility_options_html(selected: &str) -> String {
+    [
+        ("public", "Public"),
+        ("internal", "Internal"),
+        ("private", "Private"),
+    ]
+    .into_iter()
+    .map(|(value, label)| {
+        let selected_attr = if selected == value { " selected" } else { "" };
+        format!("<option value=\"{value}\"{selected_attr}>{label}</option>")
+    })
+    .collect()
+}
+
+fn visibility_descriptions_html() -> &'static str {
+    r#"<div class="visibility-descriptions">
+<div class="visibility-row"><strong>Public</strong><span>Anyone, including anonymous visitors, can read this repository.</span></div>
+<div class="visibility-row"><strong>Internal</strong><span>Any signed-in user can read this repository.</span></div>
+<div class="visibility-row"><strong>Private</strong><span>Only people and groups with explicit access can read this repository.</span></div>
+</div>"#
+}
+
+#[derive(Deserialize, Default)]
+pub struct NewRepoQuery {
+    #[serde(default)]
+    org: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct NewRepoFormValues {
+    owner: String,
+    name: String,
+    description: String,
+    visibility: String,
+    default_branch: String,
+}
+
+pub async fn new_repo_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<NewRepoQuery>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if identity.anonymous {
+        return sign_in_required_page(&state, "Sign in with OIDC to create a repository.");
+    }
+    let orgs = match repo_creatable_orgs(&state, &identity) {
+        Ok(orgs) => orgs,
+        Err(error) => {
+            return internal_page_response(&state, &identity, &error.message);
+        }
+    };
+    if orgs.is_empty() {
+        return access_denied_page(
+            &state,
+            &identity,
+            StatusCode::FORBIDDEN,
+            "You need `repo:create` on at least one organisation to create a repository.",
+        );
+    }
+    let owner = query
+        .org
+        .filter(|name| orgs.iter().any(|org| &org.name == name))
+        .unwrap_or_else(|| orgs[0].name.clone());
+    let values = NewRepoFormValues {
+        owner,
+        name: String::new(),
+        description: String::new(),
+        visibility: "private".to_string(),
+        default_branch: "main".to_string(),
+    };
+    render_new_repo_page(&state, &identity, &orgs, &values, None)
+}
+
+fn render_new_repo_page(
+    state: &AppState,
+    identity: &Identity,
+    orgs: &[OrgRecord],
+    values: &NewRepoFormValues,
+    error: Option<(StatusCode, String)>,
+) -> Response {
+    let status = error
+        .as_ref()
+        .map(|(status, _)| *status)
+        .unwrap_or(StatusCode::OK);
+    let error_html = error
+        .as_ref()
+        .map(|(_, message)| {
+            format!(
+                "<div class=\"form-error\" role=\"alert\">{}</div>",
+                escape(message)
+            )
+        })
+        .unwrap_or_default();
+    let mut owner_options = String::new();
+    for org in orgs {
+        let selected = if org.name == values.owner {
+            " selected"
+        } else {
+            ""
+        };
+        owner_options.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            escape(&org.name),
+            selected,
+            escape(&org.name)
+        ));
+    }
+    let description_count = values.description.chars().count();
+    let body = format!(
+        r#"<div class="creation-page">
+<h1>Create a new repository</h1>
+<form class="creation-form" method="post" action="/new">
+{error_html}
+<section class="creation-card">
+<h2><span class="step-number">1</span> General</h2>
+<div class="form-field">
+<label class="field-label" for="new-repo-owner">Owner <span class="required">*</span></label>
+<select class="form-control" id="new-repo-owner" name="org" required>{owner_options}</select>
+<span class="field-hint">Choose an organisation where you have <code>repo:create</code>.</span>
+</div>
+<div class="form-field">
+<label class="field-label" for="new-repo-name">Repository name <span class="required">*</span></label>
+<input class="form-control" id="new-repo-name" name="name" type="text" maxlength="100" required value="{name}">
+<span class="field-hint">Use ASCII letters, digits, <code>.</code>, <code>_</code> and <code>-</code>.</span>
+</div>
+<div class="form-field">
+<label class="field-label" for="new-repo-description">Description</label>
+<textarea class="form-control" id="new-repo-description" name="description" maxlength="{max_desc}" data-char-input="description">{description}</textarea>
+<div class="char-counter" data-char-counter="description">{description_count} / {max_desc} characters</div>
+</div>
+</section>
+<section class="creation-card">
+<h2><span class="step-number">2</span> Configuration</h2>
+<div class="form-field">
+<label class="field-label" for="new-repo-visibility">Visibility <span class="required">*</span></label>
+<select class="form-control" id="new-repo-visibility" name="visibility" required>{visibility_options}</select>
+{visibility_descriptions}
+</div>
+<div class="form-field">
+<label class="field-label" for="new-repo-branch">Default branch <span class="required">*</span></label>
+<input class="form-control" id="new-repo-branch" name="default_branch" type="text" value="{branch}" placeholder="main" required>
+<span class="field-hint">Defaults to <code>main</code> and is stored as <code>refs/heads/main</code>.</span>
+</div>
+</section>
+<div class="form-actions"><button type="submit" class="btn btn-primary">Create repository</button></div>
+</form>
+</div>"#,
+        error_html = error_html,
+        owner_options = owner_options,
+        name = escape(&values.name),
+        max_desc = MAX_REPO_DESCRIPTION_CHARS,
+        description = escape(&values.description),
+        description_count = description_count,
+        visibility_options = visibility_options_html(&values.visibility),
+        visibility_descriptions = visibility_descriptions_html(),
+        branch = escape(&values.default_branch),
+    );
+    html_response(
+        status,
+        &document_page(state, "Create a new repository", identity, None, &body),
+    )
+}
+
+pub async fn create_repo_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if identity.anonymous {
+        return sign_in_required_page(&state, "Sign in with OIDC to create a repository.");
+    }
+    let orgs = match repo_creatable_orgs(&state, &identity) {
+        Ok(orgs) => orgs,
+        Err(error) => return internal_page_response(&state, &identity, &error.message),
+    };
+    let pairs = parse_form_pairs(&body);
+    let values = NewRepoFormValues {
+        owner: form_value(&pairs, "org")
+            .or_else(|| form_value(&pairs, "owner"))
+            .unwrap_or_default(),
+        name: form_value(&pairs, "name").unwrap_or_default(),
+        description: form_value(&pairs, "description").unwrap_or_default(),
+        visibility: form_value(&pairs, "visibility").unwrap_or_else(|| "private".to_string()),
+        default_branch: form_value(&pairs, "default_branch").unwrap_or_default(),
+    };
+    if orgs.is_empty() {
+        return access_denied_page(
+            &state,
+            &identity,
+            StatusCode::FORBIDDEN,
+            "You need `repo:create` on at least one organisation to create a repository.",
+        );
+    }
+    let org = match orgs.iter().find(|org| org.name == values.owner) {
+        Some(org) => org.clone(),
+        None => {
+            let exists = state.store.find_org(&values.owner).ok().flatten().is_some();
+            let (status, message) = if exists {
+                (
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "You do not have permission to create repositories in `{}`.",
+                        values.owner
+                    ),
+                )
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("Organisation `{}` not found.", values.owner),
+                )
+            };
+            return render_new_repo_page(
+                &state,
+                &identity,
+                &orgs,
+                &values,
+                Some((status, message)),
+            );
+        }
+    };
+    let visibility = match values.visibility.parse::<VisibilityPreset>() {
+        Ok(visibility) => visibility,
+        Err(error) => {
+            return render_new_repo_page(
+                &state,
+                &identity,
+                &orgs,
+                &values,
+                Some((StatusCode::BAD_REQUEST, error)),
+            );
+        }
+    };
+    match create_repo_for_org(
+        &state,
+        &identity,
+        &org,
+        &values.name,
+        &values.description,
+        visibility,
+        &values.default_branch,
+        &headers,
+    )
+    .await
+    {
+        Ok(repo) => {
+            let location = format!("/r/{}/{}", escape_url(&org.name), escape_url(&repo.name));
+            redirect_response(&location, None)
+        }
+        Err(error) => {
+            let status = error.status;
+            render_new_repo_page(
+                &state,
+                &identity,
+                &orgs,
+                &values,
+                Some((status, error.message)),
+            )
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct NewOrgFormValues {
+    name: String,
+    description: String,
+    visibility: String,
+    default_branch: String,
+}
+
+pub async fn new_org_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if identity.anonymous {
+        return sign_in_required_page(&state, "Sign in with OIDC to create an organisation.");
+    }
+    match identity_manages_any_org(&state, &identity) {
+        Ok(true) => {}
+        Ok(false) => {
+            return access_denied_page(
+                &state,
+                &identity,
+                StatusCode::FORBIDDEN,
+                "You need `org:manage` on at least one organisation to create an organisation.",
+            );
+        }
+        Err(error) => return internal_page_response(&state, &identity, &error.message),
+    }
+    let values = NewOrgFormValues {
+        name: String::new(),
+        description: String::new(),
+        visibility: "internal".to_string(),
+        default_branch: "main".to_string(),
+    };
+    render_new_org_page(&state, &identity, &values, None)
+}
+
+fn render_new_org_page(
+    state: &AppState,
+    identity: &Identity,
+    values: &NewOrgFormValues,
+    error: Option<(StatusCode, String)>,
+) -> Response {
+    let status = error
+        .as_ref()
+        .map(|(status, _)| *status)
+        .unwrap_or(StatusCode::OK);
+    let error_html = error
+        .as_ref()
+        .map(|(_, message)| {
+            format!(
+                "<div class=\"form-error\" role=\"alert\">{}</div>",
+                escape(message)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        r#"<div class="creation-page">
+<h1>Create a new organization</h1>
+<form class="creation-form" method="post" action="/new/org">
+{error_html}
+<section class="creation-card">
+<h2><span class="step-number">1</span> General</h2>
+<div class="form-field">
+<label class="field-label" for="new-org-name">Organization name <span class="required">*</span></label>
+<input class="form-control" id="new-org-name" name="name" type="text" maxlength="100" required value="{name}">
+<span class="field-hint">Use ASCII letters, digits, <code>.</code>, <code>_</code> and <code>-</code>. <code>_root</code> is reserved.</span>
+</div>
+<div class="form-field">
+<label class="field-label" for="new-org-description">Description</label>
+<textarea class="form-control" id="new-org-description" name="description">{description}</textarea>
+</div>
+</section>
+<section class="creation-card">
+<h2><span class="step-number">2</span> Configuration</h2>
+<div class="form-field">
+<label class="field-label" for="new-org-visibility">Default repository visibility <span class="required">*</span></label>
+<select class="form-control" id="new-org-visibility" name="visibility" required>{visibility_options}</select>
+{visibility_descriptions}
+</div>
+<div class="form-field">
+<label class="field-label" for="new-org-branch">Default repository branch <span class="required">*</span></label>
+<input class="form-control" id="new-org-branch" name="default_branch" type="text" value="{branch}" placeholder="main" required>
+<span class="field-hint">Defaults to <code>main</code> and is stored as <code>refs/heads/main</code>.</span>
+</div>
+</section>
+<div class="form-actions"><button type="submit" class="btn btn-primary">Create organization</button></div>
+</form>
+</div>"#,
+        error_html = error_html,
+        name = escape(&values.name),
+        description = escape(&values.description),
+        visibility_options = visibility_options_html(&values.visibility),
+        visibility_descriptions = visibility_descriptions_html(),
+        branch = escape(&values.default_branch),
+    );
+    html_response(
+        status,
+        &document_page(state, "Create a new organization", identity, None, &body),
+    )
+}
+
+pub async fn create_org_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if identity.anonymous {
+        return sign_in_required_page(&state, "Sign in with OIDC to create an organisation.");
+    }
+    if let Err(error) = require_any_org_manage(&state, &identity) {
+        return access_denied_page(&state, &identity, error.status, &error.message);
+    }
+    let pairs = parse_form_pairs(&body);
+    let values = NewOrgFormValues {
+        name: form_value(&pairs, "name").unwrap_or_default(),
+        description: form_value(&pairs, "description").unwrap_or_default(),
+        visibility: form_value(&pairs, "visibility").unwrap_or_else(|| "internal".to_string()),
+        default_branch: form_value(&pairs, "default_branch").unwrap_or_else(|| "main".to_string()),
+    };
+    if let Err(error) = require_mutations_enabled(&state, &headers) {
+        return render_new_org_page(
+            &state,
+            &identity,
+            &values,
+            Some((error.status, error.message)),
+        );
+    }
+    let visibility = match values.visibility.parse::<VisibilityPreset>() {
+        Ok(visibility) => visibility,
+        Err(error) => {
+            return render_new_org_page(
+                &state,
+                &identity,
+                &values,
+                Some((StatusCode::BAD_REQUEST, error)),
+            );
+        }
+    };
+    match state
+        .gitops
+        .create_org(
+            &values.name,
+            &values.description,
+            visibility,
+            &values.default_branch,
+            &identity.subject,
+            &identity.commit_identity(),
+        )
+        .await
+    {
+        Ok(org) => {
+            let location = format!("/r/{}/{}?view=settings", escape_url(&org.name), CONFIG_REPO);
+            redirect_response(&location, None)
+        }
+        Err(error) => {
+            let error = crate::server::ApiError::from(error);
+            let status = error.status;
+            render_new_org_page(&state, &identity, &values, Some((status, error.message)))
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct BindingRowValues {
+    subject: String,
+    action: String,
+    ref_pattern: String,
+}
+
+#[derive(Clone)]
+enum SettingsFormValues {
+    Org {
+        description: String,
+        visibility: String,
+        default_branch: String,
+        bindings: Vec<BindingRowValues>,
+        base_commit: String,
+    },
+    Root {
+        site_title: String,
+        site_subtitle: String,
+        site_description: String,
+        allow_mutations: bool,
+        hide_underscore_repos: bool,
+        hide_unauthorized_pages: bool,
+        base_commit: String,
+    },
+}
+
+async fn load_settings_values(
+    state: &AppState,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<SettingsFormValues, String> {
+    let (head, files) = state
+        .gitops
+        .load_files(repo)
+        .await
+        .map_err(|error| error.to_string())?;
+    let head = head.unwrap_or_default();
+    if org.name == config_files::ROOT_ORG {
+        let bundle = config_files::validate_root_files(&files)?;
+        Ok(SettingsFormValues::Root {
+            site_title: bundle.config.site.title,
+            site_subtitle: bundle.config.site.subtitle,
+            site_description: bundle.config.site.description,
+            allow_mutations: bundle.config.gitops.allow_mutations,
+            hide_underscore_repos: bundle.config.display.hide_underscore_repos,
+            hide_unauthorized_pages: bundle.config.display.hide_unauthorized_pages,
+            base_commit: head,
+        })
+    } else {
+        let org_file = config_files::parse_org_file(
+            files
+                .get(ORG_FILE)
+                .ok_or_else(|| format!("{ORG_FILE} is required"))?,
+        )?;
+        let defaults = config_files::parse_repo_defaults(
+            files
+                .get(DEFAULTS_FILE)
+                .ok_or_else(|| format!("{DEFAULTS_FILE} is required"))?,
+        )?;
+        let bindings = org_file
+            .bindings
+            .into_iter()
+            .map(|binding| BindingRowValues {
+                subject: binding.subject,
+                action: binding.action,
+                ref_pattern: binding.ref_pattern.unwrap_or_default(),
+            })
+            .collect();
+        let default_branch = defaults
+            .repo
+            .default_branch
+            .unwrap_or_else(|| "main".to_string());
+        let default_branch = default_branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&default_branch)
+            .to_string();
+        Ok(SettingsFormValues::Org {
+            description: org_file.org.description,
+            visibility: defaults
+                .repo
+                .visibility
+                .unwrap_or_else(|| "internal".to_string()),
+            default_branch,
+            bindings,
+            base_commit: head,
+        })
+    }
+}
+
+async fn render_config_settings_page(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    overrides: Option<SettingsFormValues>,
+    error: Option<(StatusCode, String)>,
+) -> Response {
+    if let Err(error) =
+        evaluate_access(state, identity, org, Some(repo), Action::ContentsRead, None)
+    {
+        let error = map_access_error(error, identity.anonymous);
+        return render_access_error(state, error, identity);
+    }
+    let values = match overrides {
+        Some(values) => values,
+        None => match load_settings_values(state, org, repo).await {
+            Ok(values) => values,
+            Err(message) => return internal_page_response(state, identity, &message),
+        },
+    };
+    let can_edit = config_settings_editable(state, identity, org).unwrap_or(false);
+    let target = RevisionTarget::Ref(repo.default_branch.clone());
+    let visible_refs = visible_refs_for(state, identity, org, repo)
+        .await
+        .unwrap_or_default();
+    let header = repo_header_html(state, org, repo, &target, &visible_refs, "settings", "");
+    let is_root = org.name == config_files::ROOT_ORG;
+    let heading = if is_root {
+        "Instance settings"
+    } else {
+        "Organisation settings"
+    };
+    let banner = if can_edit {
+        String::new()
+    } else if is_root {
+        "<div class=\"flash settings-banner\" role=\"status\">Read-only: you need <code>org:manage</code> on at least one organisation to change instance settings.</div>".to_string()
+    } else {
+        "<div class=\"flash settings-banner\" role=\"status\">Read-only: you need <code>org:manage</code> on this organisation to change its settings.</div>".to_string()
+    };
+    let error_html = error
+        .as_ref()
+        .map(|(_, message)| {
+            format!(
+                "<div class=\"form-error\" role=\"alert\">{}</div>",
+                escape(message)
+            )
+        })
+        .unwrap_or_default();
+    let form_html = match &values {
+        SettingsFormValues::Org {
+            description,
+            visibility,
+            default_branch,
+            bindings,
+            base_commit,
+        } => render_org_settings_form(
+            org,
+            description,
+            visibility,
+            default_branch,
+            bindings,
+            base_commit,
+            can_edit,
+        ),
+        SettingsFormValues::Root {
+            site_title,
+            site_subtitle,
+            site_description,
+            allow_mutations,
+            hide_underscore_repos,
+            hide_unauthorized_pages,
+            base_commit,
+        } => render_root_settings_form(
+            org,
+            site_title,
+            site_subtitle,
+            site_description,
+            *allow_mutations,
+            *hide_underscore_repos,
+            *hide_unauthorized_pages,
+            base_commit,
+            can_edit,
+        ),
+    };
+    let body = format!(
+        "{}<div class=\"config-settings\">{}<h1>{}</h1>{}{}</div>",
+        header,
+        banner,
+        escape(heading),
+        error_html,
+        form_html
+    );
+    let context = format!("{} / {}", org.name, repo.name);
+    let status = error
+        .as_ref()
+        .map(|(status, _)| *status)
+        .unwrap_or(StatusCode::OK);
+    html_response(
+        status,
+        &document_page(
+            state,
+            &format!("{}/{} — Settings", org.name, repo.name),
+            identity,
+            Some(&context),
+            &body,
+        ),
+    )
+}
+
+fn binding_row_html(row: &BindingRowValues, disabled: &str) -> String {
+    let mut action_options = String::new();
+    for action in Action::ALL {
+        let selected = if row.action == action.as_str() {
+            " selected"
+        } else {
+            ""
+        };
+        action_options.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            action.as_str(),
+            selected,
+            action.as_str()
+        ));
+    }
+    format!(
+        r#"<div class="binding-row" data-binding-row>
+<input class="form-control" type="text" name="binding_subject" value="{subject}" placeholder="user:alice" aria-label="Binding subject"{disabled}>
+<select class="form-control" name="binding_action" aria-label="Binding action"{disabled}>{action_options}</select>
+<input class="form-control" type="text" name="binding_ref_pattern" value="{ref_pattern}" placeholder="refs/heads/* (optional)" aria-label="Ref pattern"{disabled}>
+<button type="button" class="btn btn-sm binding-remove" data-remove-binding aria-label="Remove binding"{disabled}>{remove_icon}</button>
+</div>"#,
+        subject = escape(&row.subject),
+        action_options = action_options,
+        ref_pattern = escape(&row.ref_pattern),
+        disabled = disabled,
+        remove_icon = icon("xmark"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_org_settings_form(
+    org: &OrgRecord,
+    description: &str,
+    visibility: &str,
+    default_branch: &str,
+    bindings: &[BindingRowValues],
+    base_commit: &str,
+    can_edit: bool,
+) -> String {
+    let disabled = if can_edit { "" } else { " disabled" };
+    let mut binding_rows = String::new();
+    for row in bindings {
+        binding_rows.push_str(&binding_row_html(row, disabled));
+    }
+    let template_row = binding_row_html(
+        &BindingRowValues {
+            subject: String::new(),
+            action: Action::OrgRead.as_str().to_string(),
+            ref_pattern: String::new(),
+        },
+        "",
+    );
+    let action = format!("/r/{}/{}?view=settings", escape_url(&org.name), CONFIG_REPO);
+    format!(
+        r#"<form class="settings-form" method="post" action="{action}">
+<input type="hidden" name="base_commit" value="{base_commit}">
+<input type="hidden" name="bindings_present" value="1">
+<section class="creation-card settings-card">
+<h2>General</h2>
+<div class="form-field">
+<label class="field-label" for="org-description">Organisation description</label>
+<textarea class="form-control" id="org-description" name="description"{disabled}>{description}</textarea>
+</div>
+</section>
+<section class="creation-card settings-card">
+<h2>Repository defaults</h2>
+<div class="form-field">
+<label class="field-label" for="org-visibility">Default repository visibility</label>
+<select class="form-control" id="org-visibility" name="visibility"{disabled}>{visibility_options}</select>
+{visibility_descriptions}
+</div>
+<div class="form-field">
+<label class="field-label" for="org-default-branch">Default repository branch</label>
+<input class="form-control" id="org-default-branch" name="default_branch" type="text" value="{default_branch}"{disabled}>
+<span class="field-hint">Saved as a full ref under <code>refs/heads/</code>.</span>
+</div>
+</section>
+<section class="creation-card settings-card">
+<h2>Organisation RBAC bindings</h2>
+<p class="field-hint">Bindings apply to the whole organisation. Ref patterns are only valid for ref-scoped actions.</p>
+<div class="binding-rows" data-binding-rows>{binding_rows}</div>
+<template data-binding-row-template>{template_row}</template>
+<div class="binding-actions">
+<button type="button" class="btn btn-sm" data-add-binding{disabled}>{add_icon} Add binding</button>
+</div>
+</section>
+<div class="form-actions"><button type="submit" class="btn btn-primary"{disabled}>Save settings</button></div>
+</form>"#,
+        action = escape(&action),
+        base_commit = escape(base_commit),
+        disabled = disabled,
+        description = escape(description),
+        visibility_options = visibility_options_html(visibility),
+        visibility_descriptions = visibility_descriptions_html(),
+        default_branch = escape(default_branch),
+        binding_rows = binding_rows,
+        template_row = template_row,
+        add_icon = icon("plus"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_root_settings_form(
+    org: &OrgRecord,
+    site_title: &str,
+    site_subtitle: &str,
+    site_description: &str,
+    allow_mutations: bool,
+    hide_underscore_repos: bool,
+    hide_unauthorized_pages: bool,
+    base_commit: &str,
+    can_edit: bool,
+) -> String {
+    let disabled = if can_edit { "" } else { " disabled" };
+    let checked = |value: bool| if value { " checked" } else { "" };
+    let action = format!("/r/{}/{}?view=settings", escape_url(&org.name), CONFIG_REPO);
+    format!(
+        r#"<form class="settings-form" method="post" action="{action}">
+<input type="hidden" name="base_commit" value="{base_commit}">
+<section class="creation-card settings-card">
+<h2>Site</h2>
+<div class="form-field">
+<label class="field-label" for="root-site-title">Site title</label>
+<input class="form-control" id="root-site-title" name="site_title" type="text" value="{site_title}"{disabled}>
+</div>
+<div class="form-field">
+<label class="field-label" for="root-site-subtitle">Site subtitle</label>
+<input class="form-control" id="root-site-subtitle" name="site_subtitle" type="text" value="{site_subtitle}"{disabled}>
+</div>
+<div class="form-field">
+<label class="field-label" for="root-site-description">Site description</label>
+<textarea class="form-control" id="root-site-description" name="site_description"{disabled}>{site_description}</textarea>
+</div>
+</section>
+<section class="creation-card settings-card">
+<h2>GitOps</h2>
+<label class="checkbox-field"><input type="hidden" name="allow_mutations" value="false"><input type="checkbox" name="allow_mutations" value="true"{allow_mutations_checked}{disabled}><span>Allow configuration mutations</span></label>
+<span class="field-hint">When disabled, API and UI configuration changes are rejected.</span>
+</section>
+<section class="creation-card settings-card">
+<h2>Display</h2>
+<label class="checkbox-field"><input type="hidden" name="hide_underscore_repos" value="false"><input type="checkbox" name="hide_underscore_repos" value="true"{hide_underscore_checked}{disabled}><span>Hide underscore-prefixed repositories</span></label>
+<label class="checkbox-field"><input type="hidden" name="hide_unauthorized_pages" value="false"><input type="checkbox" name="hide_unauthorized_pages" value="true"{hide_unauthorized_checked}{disabled}><span>Hide unauthorized pages behind 404</span></label>
+</section>
+<div class="form-actions"><button type="submit" class="btn btn-primary"{disabled}>Save settings</button></div>
+</form>"#,
+        action = escape(&action),
+        base_commit = escape(base_commit),
+        disabled = disabled,
+        site_title = escape(site_title),
+        site_subtitle = escape(site_subtitle),
+        site_description = escape(site_description),
+        allow_mutations_checked = checked(allow_mutations),
+        hide_underscore_checked = checked(hide_underscore_repos),
+        hide_unauthorized_checked = checked(hide_unauthorized_pages),
+    )
+}
+
+pub async fn repo_settings_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+    Query(_query): Query<RepoPageQuery>,
+    body: Bytes,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if identity.anonymous {
+        return sign_in_required_page(
+            &state,
+            "Sign in with OIDC to change configuration settings.",
+        );
+    }
+    let (org, repo) = match resolve_config_repo_page(&state, &identity, &org_name, &repo_name).await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(error) = require_config_settings_manage(&state, &identity, &org) {
+        return access_denied_page(&state, &identity, error.status, &error.message);
+    }
+    if let Err(error) = require_mutations_enabled(&state, &headers) {
+        return access_denied_page(&state, &identity, error.status, &error.message);
+    }
+    let pairs = parse_form_pairs(&body);
+    let base_commit = form_value_alias(&pairs, &["base_commit", "base"]).unwrap_or_default();
+    let base = if base_commit.trim().is_empty() {
+        None
+    } else {
+        Some(base_commit.as_str())
+    };
+    let location = format!(
+        "/r/{}/{}?view=settings",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    );
+
+    if org.name == config_files::ROOT_ORG {
+        let values = SettingsFormValues::Root {
+            site_title: form_value_alias(&pairs, &["site_title", "title"]).unwrap_or_default(),
+            site_subtitle: form_value_alias(&pairs, &["site_subtitle", "subtitle"])
+                .unwrap_or_default(),
+            site_description: form_value_alias(&pairs, &["site_description", "description"])
+                .unwrap_or_default(),
+            allow_mutations: form_bool_alias(
+                &pairs,
+                &["allow_mutations", "gitops_allow_mutations"],
+            ),
+            hide_underscore_repos: form_bool_alias(
+                &pairs,
+                &["hide_underscore_repos", "display_hide_underscore_repos"],
+            ),
+            hide_unauthorized_pages: form_bool_alias(
+                &pairs,
+                &["hide_unauthorized_pages", "display_hide_unauthorized_pages"],
+            ),
+            base_commit: base_commit.clone(),
+        };
+        let config = match &values {
+            SettingsFormValues::Root {
+                site_title,
+                site_subtitle,
+                site_description,
+                allow_mutations,
+                hide_underscore_repos,
+                hide_unauthorized_pages,
+                ..
+            } => RootConfigFile {
+                gitops: config_files::GitopsSettings {
+                    allow_mutations: *allow_mutations,
+                },
+                display: config_files::DisplaySettings {
+                    hide_underscore_repos: *hide_underscore_repos,
+                    hide_unauthorized_pages: *hide_unauthorized_pages,
+                },
+                site: config_files::SiteSettings {
+                    title: site_title.clone(),
+                    subtitle: site_subtitle.clone(),
+                    description: site_description.clone(),
+                },
+            },
+            SettingsFormValues::Org { .. } => unreachable!(),
+        };
+        return match state
+            .gitops
+            .update_root_settings(&repo, base, config, &identity.commit_identity())
+            .await
+        {
+            Ok(_) => redirect_response(&location, None),
+            Err(GitOpsError::Conflict(message)) if message == "no changes to commit" => {
+                redirect_response(&location, None)
+            }
+            Err(error) => {
+                let error = crate::server::ApiError::from(error);
+                let status = error.status;
+                render_config_settings_page(
+                    &state,
+                    &identity,
+                    &org,
+                    &repo,
+                    Some(values),
+                    Some((status, error.message)),
+                )
+                .await
+            }
+        };
+    }
+
+    let bindings_subjects = form_values_alias(&pairs, &["binding_subject", "subject"]);
+    let bindings_actions = form_values_alias(&pairs, &["binding_action", "action"]);
+    let bindings_patterns = form_values_alias(&pairs, &["binding_ref_pattern", "ref_pattern"]);
+    let binding_count = bindings_subjects
+        .len()
+        .max(bindings_actions.len())
+        .max(bindings_patterns.len());
+    let mut binding_rows = Vec::with_capacity(binding_count);
+    for index in 0..binding_count {
+        binding_rows.push(BindingRowValues {
+            subject: bindings_subjects.get(index).cloned().unwrap_or_default(),
+            action: bindings_actions.get(index).cloned().unwrap_or_default(),
+            ref_pattern: bindings_patterns.get(index).cloned().unwrap_or_default(),
+        });
+    }
+    if binding_rows.is_empty() && form_value(&pairs, "bindings_present").is_none() {
+        match state.gitops.load_files(&repo).await {
+            Ok((_, files)) => {
+                if let Some(text) = files.get(ORG_FILE)
+                    && let Ok(current) = config_files::parse_org_file(text)
+                {
+                    binding_rows = current
+                        .bindings
+                        .into_iter()
+                        .map(|binding| BindingRowValues {
+                            subject: binding.subject,
+                            action: binding.action,
+                            ref_pattern: binding.ref_pattern.unwrap_or_default(),
+                        })
+                        .collect();
+                }
+            }
+            Err(error) => {
+                return internal_page_response(&state, &identity, &error.to_string());
+            }
+        }
+    }
+    let values = SettingsFormValues::Org {
+        description: form_value_alias(&pairs, &["description", "org_description"])
+            .unwrap_or_default(),
+        visibility: form_value_alias(
+            &pairs,
+            &[
+                "visibility",
+                "repo_visibility",
+                "default_visibility",
+                "default_repo_visibility",
+            ],
+        )
+        .unwrap_or_else(|| "internal".to_string()),
+        default_branch: form_value_alias(
+            &pairs,
+            &[
+                "default_branch",
+                "repo_default_branch",
+                "default_repo_branch",
+            ],
+        )
+        .unwrap_or_default(),
+        bindings: binding_rows,
+        base_commit: base_commit.clone(),
+    };
+    let (description, visibility_value, default_branch, binding_rows) = match &values {
+        SettingsFormValues::Org {
+            description,
+            visibility,
+            default_branch,
+            bindings,
+            ..
+        } => (
+            description.clone(),
+            visibility.clone(),
+            default_branch.clone(),
+            bindings.clone(),
+        ),
+        SettingsFormValues::Root { .. } => unreachable!(),
+    };
+    let visibility = match visibility_value.parse::<VisibilityPreset>() {
+        Ok(visibility) => visibility,
+        Err(error) => {
+            return render_config_settings_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                Some(values),
+                Some((StatusCode::BAD_REQUEST, error)),
+            )
+            .await;
+        }
+    };
+    if let Err(message) = config_files::normalize_branch(&default_branch) {
+        return render_config_settings_page(
+            &state,
+            &identity,
+            &org,
+            &repo,
+            Some(values),
+            Some((StatusCode::BAD_REQUEST, message)),
+        )
+        .await;
+    }
+    let mut specs = Vec::new();
+    for row in &binding_rows {
+        let subject = row.subject.trim();
+        let action = row.action.trim();
+        let ref_pattern = row.ref_pattern.trim();
+        if subject.is_empty() && ref_pattern.is_empty() {
+            continue;
+        }
+        let spec = BindingSpec {
+            subject: subject.to_string(),
+            action: action.to_string(),
+            ref_pattern: if ref_pattern.is_empty() {
+                None
+            } else {
+                Some(ref_pattern.to_string())
+            },
+        };
+        if let Err(message) = spec.validate() {
+            return render_config_settings_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                Some(values),
+                Some((StatusCode::BAD_REQUEST, message)),
+            )
+            .await;
+        }
+        specs.push(spec);
+    }
+    match state
+        .gitops
+        .update_org_settings(
+            &org,
+            &repo,
+            base,
+            &description,
+            visibility,
+            &default_branch,
+            &specs,
+            &identity.commit_identity(),
+        )
+        .await
+    {
+        Ok(_) => redirect_response(&location, None),
+        Err(GitOpsError::Conflict(message)) if message == "no changes to commit" => {
+            redirect_response(&location, None)
+        }
+        Err(error) => {
+            let error = crate::server::ApiError::from(error);
+            let status = error.status;
+            render_config_settings_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                Some(values),
+                Some((status, error.message)),
+            )
+            .await
+        }
+    }
+}
+
 fn command_section(
     state: &AppState,
     identity: &Identity,
@@ -2111,11 +3445,21 @@ fn repo_header_html(
             escape_url(&org.name),
             escape_url(&repo.name)
         );
+        let settings_active = if active == "settings" { " active" } else { "" };
+        let settings_url = format!(
+            "/r/{}/{}?view=settings",
+            escape_url(&org.name),
+            escape_url(&repo.name)
+        );
         tabs.push_str(&format!(
-            "<a class=\"repo-tab{}\" href=\"{}\">{} Edit</a>",
+            "<a class=\"repo-tab{}\" href=\"{}\">{} Edit</a>\
+             <a class=\"repo-tab{}\" href=\"{}\">{} Settings</a>",
             edit_active,
             escape(&edit_url),
-            icon("edit")
+            icon("edit"),
+            settings_active,
+            escape(&settings_url),
+            icon("settings")
         ));
     }
     tabs.push_str("</nav>");
@@ -2613,12 +3957,13 @@ fn document_page(
         "<a class=\"btn btn-sm\" href=\"/login\">Sign in</a>".to_string()
     } else {
         format!(
-            "<a class=\"gh-account\" href=\"/settings\"><span class=\"gh-avatar gh-avatar-sm\">{}</span><span>{}</span></a>\
+            "<a class=\"gh-account\" href=\"/settings\">{}<span>{}</span></a>\
              <a class=\"btn btn-sm\" href=\"/logout\">Sign out</a>",
-            escape(&identity_initial(identity)),
+            identity_avatar_html(identity, "gh-avatar-sm"),
             escape(&identity_display(identity))
         )
     };
+    let header_actions = format!("{}{}", header_create_menu(state, identity), account);
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -2643,8 +3988,42 @@ fn document_page(
         logo_label,
         brand,
         context_html,
-        account,
+        header_actions,
         body
+    )
+}
+
+fn header_create_menu(state: &AppState, identity: &Identity) -> String {
+    if identity.anonymous {
+        return String::new();
+    }
+    let can_create_repo = repo_creatable_orgs(state, identity)
+        .map(|orgs| !orgs.is_empty())
+        .unwrap_or(false);
+    let can_create_org = identity_manages_any_org(state, identity).unwrap_or(false);
+    if !can_create_repo && !can_create_org {
+        return String::new();
+    }
+    let mut entries = String::new();
+    if can_create_repo {
+        entries.push_str(&format!(
+            "<a href=\"/new\">{} New repository</a>",
+            icon("repo")
+        ));
+    }
+    if can_create_org {
+        entries.push_str(&format!(
+            "<a href=\"/new/org\">{} New organization</a>",
+            icon("building")
+        ));
+    }
+    format!(
+        "<details class=\"dropdown create-dropdown\">\
+         <summary class=\"btn btn-sm create-button\" aria-label=\"Create new\">{}<span class=\"sr-only\">Create new</span></summary>\
+         <div class=\"dropdown-menu right\"><h3>Create new</h3>{}</div>\
+         </details>",
+        icon("plus"),
+        entries
     )
 }
 
@@ -2653,7 +4032,35 @@ fn identity_display(identity: &Identity) -> String {
         .name
         .clone()
         .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            identity
+                .preferred_username
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+        })
         .unwrap_or_else(|| identity.subject.clone())
+}
+
+fn identity_handle(identity: &Identity) -> String {
+    identity
+        .preferred_username
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| identity.subject.clone())
+}
+
+fn identity_avatar_html(identity: &Identity, class: &str) -> String {
+    if let Some(key) = identity.avatar_key.as_deref().filter(|key| !key.is_empty()) {
+        format!(
+            "<img class=\"gh-avatar gh-avatar-img {class}\" src=\"/ui/avatar/{}\" alt=\"\">",
+            escape_url(key)
+        )
+    } else {
+        format!(
+            "<span class=\"gh-avatar {class}\" aria-hidden=\"true\">{}</span>",
+            escape(&identity_initial(identity))
+        )
+    }
 }
 
 fn initial_from_name(name: &str) -> String {
@@ -2712,6 +4119,18 @@ fn icon(name: &str) -> &'static str {
         }
         "lock" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M4 4a4 4 0 0 1 8 0v2h.25A1.75 1.75 0 0 1 14 7.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4V4Zm1.5 2h5V4a2.5 2.5 0 0 0-5 0v2Z\"/></svg>"
+        }
+        "plus" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 448 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M256 80c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 144L48 224c-17.7 0-32 14.3-32 32s14.3 32 32 32l144 0 0 144c0 17.7 14.3 32 32 32s32-14.3 32-32l0-144 144 0c17.7 0 32-14.3 32-32s-14.3-32-32-32l-144 0 0-144z\"/></svg>"
+        }
+        "xmark" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 384 512\" width=\"14\" height=\"14\" fill=\"currentColor\"><path d=\"M342.6 150.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L192 210.7 86.6 105.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3L146.7 256 41.4 361.4c-12.5 12.5-12.5 32.8 0 45.3s32.8 12.5 45.3 0L192 301.3 297.4 406.6c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L237.3 256 342.6 150.6z\"/></svg>"
+        }
+        "building" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 384 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M48 0C21.5 0 0 21.5 0 48L0 464c0 26.5 21.5 48 48 48l96 0 0-80c0-26.5 21.5-48 48-48s48 21.5 48 48l0 80 96 0c26.5 0 48-21.5 48-48l0-416c0-26.5-21.5-48-48-48L48 0zM64 240c0-8.8 7.2-16 16-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32zm112-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32c0-8.8 7.2-16 16-16zm80 16c0-8.8 7.2-16 16-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32zM80 96l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32c0-8.8 7.2-16 16-16zm80 16c0-8.8 7.2-16 16-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32zM272 96l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32c0-8.8 7.2-16 16-16z\"/></svg>"
+        }
+        "settings" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 512 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M495.9 166.6c3.2 8.7 .5 18.4-6.4 24.6l-43.3 39.4c1.1 8.3 1.7 16.8 1.7 25.4s-.6 17.1-1.7 25.4l43.3 39.4c6.9 6.2 9.6 15.9 6.4 24.6c-4.4 11.9-9.7 23.3-15.8 34.3l-4.7 8.1c-6.6 11-14 21.4-22.1 31.2c-5.9 7.2-15.7 9.6-24.5 6.8l-55.7-17.7c-13.4 10.3-28.2 18.9-44 25.4l-12.5 57.1c-2 9.1-9 16.3-18.2 17.8c-13.8 2.3-28 3.5-42.5 3.5s-28.7-1.2-42.5-3.5c-9.2-1.5-16.2-8.7-18.2-17.8l-12.5-57.1c-15.8-6.5-30.6-15.1-44-25.4L83.1 425.9c-8.8 2.8-18.6 .3-24.5-6.8c-8.1-9.8-15.5-20.2-22.1-31.2l-4.7-8.1c-6.1-11-11.4-22.4-15.8-34.3c-3.2-8.7-.5-18.4 6.4-24.6l43.3-39.4C64.6 273.1 64 264.6 64 256s.6-17.1 1.7-25.4L22.4 191.2c-6.9-6.2-9.6-15.9-6.4-24.6c4.4-11.9 9.7-23.3 15.8-34.3l4.7-8.1c6.6-11 14-21.4 22.1-31.2c5.9-7.2 15.7-9.6 24.5-6.8l55.7 17.7c13.4-10.3 28.2-18.9 44-25.4l12.5-57.1c2-9.1 9-16.3 18.2-17.8C227.3 1.2 241.5 0 256 0s28.7 1.2 42.5 3.5c9.2 1.5 16.2 8.7 18.2 17.8l12.5 57.1c15.8 6.5 30.6 15.1 44 25.4l55.7-17.7c8.8-2.8 18.6-.3 24.5 6.8c8.1 9.8 15.5 20.2 22.1 31.2l4.7 8.1c6.1 11 11.4 22.4 15.8 34.3zM256 336a80 80 0 1 0 0-160 80 80 0 1 0 0 160z\"/></svg>"
         }
         _ => "",
     }

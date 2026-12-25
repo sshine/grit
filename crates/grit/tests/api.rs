@@ -1442,6 +1442,61 @@ async fn html_commit_page_shows_message_and_diff() -> Result<()> {
 }
 
 #[tokio::test]
+async fn html_renders_cached_oidc_avatar_and_serves_it() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let mut alice = identity("alice", &["repo:read"]);
+    alice.name = Some("Ada Lovelace".to_string());
+    alice.preferred_username = Some("ada".to_string());
+    alice.avatar_key = Some("ada-avatar".to_string());
+    harness.verifier.insert("ada-reader", alice);
+    harness.store.upsert_profile(
+        "https://id.example",
+        "ada-subject",
+        &grit::store::ProfileRecord {
+            display_name: Some("Ada Lovelace".to_string()),
+            email: Some("ada@example.com".to_string()),
+            preferred_username: Some("ada".to_string()),
+            picture_url: Some("https://id.example/avatar.png".to_string()),
+            avatar_bytes: Some(b"\x89PNG\r\n\x1a\navatar".to_vec()),
+            avatar_content_type: Some("image/png".to_string()),
+            avatar_key: Some("ada-avatar".to_string()),
+            fetched_at: 1,
+        },
+    )?;
+
+    let landing = get(&harness.router, "/", Some("ada-reader")).await?;
+    assert_eq!(landing.status, StatusCode::OK);
+    let html = landing.text();
+    assert!(html.contains("<h1 class=\"profile-name\">Ada Lovelace</h1>"));
+    assert!(html.contains("<div class=\"profile-handle\">ada</div>"));
+    assert!(
+        html.contains(
+            "class=\"gh-avatar gh-avatar-img gh-avatar-xl\" src=\"/ui/avatar/ada-avatar\""
+        )
+    );
+    assert!(
+        html.contains(
+            "class=\"gh-avatar gh-avatar-img gh-avatar-sm\" src=\"/ui/avatar/ada-avatar\""
+        )
+    );
+
+    let avatar = get(&harness.router, "/ui/avatar/ada-avatar", None).await?;
+    assert_eq!(avatar.status, StatusCode::OK);
+    assert_eq!(avatar.header("content-type"), Some("image/png"));
+    assert_eq!(avatar.body.as_ref(), b"\x89PNG\r\n\x1a\navatar");
+    let missing = get(&harness.router, "/ui/avatar/missing", None).await?;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let me = get(&harness.router, "/api/v1/me", Some("ada-reader")).await?;
+    assert_eq!(me.status, StatusCode::OK);
+    let me_json = me.json()?;
+    assert_eq!(me_json["name"], "Ada Lovelace");
+    assert_eq!(me_json["preferred_username"], "ada");
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_omits_missing_readme() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

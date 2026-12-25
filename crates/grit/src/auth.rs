@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::{Delegator, Identity};
+use crate::profile::ProfileClaims;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -23,6 +24,23 @@ pub enum AuthError {
 #[async_trait]
 pub trait TokenVerifier: Send + Sync {
     async fn verify(&self, token: &str) -> Result<Identity, AuthError>;
+
+    /// Whether this verifier can fetch richer profile claims from the identity
+    /// provider's UserInfo endpoint. Test and offline verifiers leave this
+    /// false.
+    fn enriches_profile(&self) -> bool {
+        false
+    }
+
+    /// Fetch profile claims from the provider's UserInfo endpoint for a
+    /// validated access token.
+    async fn fetch_profile(
+        &self,
+        _token: &str,
+        _subject: &str,
+    ) -> Result<Option<ProfileClaims>, AuthError> {
+        Ok(None)
+    }
 }
 
 /// OIDC access-token verifier. The forge is a resource server: it validates
@@ -34,6 +52,7 @@ pub struct OidcVerifier {
     http: reqwest::Client,
     cache: RwLock<Option<CachedJwks>>,
     resolved_jwks_url: RwLock<Option<String>>,
+    resolved_userinfo_url: RwLock<Option<String>>,
     roles_claim: String,
     groups_claim: String,
 }
@@ -51,13 +70,18 @@ impl OidcVerifier {
         roles_claim: String,
         groups_claim: String,
     ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             issuer,
             audience,
             jwks_url,
-            http: reqwest::Client::new(),
+            http,
             cache: RwLock::new(None),
             resolved_jwks_url: RwLock::new(None),
+            resolved_userinfo_url: RwLock::new(None),
             roles_claim,
             groups_claim,
         }
@@ -143,6 +167,54 @@ impl OidcVerifier {
         Ok(discovery.jwks_uri)
     }
 
+    async fn resolve_userinfo_url(&self) -> Result<String, AuthError> {
+        if let Ok(guard) = self.resolved_userinfo_url.read()
+            && let Some(url) = guard.as_ref()
+        {
+            if url.is_empty() {
+                return Err(AuthError::Unavailable(
+                    "OIDC provider has no userinfo endpoint".to_string(),
+                ));
+            }
+            return Ok(url.clone());
+        }
+        let discovery_url = format!(
+            "{}/.well-known/openid-configuration",
+            self.issuer.trim_end_matches('/')
+        );
+        let response = self
+            .http
+            .get(&discovery_url)
+            .send()
+            .await
+            .map_err(|error| AuthError::Unavailable(format!("fetch OIDC discovery: {error}")))?;
+        if !response.status().is_success() {
+            return Err(AuthError::Unavailable(format!(
+                "OIDC discovery returned {}",
+                response.status()
+            )));
+        }
+        #[derive(Deserialize)]
+        struct Discovery {
+            #[serde(default)]
+            userinfo_endpoint: Option<String>,
+        }
+        let discovery: Discovery = response
+            .json()
+            .await
+            .map_err(|error| AuthError::Unavailable(format!("decode OIDC discovery: {error}")))?;
+        let endpoint = discovery.userinfo_endpoint.unwrap_or_default();
+        if let Ok(mut guard) = self.resolved_userinfo_url.write() {
+            *guard = Some(endpoint.clone());
+        }
+        if endpoint.is_empty() {
+            return Err(AuthError::Unavailable(
+                "OIDC provider has no userinfo endpoint".to_string(),
+            ));
+        }
+        Ok(endpoint)
+    }
+
     fn decode_token(
         &self,
         token: &str,
@@ -222,6 +294,55 @@ impl TokenVerifier for OidcVerifier {
         };
         self.identity_from_claims(claims)
     }
+
+    fn enriches_profile(&self) -> bool {
+        true
+    }
+
+    async fn fetch_profile(
+        &self,
+        token: &str,
+        subject: &str,
+    ) -> Result<Option<ProfileClaims>, AuthError> {
+        let url = match self.resolve_userinfo_url().await {
+            Ok(url) => url,
+            Err(_) => return Ok(None),
+        };
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| AuthError::Unavailable(format!("fetch userinfo: {error}")))?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|error| AuthError::Unavailable(format!("decode userinfo: {error}")))?;
+        let Ok(info) = serde_json::from_value::<UserInfoResponse>(value) else {
+            return Ok(None);
+        };
+        if let Some(returned_subject) = &info.sub
+            && returned_subject != subject
+        {
+            return Ok(None);
+        }
+        let mut claims = ProfileClaims {
+            name: info.name,
+            given_name: info.given_name,
+            family_name: info.family_name,
+            preferred_username: info.preferred_username,
+            nickname: info.nickname,
+            email: info.email,
+            picture: info.picture,
+        };
+        claims.fill_from_extra(&info.extra);
+        Ok(Some(claims))
+    }
 }
 
 impl OidcVerifier {
@@ -254,11 +375,24 @@ impl OidcVerifier {
                 .map(str::to_string)
         });
         let delegator = claims.act.as_ref().and_then(parse_delegator);
+        let mut profile = ProfileClaims {
+            name: claims.name.clone(),
+            given_name: claims.given_name.clone(),
+            family_name: claims.family_name.clone(),
+            preferred_username: claims.preferred_username.clone(),
+            nickname: claims.nickname.clone(),
+            email: claims.email.clone(),
+            picture: claims.picture.clone(),
+        };
+        profile.fill_from_extra(&claims.extra);
         Ok(Identity {
             subject: claims.sub,
             issuer: claims.iss,
-            name: claims.name,
-            email: claims.email,
+            name: profile.display_name(),
+            email: profile.email(),
+            preferred_username: profile.username(),
+            picture_url: profile.picture_url(),
+            avatar_key: None,
             org,
             groups,
             roles,
@@ -359,7 +493,17 @@ struct Claims {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    given_name: Option<String>,
+    #[serde(default)]
+    family_name: Option<String>,
+    #[serde(default)]
+    preferred_username: Option<String>,
+    #[serde(default)]
+    nickname: Option<String>,
+    #[serde(default)]
     email: Option<String>,
+    #[serde(default)]
+    picture: Option<String>,
     #[serde(default)]
     jti: Option<String>,
     #[serde(default)]
@@ -376,6 +520,28 @@ struct Claims {
     roles: Option<Value>,
     #[serde(default)]
     act: Option<Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct UserInfoResponse {
+    #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    given_name: Option<String>,
+    #[serde(default)]
+    family_name: Option<String>,
+    #[serde(default)]
+    preferred_username: Option<String>,
+    #[serde(default)]
+    nickname: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    picture: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -460,6 +626,43 @@ mod tests {
             identity.delegator.as_ref().map(|value| value.sub.as_str()),
             Some("alice")
         );
+    }
+
+    #[test]
+    fn extracts_profile_claims_with_given_and_family_name_fallback() {
+        let verifier = test_verifier();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let claims = json!({
+            "iss": "https://idp.example",
+            "sub": "398483154014308154",
+            "aud": "grit",
+            "exp": now + 300,
+            "given_name": "Ada",
+            "family_name": "Lovelace",
+            "preferred_username": "ada@example.com",
+            "email": "ada@example.com",
+            "picture": "https://idp.example/avatar/ada.png"
+        });
+        let (token, set) = test_token(&claims);
+        let header = decode_header(&token).expect("header");
+        let decoded = verifier
+            .decode_token(&token, &set, &header)
+            .expect("claims");
+        let identity = verifier.identity_from_claims(decoded).expect("identity");
+        assert_eq!(identity.name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(
+            identity.preferred_username.as_deref(),
+            Some("ada@example.com")
+        );
+        assert_eq!(identity.email.as_deref(), Some("ada@example.com"));
+        assert_eq!(
+            identity.picture_url.as_deref(),
+            Some("https://idp.example/avatar/ada.png")
+        );
+        assert_eq!(identity.commit_identity().name, "Ada Lovelace");
     }
 
     #[test]

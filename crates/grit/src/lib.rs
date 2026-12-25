@@ -8,6 +8,7 @@ pub mod hook_sig;
 pub mod html;
 pub mod model;
 pub mod policy;
+pub mod profile;
 pub mod proto;
 pub mod server;
 pub mod store;

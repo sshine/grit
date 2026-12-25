@@ -46,7 +46,7 @@ warning for unsaved edits.
 - **Git transport:** clients speak Git smart HTTP over HTTPS to Enroute. Enroute asks Grit four hook calls by signing protobuf `HookRequest` messages and posting them to `POST /api/enroute/hooks`: `authorize`, `visible_refs`, `pre_receive` and `post_receive`. The hook endpoint verifies the Ed25519 RFC 9421 signature over `@method`, `@authority`, `@path` and `content-digest` before decoding the request.
 - **Hook key configuration:** Grit loads Ed25519 public keys in PEM form from the files named by `GRIT_HOOK_SIGNING_KEYS`. The signature timestamp must be within 300 seconds of the current time and the `keyid` must match a loaded key.
 - **Private Enroute API:** Grit calls Enroute's gRPC API, configured by `GRIT_ENROUTE_URL`, to create and delete repositories, set default branches, list refs and objects, read blobs and diff commits. Git clients never receive credentials or network access to the Enroute gRPC listener.
-- **OIDC validation:** Grit validates the token issuer, audience, signature against JWKS (an explicit URL or JWKS discovery, cached for 300 seconds and refreshed on key mismatch), `exp` and `nbf` with 60 seconds of leeway, allowed algorithms (RS/PS/ES/EdDSA), `typ` values `jwt`, `at+jwt` or `application/at+jwt`, and required `exp`, `iss`, `aud`, `sub` claims. It reads scopes, `jti`, `client_id`/`azp`, org, groups and roles (claim names configurable for roles and groups), and the `act` claim for delegation. A delegated token must pass the binding check for both the actor and the delegator.
+- **OIDC validation:** Grit validates the token issuer, audience, signature against JWKS (an explicit URL or JWKS discovery, cached for 300 seconds and refreshed on key mismatch), `exp` and `nbf` with 60 seconds of leeway, allowed algorithms (RS/PS/ES/EdDSA), `typ` values `jwt`, `at+jwt` or `application/at+jwt`, and required `exp`, `iss`, `aud`, `sub` claims. It reads scopes, `jti`, `client_id`/`azp`, org, groups and roles (claim names configurable for roles and groups), and the `act` claim for delegation. A delegated token must pass the binding check for both the actor and the delegator. Browser and CLI logins also request `profile email`; Grit enriches a validated identity from the OIDC UserInfo endpoint (display name, preferred username, email and `picture`), caches it in SQLite for 15 minutes, downloads the avatar into SQLite and serves it from `/ui/avatar/{key}` with an initials fallback.
 - **Git authentication:** Git clients send the OIDC access token as the Basic auth password (the username is ignored), which is what `grit git-credential` supplies to Git. API clients may use `Authorization: Bearer <token>`. Basic auth carries nothing but the OIDC JWT.
 - **Authorization:** the same policy engine checks API requests and hook decisions. For non-anonymous callers, all of these must hold: the token scope allows the action on that resource/ref, a binding for the subject allows the action/ref, and if an `act` delegator is present, a binding for the delegator also allows it.
 
@@ -97,7 +97,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /healthz` | Liveness response `{"status":"ok"}` |
 | `GET /api/v1/openapi.json` | Public OpenAPI 3.1 document for the JSON API |
 | `GET /api/v1/me` | Validated identity claims, or `{"authenticated":false}` |
-| `GET /api/v1/orgs` | Organisations the caller may read |
+| `GET/POST /api/v1/orgs` | List readable organisations or create an organisation |
 | `PATCH/DELETE /api/v1/orgs/{org}` | Rename an organisation or delete an empty one |
 | `GET/POST /api/v1/orgs/{org}/bindings` | List or add organisation bindings |
 | `DELETE /api/v1/orgs/{org}/bindings/{id}` | Delete an organisation binding |
@@ -116,7 +116,10 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `POST /internal/defaults` | Signed Helm defaults update from the chart Job |
 | `GET /` | GitHub-style profile/repositories page of readable repositories |
 | `GET /settings` | Appearance settings page with light/dark/high-contrast themes |
-| `GET /r/{org}/{repo}?ref=&path=` | GitHub-style repository page, directory/file view or `_config` editor |
+| `GET /r/{org}/{repo}?ref=&path=` | GitHub-style repository page, directory/file view or `_config` editor/settings |
+| `GET /new` | Server-rendered new repository form for signed-in callers |
+| `GET /new/org` | Server-rendered new organisation form for callers with `org:manage` |
+| `POST /r/{org}/{repo}?view=settings` | Save `_config` organisation or root settings with `base_commit` CAS |
 | `GET /r/{org}/{repo}/commits?ref=&page=` | Paginated commits page |
 | `GET /r/{org}/{repo}/commit/{commit}` | Commit message and rendered diff page |
 | `GET /r/{org}/{repo}/branches` | Branches overview |
@@ -127,8 +130,9 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 
 `GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus Git and API commands for that repository. Request bodies for creation and bindings:
 
-- Create repository: `{"name":"widget","description":"","visibility":"private","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; default branch defaults to `main` and is stored as `refs/heads/main`).
-- Patch repository: `{"name":"new-name","description":"","default_branch":"main","archived":false}` (all optional).
+- Create organisation: `{"name":"beta","description":"","visibility":"internal","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; requires `org:manage` on an existing organisation).
+- Create repository: `{"name":"widget","description":"","visibility":"private","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; descriptions are limited to 350 characters; default branch defaults to `main` and is stored as `refs/heads/main`).
+- Patch repository: `{"name":"new-name","description":"","default_branch":"main","archived":false}` (all optional; descriptions are limited to 350 characters).
 - Visibility: `{"preset":"public"}` where preset is `public`, `internal` or `private`.
 - Binding: `{"subject":"user:<sub>","action":"contents:write","ref_pattern":"refs/heads/feature/*"}` (`ref_pattern` optional).
 - Creation returns `201`; deletion returns `204`; errors are `{"error":"..."}` with `400`, `401`, `403`, `404`, `409`, `413`, `500` or `502` as appropriate.
@@ -158,7 +162,7 @@ The `grit` binary provides server and client commands:
 - `grit token` gets the current access token for scripts and Git.
 - `grit logout` removes stored tokens.
 - `grit git-credential` implements a Git credential helper using the stored OIDC access token as the Basic password. Configure it for the forge host, for example `git config --global credential.https://grit.example.com.helper '!grit git-credential'`. When no valid stored login exists, the helper answers `quit=1` so Git fails immediately instead of opening a desktop askpass window. Grit and Enroute have no SSH transport; Git only uses HTTPS. A desktop askpass window on a Git HTTPS URL is Git prompting for Basic-auth credentials, not an SSH connection.
-- API client commands: `whoami`, `org` (including `org rename` and `org delete`), `repo`, `config`, `bindings`, `refs`, `commits`, `tree`, `blob` and `diff`.
+- API client commands: `whoami`, `org` (including `org create`, `org rename` and `org delete`), `repo`, `config`, `bindings`, `refs`, `commits`, `tree`, `blob` and `diff`.
 
 Tokens are stored in a protected file with mode `0600`. The location is `$GRIT_TOKEN_STORE` when set, otherwise `$XDG_CONFIG_HOME/grit/tokens.json`, otherwise `$HOME/.config/grit/tokens.json`. This is a minimal protected file store, not an OS keychain yet.
 

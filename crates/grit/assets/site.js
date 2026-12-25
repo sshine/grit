@@ -255,6 +255,57 @@
     });
   }
 
+  function initCharCounters() {
+    document.querySelectorAll("[data-char-input]").forEach(function (input) {
+      const key = input.getAttribute("data-char-input");
+      const counter = document.querySelector(
+        '[data-char-counter="' + key + '"]'
+      );
+      if (!counter) {
+        return;
+      }
+      const max =
+        Number(input.getAttribute("maxlength")) ||
+        Number(input.getAttribute("data-char-max")) ||
+        350;
+      const update = function () {
+        const count = Array.from(input.value || "").length;
+        counter.textContent =
+          count + " / " + max + (max === 1 ? " character" : " characters");
+      };
+      input.addEventListener("input", update);
+      update();
+    });
+  }
+
+  function initBindingRows() {
+    document.querySelectorAll("[data-binding-rows]").forEach(function (container) {
+      const form = container.closest("form") || document;
+      const addButton = form.querySelector("[data-add-binding]");
+      const template = form.querySelector("template[data-binding-row-template]");
+      if (addButton && template) {
+        addButton.addEventListener("click", function () {
+          if (addButton.disabled) {
+            return;
+          }
+          container.appendChild(template.content.cloneNode(true));
+        });
+      }
+      container.addEventListener("click", function (event) {
+        const button = event.target.closest
+          ? event.target.closest("[data-remove-binding]")
+          : null;
+        if (!button || button.disabled) {
+          return;
+        }
+        const row = button.closest("[data-binding-row]");
+        if (row) {
+          row.remove();
+        }
+      });
+    });
+  }
+
   function initDropdowns() {
     document.addEventListener("click", function (event) {
       document.querySelectorAll("details.dropdown[open]").forEach(function (details) {
@@ -272,6 +323,8 @@
     initFileFilter();
     initRepoFilter();
     initDocTabs();
+    initCharCounters();
+    initBindingRows();
     initDropdowns();
   });
 })();

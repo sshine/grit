@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use url::Url;
 
 const PENDING_TTL: Duration = Duration::from_secs(600);
-const STANDARD_SCOPES: &str = "openid offline_access";
+const STANDARD_SCOPES: &str = "openid offline_access profile email";
 
 #[derive(Debug, thiserror::Error)]
 pub enum WebAuthError {

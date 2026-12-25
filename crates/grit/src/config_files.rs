@@ -19,6 +19,7 @@ pub const ROOT_REPO_DEFAULTS_FILE: &str = "repo-defaults.toml";
 pub const ROOT_ORGS_FILE: &str = "orgs.toml";
 pub const ORG_FILE: &str = "org.toml";
 pub const DEFAULTS_FILE: &str = "defaults.toml";
+pub const MAX_REPO_DESCRIPTION_CHARS: usize = 350;
 
 pub const DEFAULT_SITE_TITLE: &str = "grit";
 pub const DEFAULT_SITE_SUBTITLE: &str = "git forge";
@@ -369,6 +370,15 @@ pub fn validate_repo_name(name: &str) -> Result<(), String> {
     validate_org_name(name).map_err(|_| {
         format!("invalid repository name `{name}`: use ASCII letters, digits, `.`, `_` and `-`")
     })
+}
+
+pub fn validate_repo_description(description: &str) -> Result<(), String> {
+    if description.chars().count() > MAX_REPO_DESCRIPTION_CHARS {
+        return Err(format!(
+            "repository description must be at most {MAX_REPO_DESCRIPTION_CHARS} characters"
+        ));
+    }
+    Ok(())
 }
 
 pub fn normalize_branch(input: &str) -> Result<String, String> {
