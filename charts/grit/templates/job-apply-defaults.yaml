@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "grit.fullname" . }}-apply-defaults-{{ include (print $.Template.BasePath "/configmap-defaults.yaml") . | sha256sum | trunc 10 }}
+  name: {{ include "grit.fullname" . }}-apply-defaults-{{ include (print $.Template.BasePath "/configmap-defaults.yaml") . | sha256sum | trunc 10 }}-{{ .Values.grit.service.port }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "grit.labels" . | nindent 4 }}
@@ -41,7 +41,7 @@ spec:
             - config
             - apply-defaults
             - --server
-            - {{ printf "http://%s.%s.svc.cluster.local:%v" (include "grit.fullname" .) .Release.Namespace .Values.grit.port | quote }}
+            - {{ printf "http://%s.%s.svc.cluster.local:%v" (include "grit.fullname" .) .Release.Namespace .Values.grit.service.port | quote }}
             - --key
             - /etc/grit/hook-keys/signing-key.pem
             - --file
