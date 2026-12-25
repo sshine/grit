@@ -124,8 +124,8 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 
 `GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus Git and API commands for that repository. Request bodies for creation and bindings:
 
-- Create repository: `{"name":"widget","visibility":"private","default_branch":"main"}` (`visibility` and `default_branch` optional; default branch defaults to `main` and is stored as `refs/heads/main`).
-- Patch repository: `{"name":"new-name","default_branch":"main"}` (both optional).
+- Create repository: `{"name":"widget","description":"","visibility":"private","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; default branch defaults to `main` and is stored as `refs/heads/main`).
+- Patch repository: `{"name":"new-name","description":"","default_branch":"main","archived":false}` (all optional).
 - Visibility: `{"preset":"public"}` where preset is `public`, `internal` or `private`.
 - Binding: `{"subject":"user:<sub>","action":"contents:write","ref_pattern":"refs/heads/feature/*"}` (`ref_pattern` optional).
 - Creation returns `201`; deletion returns `204`; errors are `{"error":"..."}` with `400`, `401`, `403`, `404`, `409`, `413`, `500` or `502` as appropriate.

@@ -113,6 +113,10 @@ pub struct RepoFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoSection {
+    /// Human-readable repository description. Always rendered, defaulting to
+    /// an empty string so the field is discoverable in configuration files.
+    #[serde(default)]
+    pub description: String,
     /// Stable Enroute storage key. Preserved across repository renames and
     /// written back when a GitOps-created repository is first reconciled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +172,7 @@ impl BindingSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRepo {
     pub name: String,
+    pub description: String,
     pub storage_key: Option<String>,
     pub visibility: VisibilityPreset,
     pub default_branch: String,
@@ -510,6 +515,7 @@ fn resolve_repo(
     stack.remove(name);
     Ok(ResolvedRepo {
         name: name.to_string(),
+        description: file.repo.description.clone(),
         storage_key: file.repo.storage_key.clone(),
         visibility,
         default_branch,
@@ -634,6 +640,16 @@ visibility = "private"
         let mut files = org_files();
         files.insert("surprise.toml".to_string(), "[x]\ny = 1\n".to_string());
         assert!(validate_org_files(&files).is_err());
+    }
+
+    #[test]
+    fn repository_files_render_description_by_default() {
+        let rendered = render_repo_file(&RepoFile {
+            repo: RepoSection::default(),
+            bindings: Vec::new(),
+        })
+        .expect("render repo file");
+        assert!(rendered.contains("description = \"\""));
     }
 
     #[test]

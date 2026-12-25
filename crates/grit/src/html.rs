@@ -168,7 +168,11 @@ pub async fn landing(
             {
                 continue;
             }
-            let description = org.description.trim();
+            let description = if !repo.description.trim().is_empty() {
+                repo.description.trim().to_string()
+            } else {
+                org.description.trim().to_string()
+            };
             if !search.is_empty() {
                 let haystack = format!(
                     "{}/{} {} {}",
@@ -179,7 +183,7 @@ pub async fn landing(
                     continue;
                 }
             }
-            repositories.push((org.clone(), repo, description.to_string()));
+            repositories.push((org.clone(), repo, description));
         }
     }
     let total = repositories.len();
@@ -763,7 +767,13 @@ pub async fn commits_page(
     }
     let mut rows = String::new();
     for commit in &view.commits {
-        let commit_url = format!(
+        let commit_view_url = format!(
+            "/r/{}/{}/commit/{}",
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            escape_url(&commit.id)
+        );
+        let browse_url = format!(
             "/r/{}/{}?ref={}",
             escape_url(&org.name),
             escape_url(&repo.name),
@@ -780,12 +790,12 @@ pub async fn commits_page(
              <div class=\"commit-page-side\"><code>{}</code><a href=\"{}\">Browse</a></div>\
              </div>",
             avatar_name_html(author, "gh-avatar-sm"),
-            escape(&commit_url),
+            escape(&commit_view_url),
             escape(&commit.summary),
             escape(author),
             escape(&relative_time(commit.author.timestamp)),
             escape(commit.id.get(..7).unwrap_or(&commit.id)),
-            escape(&commit_url)
+            escape(&browse_url)
         ));
     }
     if rows.is_empty() {
@@ -853,6 +863,470 @@ pub async fn commits_page(
             &body,
         ),
     )
+}
+
+pub async fn branches_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+) -> Response {
+    refs_overview_page(&state, &headers, &org_name, &repo_name, "branches").await
+}
+
+pub async fn tags_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+) -> Response {
+    refs_overview_page(&state, &headers, &org_name, &repo_name, "tags").await
+}
+
+async fn refs_overview_page(
+    state: &AppState,
+    headers: &HeaderMap,
+    org_name: &str,
+    repo_name: &str,
+    kind: &str,
+) -> Response {
+    let identity = match authenticate_html(state, headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(org_name).ok().flatten() else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page(
+                "Not found",
+                Some(&identity),
+                "<p>Organisation not found.</p>",
+            ),
+        );
+    };
+    let Some(repo) = state.store.find_repo(&org.name, repo_name).ok().flatten() else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
+        );
+    };
+    if repo.name == CONFIG_REPO {
+        return render_config_page(state, &identity, &org, &repo);
+    }
+    let target = match resolve_revision(state, &repo, None).await {
+        Ok(target) => target,
+        Err(error) => {
+            return html_response(
+                error.status,
+                &page(
+                    "Error",
+                    Some(&identity),
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if let Err(error) = authorize_read(state, &identity, &org, &repo, &target).await {
+        return render_access_error(error, &identity);
+    }
+    let visible_refs = visible_refs_for(state, &identity, &org, &repo)
+        .await
+        .unwrap_or_default();
+    let commits = fetch_commits(state, &repo, &target, 10, None).await;
+    let prefix = if kind == "branches" {
+        "refs/heads/"
+    } else {
+        "refs/tags/"
+    };
+    let filtered = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with(prefix))
+        .collect::<Vec<_>>();
+    let mut rows = String::new();
+    for reference in &filtered {
+        let label = reference
+            .name
+            .strip_prefix(prefix)
+            .unwrap_or(&reference.name);
+        let ref_target = RevisionTarget::Ref(reference.name.clone());
+        let ref_url = repo_path_url(&org, &repo, &ref_target, None);
+        let ref_commits = fetch_commits(state, &repo, &ref_target, 1, None).await;
+        let latest = ref_commits.first();
+        let summary = latest
+            .map(|commit| commit.summary.clone())
+            .unwrap_or_else(|| "No commits yet".to_string());
+        let time = latest
+            .map(|commit| relative_time(commit.author.timestamp))
+            .unwrap_or_else(|| "recently".to_string());
+        let commit_url = latest.map_or_else(
+            || ref_url.clone(),
+            |commit| {
+                format!(
+                    "/r/{}/{}/commit/{}",
+                    escape_url(&org.name),
+                    escape_url(&repo.name),
+                    escape_url(&commit.id)
+                )
+            },
+        );
+        let icon_html = if kind == "branches" {
+            format!("<span class=\"file-icon\">{}</span>", icon("branch"))
+        } else {
+            format!("<span class=\"file-icon\">{}</span>", icon("tag"))
+        };
+        rows.push_str(&format!(
+            "<div class=\"file-row\" data-file-row data-name=\"{}\">{}<a class=\"file-name\" href=\"{}\">{}</a><span class=\"file-commit\">{}</span><span class=\"file-time\"><a href=\"{}\"><code>{}</code></a> &middot; {}</span></div>",
+            escape(label),
+            icon_html,
+            escape(&ref_url),
+            escape(label),
+            escape(&summary),
+            escape(&commit_url),
+            escape(
+                reference
+                    .object_id
+                    .get(..7)
+                    .unwrap_or(&reference.object_id)
+            ),
+            escape(&time)
+        ));
+    }
+    if rows.is_empty() {
+        rows = format!("<div class=\"empty-state\">No {} to show.</div>", kind);
+    }
+    let heading = if kind == "branches" {
+        "Branches"
+    } else {
+        "Tags"
+    };
+    let main = format!(
+        "<div class=\"file-box\"><div class=\"file-list-header\"><strong>{} {}</strong><span class=\"commit-summary\"></span><span class=\"commit-meta\"><span>{}</span></span></div>{}</div>",
+        filtered.len(),
+        heading,
+        heading.to_lowercase(),
+        rows
+    );
+    let sidebar = repo_sidebar_html(
+        state,
+        &identity,
+        &org,
+        &repo,
+        &target,
+        &visible_refs,
+        &commits,
+    );
+    let body = format!(
+        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(&org, &repo, &target, &visible_refs, "branches"),
+        repo_toolbar_html(state, &org, &repo, &target, &visible_refs, "", false),
+        main,
+        sidebar
+    );
+    let context = format!("{} / {}", org.name, repo.name);
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &format!("{} · {}/{}", heading, org.name, repo.name),
+            &identity,
+            Some(&context),
+            &body,
+        ),
+    )
+}
+
+pub async fn commit_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name, commit_id)): Path<(String, String, String)>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page(
+                "Not found",
+                Some(&identity),
+                "<p>Organisation not found.</p>",
+            ),
+        );
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
+        );
+    };
+    if repo.name == CONFIG_REPO {
+        return render_config_page(&state, &identity, &org, &repo);
+    }
+    let target = RevisionTarget::Other(commit_id.clone());
+    if let Err(error) = authorize_read(&state, &identity, &org, &repo, &target).await {
+        return render_access_error(error, &identity);
+    }
+    let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
+        .await
+        .unwrap_or_default();
+    let commit = match state
+        .backend
+        .list_commits(&repo.storage_key, &commit_id, 1, None, None)
+        .await
+    {
+        Ok(view) => view
+            .commits
+            .into_iter()
+            .find(|commit| commit.id == commit_id),
+        Err(error) => {
+            return html_response(
+                StatusCode::BAD_GATEWAY,
+                &page(
+                    "Backend error",
+                    Some(&identity),
+                    &format!("<p>{}</p>", escape(&error.to_string())),
+                ),
+            );
+        }
+    };
+    let Some(commit) = commit else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page(
+                "Commit not found",
+                Some(&identity),
+                "<p>Commit not found.</p>",
+            ),
+        );
+    };
+    let diff = match state
+        .backend
+        .diff_commit(&repo.storage_key, &commit_id)
+        .await
+    {
+        Ok(diff) => diff,
+        Err(error) => {
+            return html_response(
+                StatusCode::BAD_GATEWAY,
+                &page(
+                    "Backend error",
+                    Some(&identity),
+                    &format!("<p>{}</p>", escape(&error.to_string())),
+                ),
+            );
+        }
+    };
+    let mut files_html = String::new();
+    for change in &diff.changes {
+        let status = if change.old_object_id.is_none() && change.new_object_id.is_some() {
+            "added"
+        } else if change.old_object_id.is_some() && change.new_object_id.is_none() {
+            "deleted"
+        } else if change.old_path != change.path {
+            "renamed"
+        } else if change.old_mode != change.new_mode {
+            "mode changed"
+        } else {
+            "modified"
+        };
+        let old_text = if change.old_object_id.is_some() {
+            match load_diff_blob(
+                &state,
+                &repo,
+                commit.parent_ids.first().map(String::as_str),
+                &change.old_path,
+            )
+            .await
+            {
+                DiffBlob::Text(text) => Some(text),
+                DiffBlob::Binary => None,
+                DiffBlob::Missing => Some(String::new()),
+            }
+        } else {
+            Some(String::new())
+        };
+        let new_text = if change.new_object_id.is_some() {
+            match load_diff_blob(&state, &repo, Some(&commit_id), &change.path).await {
+                DiffBlob::Text(text) => Some(text),
+                DiffBlob::Binary => None,
+                DiffBlob::Missing => Some(String::new()),
+            }
+        } else {
+            Some(String::new())
+        };
+        let body = match (old_text, new_text) {
+            (Some(old), Some(new)) => render_diff(&old, &new),
+            _ => "<div class=\"diff-empty\">Binary file changed.</div>".to_string(),
+        };
+        let old_path = if change.old_path != change.path {
+            format!(
+                " <span class=\"diff-old-path\">from {}</span>",
+                escape(&change.old_path)
+            )
+        } else {
+            String::new()
+        };
+        files_html.push_str(&format!(
+            "<section class=\"diff-file\">\
+             <div class=\"diff-file-header\"><span class=\"diff-status diff-status-{}\">{}</span><strong>{}</strong>{}</div>\
+             <div class=\"diff-body\">{}</div>\
+             </section>",
+            status.replace(' ', "-"),
+            escape(status),
+            escape(&change.path),
+            old_path,
+            body
+        ));
+    }
+    if files_html.is_empty() {
+        files_html =
+            "<div class=\"empty-state\">This commit has no changed files.</div>".to_string();
+    }
+    let author = commit.author.name.trim();
+    let message = if !commit.body.trim().is_empty() && commit.body.trim() != commit.summary.trim() {
+        format!(
+            "<pre class=\"commit-message\">{}</pre>",
+            escape(commit.body.trim())
+        )
+    } else {
+        String::new()
+    };
+    let commit_url = format!(
+        "/r/{}/{}/commits?ref={}",
+        escape_url(&org.name),
+        escape_url(&repo.name),
+        escape_url(&commit.id)
+    );
+    let main = format!(
+        "<section class=\"commit-head\">\
+         <h1 class=\"commit-title\">{}</h1>\
+         <div class=\"commit-meta\">{}<span><strong>{}</strong> committed {}</span><span><code>{}</code></span></div>\
+         {}</section>\
+         <div class=\"commits-toolbar\"><strong>{} changed {}</strong><a href=\"{}\">Commits for this revision</a></div>\
+         {}",
+        escape(&commit.summary),
+        avatar_name_html(author, "gh-avatar-sm"),
+        escape(author),
+        escape(&relative_time(commit.author.timestamp)),
+        escape(&commit.id),
+        message,
+        diff.changes.len(),
+        if diff.changes.len() == 1 {
+            "file"
+        } else {
+            "files"
+        },
+        escape(&commit_url),
+        files_html
+    );
+    let sidebar = repo_sidebar_html(
+        &state,
+        &identity,
+        &org,
+        &repo,
+        &target,
+        &visible_refs,
+        std::slice::from_ref(&commit),
+    );
+    let body = format!(
+        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(&org, &repo, &target, &visible_refs, "commits"),
+        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, "", true),
+        main,
+        sidebar
+    );
+    let context = format!("{} / {} / commit", org.name, repo.name);
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &format!("{} · {}/{}", commit.summary, org.name, repo.name),
+            &identity,
+            Some(&context),
+            &body,
+        ),
+    )
+}
+
+enum DiffBlob {
+    Text(String),
+    Binary,
+    Missing,
+}
+
+async fn load_diff_blob(
+    state: &AppState,
+    repo: &RepoRecord,
+    revision: Option<&str>,
+    path: &str,
+) -> DiffBlob {
+    let Some(revision) = revision else {
+        return DiffBlob::Text(String::new());
+    };
+    let spec = format!("{revision}:{path}");
+    match state.backend.get_blob(&repo.storage_key, &spec).await {
+        Ok(blob) => {
+            if blob.bytes.contains(&0) {
+                return DiffBlob::Binary;
+            }
+            match String::from_utf8(blob.bytes) {
+                Ok(text) => DiffBlob::Text(text),
+                Err(_) => DiffBlob::Binary,
+            }
+        }
+        Err(_) => DiffBlob::Missing,
+    }
+}
+
+fn render_diff(old: &str, new: &str) -> String {
+    let diff = similar::TextDiff::from_lines(old, new);
+    let unified = diff.unified_diff();
+    let mut output = String::new();
+    for hunk in unified.iter_hunks() {
+        output.push_str(&format!(
+            "<div class=\"diff-hunk-header\">{}</div>",
+            escape(&hunk.header().to_string())
+        ));
+        for change in hunk.iter_changes() {
+            let (class, sign) = match change.tag() {
+                similar::ChangeTag::Equal => ("diff-context", " "),
+                similar::ChangeTag::Delete => ("diff-deletion", "-"),
+                similar::ChangeTag::Insert => ("diff-addition", "+"),
+            };
+            let old_line = change
+                .old_index()
+                .map(|index| (index + 1).to_string())
+                .unwrap_or_default();
+            let new_line = change
+                .new_index()
+                .map(|index| (index + 1).to_string())
+                .unwrap_or_default();
+            let value = change.value().trim_end_matches('\n');
+            output.push_str(&format!(
+                "<div class=\"diff-line {class}\"><span class=\"diff-num\">{old_line}</span><span class=\"diff-num\">{new_line}</span><span class=\"diff-sign\">{sign}</span><code>{}</code></div>",
+                escape(value)
+            ));
+        }
+    }
+    if output.is_empty() {
+        output.push_str("<div class=\"diff-empty\">No textual changes.</div>");
+    }
+    output
 }
 
 pub async fn config_page(
@@ -1179,19 +1653,25 @@ fn relative_time(timestamp: Option<i64>) -> String {
         .unwrap_or(timestamp);
     let delta = now.saturating_sub(timestamp);
     if delta < 60 {
-        "just now".to_string()
-    } else if delta < 3600 {
-        format!("{} minutes ago", delta / 60)
+        return "just now".to_string();
+    }
+    let (count, unit) = if delta < 3600 {
+        (delta / 60, "minute")
     } else if delta < 86_400 {
-        format!("{} hours ago", delta / 3600)
+        (delta / 3600, "hour")
     } else if delta < 7 * 86_400 {
-        format!("{} days ago", delta / 86_400)
+        (delta / 86_400, "day")
     } else if delta < 30 * 86_400 {
-        format!("{} weeks ago", delta / (7 * 86_400))
+        (delta / (7 * 86_400), "week")
     } else if delta < 365 * 86_400 {
-        format!("{} months ago", delta / (30 * 86_400))
+        (delta / (30 * 86_400), "month")
     } else {
-        format!("{} years ago", delta / (365 * 86_400))
+        (delta / (365 * 86_400), "year")
+    };
+    if count == 1 {
+        format!("1 {unit} ago")
+    } else {
+        format!("{count} {unit}s ago")
     }
 }
 
@@ -1207,6 +1687,22 @@ fn ref_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, path: &str) -> S
         url.push_str(&escape_url(path));
     }
     url
+}
+
+fn branches_page_url(org: &OrgRecord, repo: &RepoRecord) -> String {
+    format!(
+        "/r/{}/{}/branches",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    )
+}
+
+fn tags_page_url(org: &OrgRecord, repo: &RepoRecord) -> String {
+    format!(
+        "/r/{}/{}/tags",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    )
 }
 
 fn commits_page_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, page: u32) -> String {
@@ -1231,6 +1727,7 @@ fn repo_header_html(
 ) -> String {
     let root_url = repo_path_url(org, repo, target, None);
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
+    let branches_url = branches_page_url(org, repo);
     let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
     if repo.hidden {
         badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
@@ -1238,15 +1735,20 @@ fn repo_header_html(
     if repo.archived {
         badges.push_str("<span class=\"badge\">Archived</span>");
     }
-    let code_active = if active == "commits" { "" } else { " active" };
+    let code_active = if active == "code" { " active" } else { "" };
     let commits_active = if active == "commits" { " active" } else { "" };
+    let branches_active = if active == "branches" { " active" } else { "" };
+    let branch_count = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with("refs/heads/"))
+        .count();
     format!(
         "<header class=\"repo-header\">\
          <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div></div>\
          <nav class=\"repo-tabs\" aria-label=\"Repository\">\
          <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
-         <a class=\"repo-tab\" href=\"{}#branches-and-tags\">{} Branches <span class=\"counter\">{}</span></a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} Branches <span class=\"counter\">{}</span></a>\
          </nav></header>",
         icon("repo"),
         escape(&root_url),
@@ -1258,9 +1760,10 @@ fn repo_header_html(
         commits_active,
         escape(&commits_url),
         icon("code"),
-        escape(&root_url),
+        branches_active,
+        escape(&branches_url),
         icon("branch"),
-        visible_refs.len()
+        branch_count
     )
 }
 
@@ -1310,8 +1813,8 @@ fn repo_toolbar_html(
         "<div class=\"repo-toolbar\">\
          <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
          <div class=\"dropdown-menu\"><h3>Switch branches and tags</h3>{}</div></details>\
-         <span class=\"toolbar-meta\">{} <strong>{}</strong> {} Branches</span>\
-         <span class=\"toolbar-meta\">{} <strong>{}</strong> {} Tags</span>\
+         <a class=\"toolbar-meta\" href=\"{}\">{} <strong>{}</strong> Branches</a>\
+         <a class=\"toolbar-meta\" href=\"{}\">{} <strong>{}</strong> Tags</a>\
          <span class=\"spacer\"></span>{}\
          <details class=\"dropdown\"><summary class=\"btn btn-primary\">{} Code</summary>\
          <div class=\"dropdown-menu right\"><h3>Clone HTTPS</h3>\
@@ -1321,11 +1824,11 @@ fn repo_toolbar_html(
         icon("branch"),
         escape(&ref_label(target.spec())),
         ref_links,
+        escape(&branches_page_url(org, repo)),
         icon("branch"),
         branch_count,
-        branch_count,
+        escape(&tags_page_url(org, repo)),
         icon("tag"),
-        tag_count,
         tag_count,
         file_filter,
         icon("code"),
@@ -1355,6 +1858,26 @@ fn file_box_html(
     let header_sha = header_commit
         .map(|commit| commit.id.get(..12).unwrap_or(&commit.id).to_string())
         .unwrap_or_default();
+    let header_commit_url = header_commit.map(|commit| {
+        format!(
+            "/r/{}/{}/commit/{}",
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            escape_url(&commit.id)
+        )
+    });
+    let header_summary_html = match &header_commit_url {
+        Some(url) => format!(
+            "<a href=\"{}\">{}</a>",
+            escape(url),
+            escape(&header_summary)
+        ),
+        None => escape(&header_summary),
+    };
+    let header_sha_html = match &header_commit_url {
+        Some(url) => format!("<a href=\"{}\">{}</a>", escape(url), escape(&header_sha)),
+        None => escape(&header_sha),
+    };
     let header_time = header_commit
         .map(|commit| relative_time(commit.author.timestamp))
         .unwrap_or_else(|| "recently".to_string());
@@ -1363,17 +1886,19 @@ fn file_box_html(
     } else {
         format!("{} Commits", commits.len())
     };
+    let commits_url = commits_page_url(org, repo, target.spec(), 1);
     let mut output = format!(
         "<div class=\"file-box\"><div class=\"file-list-header\">\
          {}<span class=\"commit-author\">{}</span>\
          <span class=\"commit-summary\">{}</span>\
-         <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span><span>{}</span><span>{}</span></span>\
+         <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span><span>{}</span><span class=\"commit-count\"><a href=\"{}\">{}</a></span></span>\
          </div>",
         avatar_name_html(&header_author, "gh-avatar-sm"),
         escape(&header_author),
-        escape(&header_summary),
-        escape(&header_sha),
+        header_summary_html,
+        header_sha_html,
         escape(&header_time),
+        escape(&commits_url),
         escape(&commit_count)
     );
     let prefix = if path.is_empty() {
@@ -1455,14 +1980,16 @@ fn repo_sidebar_html(
     identity: &Identity,
     org: &OrgRecord,
     repo: &RepoRecord,
-    target: &RevisionTarget,
+    _target: &RevisionTarget,
     visible_refs: &[RefView],
     commits: &[CommitView],
 ) -> String {
-    let description = if org.description.trim().is_empty() {
-        "No description provided.".to_string()
-    } else {
+    let description = if !repo.description.trim().is_empty() {
+        escape(repo.description.trim())
+    } else if !org.description.trim().is_empty() {
         escape(org.description.trim())
+    } else {
+        "No description provided.".to_string()
     };
     let mut meta = format!(
         "<li>{}<span><strong>{}</strong></span></li>\
@@ -1506,35 +2033,26 @@ fn repo_sidebar_html(
             list
         ));
     }
-    if !visible_refs.is_empty() {
-        let mut list = String::new();
-        for reference in visible_refs.iter().take(30) {
-            let is_current = reference.name == target.spec();
-            list.push_str(&format!(
-                "<li><a class=\"branch-link{}\" href=\"{}\"><code>{}</code><span>{}</span></a></li>",
-                if is_current { " current" } else { "" },
-                escape(&ref_url(org, repo, &reference.name, "")),
-                escape(&reference.name),
-                escape(
-                    reference
-                        .object_id
-                        .get(..7)
-                        .unwrap_or(&reference.object_id)
-                )
-            ));
-        }
-        output.push_str(&format!(
-            "<section class=\"sidebar-card\" id=\"branches-and-tags\"><h2>Branches and tags</h2><ul class=\"branch-list\">{}</ul></section>",
-            list
-        ));
-    }
-    if !commits.is_empty() {
-        let commits_url = commits_page_url(org, repo, target.spec(), 1);
-        output.push_str(&format!(
-            "<section class=\"sidebar-card\"><h2><a href=\"{}\">Recent commits &rarr;</a></h2></section>",
-            escape(&commits_url)
-        ));
-    }
+    let branch_count = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with("refs/heads/"))
+        .count();
+    let tag_count = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with("refs/tags/"))
+        .count();
+    output.push_str(&format!(
+        "<section class=\"sidebar-card\" id=\"branches-and-tags\"><h2>Branches and tags</h2><ul class=\"branch-list\">\
+         <li><a class=\"branch-link\" href=\"{}\">{} <span>Branches</span><span class=\"counter\">{}</span></a></li>\
+         <li><a class=\"branch-link\" href=\"{}\">{} <span>Tags</span><span class=\"counter\">{}</span></a></li>\
+         </ul></section>",
+        escape(&branches_page_url(org, repo)),
+        icon("branch"),
+        branch_count,
+        escape(&tags_page_url(org, repo)),
+        icon("tag"),
+        tag_count
+    ));
     output.push_str(&command_section(state, identity, org, repo));
     output
 }
@@ -1899,4 +2417,23 @@ fn escape_url(input: &str) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_time_uses_singular_units() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        assert_eq!(relative_time(Some(now - 60)), "1 minute ago");
+        assert_eq!(relative_time(Some(now - 120)), "2 minutes ago");
+        assert_eq!(relative_time(Some(now - 3600)), "1 hour ago");
+        assert_eq!(relative_time(Some(now - 7200)), "2 hours ago");
+        assert_eq!(relative_time(Some(now - 86_400)), "1 day ago");
+        assert_eq!(relative_time(Some(now - 7 * 86_400)), "1 week ago");
+    }
 }

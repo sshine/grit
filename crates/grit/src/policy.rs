@@ -323,6 +323,7 @@ mod tests {
             org_id: 1,
             org: "acme".to_string(),
             name: "widget".to_string(),
+            description: String::new(),
             storage_key: "repo-1".to_string(),
             visibility: "private".to_string(),
             default_branch: "refs/heads/main".to_string(),

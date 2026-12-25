@@ -312,6 +312,9 @@ pub struct RepoRecord {
     pub org: String,
     /// Repository name within the organisation.
     pub name: String,
+    /// Repository description projected from `repos/<name>.toml`.
+    #[serde(default)]
+    pub description: String,
     /// Stable Enroute storage key; unchanged when the repository is renamed.
     pub storage_key: String,
     /// Visibility preset that owns the generated `preset:*` bindings.

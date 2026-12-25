@@ -237,7 +237,52 @@ impl GitOps {
                 )
                 .await?;
         }
-        let (_, current_files) = self.load_files(&repo).await?;
+        let (head, mut current_files) = self.load_files(&repo).await?;
+        let mut added_description = false;
+        for (path, content) in current_files.clone() {
+            let Some(rest) = path.strip_prefix("repos/") else {
+                continue;
+            };
+            let Some(name) = rest.strip_suffix(".toml") else {
+                continue;
+            };
+            let Ok(value) = toml::from_str::<toml::Value>(&content) else {
+                continue;
+            };
+            let has_description = value
+                .get("repo")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|table| table.contains_key("description"));
+            if has_description {
+                continue;
+            }
+            if let Ok(mut repo_file) = config_files::parse_repo_file(&path, &content) {
+                if repo_file.repo.description.is_empty()
+                    && let Ok(Some(record)) = self.store.find_repo(&org.name, name)
+                    && !record.description.is_empty()
+                {
+                    repo_file.repo.description = record.description;
+                }
+                current_files.insert(
+                    path,
+                    config_files::render_repo_file(&repo_file).map_err(GitOpsError::Config)?,
+                );
+                added_description = true;
+            }
+        }
+        if added_description && let Some(head) = head {
+            let author = system_identity();
+            self.commit_tree(
+                org,
+                &repo,
+                Some(&head),
+                &current_files,
+                false,
+                "Add default repository description field",
+                &author,
+            )
+            .await?;
+        }
         self.apply_org_files(org, &current_files).await?;
         Ok(repo)
     }
@@ -355,6 +400,7 @@ impl GitOps {
             }
             let repo_file = RepoFile {
                 repo: RepoSection {
+                    description: repo.description.clone(),
                     storage_key: Some(repo.storage_key.clone()),
                     extends: None,
                     visibility: Some(repo.visibility.clone()),
@@ -644,6 +690,11 @@ impl GitOps {
                         self.store.set_repo_archived(repo.id, wanted.archived)?;
                         repo.archived = wanted.archived;
                     }
+                    if repo.description != wanted.description {
+                        self.store
+                            .set_repo_description(repo.id, &wanted.description)?;
+                        repo.description = wanted.description.clone();
+                    }
                     repo
                 }
                 None => {
@@ -673,6 +724,10 @@ impl GitOps {
                     }
                     if wanted.archived {
                         self.store.set_repo_archived(repo.id, true)?;
+                    }
+                    if !wanted.description.is_empty() {
+                        self.store
+                            .set_repo_description(repo.id, &wanted.description)?;
                     }
                     self.store
                         .find_repo_by_id(repo.id)?

@@ -77,6 +77,7 @@ default_branch = "main"
 ```toml
 # repos/<name>.toml — one file per repository
 [repo]
+description = ""
 storage_key = "repo-..."   # stable Enroute key, maintained by Grit
 extends = "base"           # optional: inherit settings and bindings from repos/base.toml
 visibility = "public"

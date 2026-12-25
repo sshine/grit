@@ -1176,11 +1176,30 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert_eq!(repo_page.status, StatusCode::OK);
     let repo_html = repo_page.text();
     assert!(repo_html.contains("/r/acme/widget/commits?ref=refs/heads/main"));
-    assert!(repo_html.contains("Recent commits &rarr;"));
+    assert_eq!(repo_html.matches("Recent commits").count(), 1);
     assert!(!repo_html.contains("class=\"commit-list\""));
+    assert!(repo_html.contains("class=\"commit-count\""));
+    assert!(repo_html.contains("href=\"/r/acme/widget/branches\""));
+    assert!(repo_html.contains("href=\"/r/acme/widget/tags\""));
+    assert!(!repo_html.contains("1 1 Branches"));
+    assert!(!repo_html.contains("0 0 Tags"));
     assert!(repo_html.contains("class=\"gh-logo-img\""));
     assert!(repo_html.contains("/ui/logo/32.png"));
     assert!(repo_html.contains("rel=\"icon\""));
+
+    let branches = get(&harness.router, "/r/acme/widget/branches", None).await?;
+    assert_eq!(branches.status, StatusCode::OK);
+    let branches_html = branches.text();
+    assert!(branches_html.contains("Branches"));
+    assert!(branches_html.contains("data-name=\"main\""));
+    assert!(branches_html.contains("data-name=\"feature/login\""));
+    assert!(!branches_html.contains("data-name=\"v1.0.0\""));
+    let tags = get(&harness.router, "/r/acme/widget/tags", None).await?;
+    assert_eq!(tags.status, StatusCode::OK);
+    let tags_html = tags.text();
+    assert!(tags_html.contains("Tags"));
+    assert!(tags_html.contains("data-name=\"v1.0.0\""));
+    assert!(!tags_html.contains("data-name=\"feature/login\""));
 
     let page_one = get(
         &harness.router,
@@ -1229,6 +1248,29 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert_eq!(&logo.body[..4], b"\x89PNG");
     let missing_logo = get(&harness.router, "/ui/logo/999.png", None).await?;
     assert_eq!(missing_logo.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_commit_page_shows_message_and_diff() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let commit_id = "c".repeat(40);
+    let page = get(
+        &harness.router,
+        &format!("/r/acme/widget/commit/{commit_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let html = page.text();
+    assert!(html.contains("Initial commit"));
+    assert!(html.contains("Body text"));
+    assert!(html.contains("README.md"));
+    assert!(html.contains("class=\"diff-line diff-addition\""));
+    assert!(html.contains("hello from grit"));
+    assert!(html.contains("1 changed file"));
+    assert!(html.contains("<span class=\"diff-num\">1</span>"));
     Ok(())
 }
 

@@ -67,6 +67,7 @@ impl Store {
                 storage_key TEXT NOT NULL UNIQUE,
                 visibility_preset TEXT NOT NULL DEFAULT 'private',
                 default_branch TEXT NOT NULL DEFAULT 'refs/heads/main',
+                description TEXT NOT NULL DEFAULT '',
                 archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(org_id, name)
@@ -115,6 +116,12 @@ impl Store {
             "repos",
             "archived",
             "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &connection,
+            "repos",
+            "description",
+            "TEXT NOT NULL DEFAULT ''",
         )?;
         Ok(())
     }
@@ -274,6 +281,7 @@ impl Store {
             org_id: org.id,
             org: org.name.clone(),
             name: name.to_string(),
+            description: String::new(),
             storage_key: storage_key.to_string(),
             visibility: visibility.as_str().to_string(),
             default_branch: default_branch.to_string(),
@@ -291,7 +299,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE o.name = ?1 AND r.name = ?2",
                 params![org_name, repo_name],
@@ -305,7 +313,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.storage_key = ?1",
                 params![storage_key],
@@ -319,7 +327,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.id = ?1",
                 params![repo_id],
@@ -332,7 +340,7 @@ impl Store {
     pub fn list_repos(&self, org_id: i64) -> Result<Vec<RepoRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
+            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
              FROM repos r JOIN orgs o ON o.id = r.org_id
              WHERE r.org_id = ?1 ORDER BY r.name",
         )?;
@@ -380,6 +388,15 @@ impl Store {
         connection.execute(
             "UPDATE repos SET archived = ?1 WHERE id = ?2",
             params![i64::from(archived), repo_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_repo_description(&self, repo_id: i64, description: &str) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET description = ?1 WHERE id = ?2",
+            params![description, repo_id],
         )?;
         Ok(())
     }
@@ -668,6 +685,7 @@ fn map_repo(row: &rusqlite::Row<'_>) -> Result<RepoRecord, rusqlite::Error> {
         visibility: row.get(5)?,
         default_branch: row.get(6)?,
         archived: row.get::<_, i64>(7)? != 0,
+        description: row.get(8)?,
     })
 }
 

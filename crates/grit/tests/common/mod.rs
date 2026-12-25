@@ -549,7 +549,7 @@ impl GitBackend for FakeBackend {
     async fn list_commits(
         &self,
         key: &str,
-        _revision: &str,
+        revision: &str,
         limit: u32,
         _path: Option<&str>,
         page_token: Option<&str>,
@@ -605,12 +605,18 @@ impl GitBackend for FakeBackend {
             .data
             .lock()
             .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?;
-        let total = data.commits.commits.len();
+        let start = data
+            .commits
+            .commits
+            .iter()
+            .position(|commit| commit.id == revision)
+            .unwrap_or(0);
+        let total = data.commits.commits.len().saturating_sub(start);
         let page = data
             .commits
             .commits
             .iter()
-            .skip(offset)
+            .skip(start + offset)
             .take(page_size)
             .cloned()
             .collect();

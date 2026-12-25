@@ -184,6 +184,18 @@ impl AppState {
                 "/r/{org}/{repo}/commits",
                 axum::routing::get(crate::html::commits_page),
             )
+            .route(
+                "/r/{org}/{repo}/commit/{commit}",
+                axum::routing::get(crate::html::commit_page),
+            )
+            .route(
+                "/r/{org}/{repo}/branches",
+                axum::routing::get(crate::html::branches_page),
+            )
+            .route(
+                "/r/{org}/{repo}/tags",
+                axum::routing::get(crate::html::tags_page),
+            )
             .route("/", axum::routing::get(crate::html::landing))
             .route("/settings", axum::routing::get(crate::html::settings_page))
             .route("/login", axum::routing::get(crate::html::login))
@@ -1204,6 +1216,9 @@ struct CreateRepoBody {
     /// and defaults to `main` (`refs/heads/main`).
     #[serde(default)]
     default_branch: Option<String>,
+    /// Optional repository description.
+    #[serde(default)]
+    description: Option<String>,
 }
 
 fn validate_repo_name(name: &str) -> Result<(), ApiError> {
@@ -1272,6 +1287,7 @@ async fn create_repo(
     let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
     let repo_file = RepoFile {
         repo: RepoSection {
+            description: body.description.clone().unwrap_or_default(),
             storage_key: Some(format!("repo-{}", Uuid::new_v4())),
             extends: None,
             visibility: Some(visibility.as_str().to_string()),
@@ -1363,6 +1379,9 @@ struct PatchRepoBody {
     /// New default branch; accepts a short name or `refs/heads/...`.
     #[serde(default)]
     default_branch: Option<String>,
+    /// Repository description; omitted to keep the current description.
+    #[serde(default)]
+    description: Option<String>,
     /// Whether the repository is archived.
     #[serde(default)]
     archived: Option<bool>,
@@ -1424,6 +1443,9 @@ async fn patch_repo(
     let mut repo_file = config_files::parse_repo_file(&old_path, &text)?;
     if let Some(branch) = body.default_branch {
         repo_file.repo.default_branch = Some(normalize_branch(&branch)?);
+    }
+    if let Some(description) = body.description {
+        repo_file.repo.description = description;
     }
     if let Some(archived) = body.archived {
         repo_file.repo.archived = Some(archived);
