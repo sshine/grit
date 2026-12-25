@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 use tonic::transport::{Channel, Endpoint};
 
 use crate::proto::enroute::api::v1alpha1 as api;
+use crate::proto::enroute::api::v1alpha1::commit_service_client::CommitServiceClient;
 use crate::proto::enroute::api::v1alpha1::object_service_client::ObjectServiceClient;
 use crate::proto::enroute::api::v1alpha1::ref_service_client::RefServiceClient;
 use crate::proto::enroute::api::v1alpha1::repository_service_client::RepositoryServiceClient;
-use crate::proto::enroute::common::v1alpha1::RepoKey;
+use crate::proto::enroute::common::v1alpha1::{ObjectId, RepoKey};
 
 const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -112,6 +113,34 @@ pub struct DiffView {
     pub truncated: bool,
 }
 
+/// Author or committer identity used for an API/GitOps commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CommitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+/// Compare-and-swap expectation for a branch update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedOld {
+    Commit(String),
+    Absent,
+}
+
+/// One path change in an application-created commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    Put { path: String, content: Vec<u8> },
+    Delete { path: String },
+}
+
+/// Result of creating a commit through the Git backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedCommit {
+    pub commit_id: String,
+    pub parent_id: Option<String>,
+}
+
 #[async_trait]
 pub trait GitBackend: Send + Sync {
     async fn create_repository(&self, key: &str, default_branch: &str) -> Result<(), BackendError>;
@@ -134,6 +163,16 @@ pub trait GitBackend: Send + Sync {
     ) -> Result<TreeView, BackendError>;
     async fn get_blob(&self, key: &str, revision: &str) -> Result<BlobView, BackendError>;
     async fn diff_commit(&self, key: &str, commit: &str) -> Result<DiffView, BackendError>;
+    #[allow(clippy::too_many_arguments)]
+    async fn create_commit(
+        &self,
+        key: &str,
+        branch: &str,
+        expected_old: Option<ExpectedOld>,
+        message: &str,
+        author: &CommitIdentity,
+        changes: Vec<FileChange>,
+    ) -> Result<CreatedCommit, BackendError>;
 }
 
 #[derive(Clone)]
@@ -141,6 +180,7 @@ pub struct EnrouteBackend {
     repositories: RepositoryServiceClient<Channel>,
     refs: RefServiceClient<Channel>,
     objects: ObjectServiceClient<Channel>,
+    commits: CommitServiceClient<Channel>,
 }
 
 impl EnrouteBackend {
@@ -151,7 +191,8 @@ impl EnrouteBackend {
         Ok(Self {
             repositories: RepositoryServiceClient::new(channel.clone()),
             refs: RefServiceClient::new(channel.clone()),
-            objects: ObjectServiceClient::new(channel),
+            objects: ObjectServiceClient::new(channel.clone()),
+            commits: CommitServiceClient::new(channel),
         })
     }
 }
@@ -386,6 +427,68 @@ impl GitBackend for EnrouteBackend {
             }));
         }
         Ok(DiffView { changes, truncated })
+    }
+
+    async fn create_commit(
+        &self,
+        key: &str,
+        branch: &str,
+        expected_old: Option<ExpectedOld>,
+        message: &str,
+        author: &CommitIdentity,
+        changes: Vec<FileChange>,
+    ) -> Result<CreatedCommit, BackendError> {
+        let mut client = self.commits.clone();
+        let expected_old_commit = expected_old.map(|expected| api::ExpectedOldCommit {
+            expectation: Some(match expected {
+                ExpectedOld::Commit(hex) => {
+                    api::expected_old_commit::Expectation::CommitId(ObjectId { hex })
+                }
+                ExpectedOld::Absent => api::expected_old_commit::Expectation::Absent(
+                    api::expected_old_commit::Absent {},
+                ),
+            }),
+        });
+        let changes = changes
+            .into_iter()
+            .map(|change| match change {
+                FileChange::Put { path, content } => api::PathChange {
+                    path,
+                    change: Some(api::path_change::Change::Put(api::PutFile {
+                        content,
+                        mode: api::FileMode::Regular as i32,
+                    })),
+                },
+                FileChange::Delete { path } => api::PathChange {
+                    path,
+                    change: Some(api::path_change::Change::Delete(api::DeleteFile {})),
+                },
+            })
+            .collect();
+        let response = client
+            .create_commit(api::CreateCommitRequest {
+                repo: Some(RepoKey {
+                    key: key.to_string(),
+                }),
+                branch: branch.to_string(),
+                expected_old_commit,
+                message: message.to_string(),
+                author: Some(api::Identity {
+                    name: author.name.clone(),
+                    email: author.email.clone(),
+                    timestamp: None,
+                    utc_offset_seconds: 0,
+                }),
+                committer: None,
+                changes,
+            })
+            .await
+            .map_err(status_error)?
+            .into_inner();
+        Ok(CreatedCommit {
+            commit_id: response.commit_id.map(|id| id.hex).unwrap_or_default(),
+            parent_id: response.parent_commit_id.map(|id| id.hex),
+        })
     }
 }
 

@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -14,8 +14,9 @@ use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::{Signer as _, SigningKey};
 use grit::auth::{AuthError, TokenVerifier};
 use grit::enroute::{
-    BackendError, BlobView, CommitView, CommitsView, DiffView, FileChangeView, GitBackend,
-    IdentityView, RefView, RefsView, TreeEntryView, TreeView,
+    BackendError, BlobView, CommitIdentity, CommitView, CommitsView, CreatedCommit, DiffView,
+    ExpectedOld, FileChange, FileChangeView, GitBackend, IdentityView, RefView, RefsView,
+    TreeEntryView, TreeView,
 };
 use grit::hook_sig::{self, HookVerifyingKey};
 use grit::model::{
@@ -27,6 +28,7 @@ use grit::server::{AppState, OidcPublicConfig};
 use grit::store::Store;
 use prost::Message as _;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
 pub const TEST_ISSUER: &str = "https://idp.test";
@@ -287,9 +289,20 @@ pub struct BackendData {
     pub diff: DiffView,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCommit {
+    pub id: String,
+    pub parent: Option<String>,
+    pub message: String,
+    pub author: CommitIdentity,
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
 pub struct FakeBackend {
     calls: Mutex<BackendCalls>,
     data: Mutex<BackendData>,
+    created_branches: Mutex<BTreeMap<String, String>>,
+    commits: Mutex<BTreeMap<String, Vec<StoredCommit>>>,
 }
 
 impl FakeBackend {
@@ -303,6 +316,8 @@ impl FakeBackend {
         let blob_bytes = b"hello from grit\n".to_vec();
         Self {
             calls: Mutex::new(BackendCalls::default()),
+            created_branches: Mutex::new(BTreeMap::new()),
+            commits: Mutex::new(BTreeMap::new()),
             data: Mutex::new(BackendData {
                 refs: RefsView {
                     default_branch: "refs/heads/main".to_string(),
@@ -407,6 +422,37 @@ impl FakeBackend {
         let mut data = self.data.lock().expect("fake backend data lock poisoned");
         data.blob_missing = missing;
     }
+
+    pub fn commits(&self, key: &str) -> Vec<StoredCommit> {
+        self.commits
+            .lock()
+            .expect("fake backend commits lock poisoned")
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn latest_files(&self, key: &str) -> BTreeMap<String, Vec<u8>> {
+        self.commits(key)
+            .last()
+            .map(|commit| commit.files.clone())
+            .unwrap_or_default()
+    }
+
+    fn stored_commit(&self, key: &str, revision: &str) -> Option<StoredCommit> {
+        let commits = self
+            .commits
+            .lock()
+            .expect("fake backend commits lock poisoned");
+        let list = commits.get(key)?;
+        let rev = revision.split(':').next().unwrap_or(revision);
+        let commit = if matches!(rev, "" | "HEAD" | "main" | "refs/heads/main") {
+            list.last()
+        } else {
+            list.iter().find(|commit| commit.id == rev)
+        }?;
+        Some(commit.clone())
+    }
 }
 
 #[async_trait]
@@ -417,6 +463,10 @@ impl GitBackend for FakeBackend {
             .map_err(|_| BackendError::Invalid("calls lock poisoned".to_string()))?
             .created
             .push((key.to_string(), default_branch.to_string()));
+        self.created_branches
+            .lock()
+            .map_err(|_| BackendError::Invalid("branches lock poisoned".to_string()))?
+            .insert(key.to_string(), default_branch.to_string());
         Ok(())
     }
 
@@ -426,6 +476,14 @@ impl GitBackend for FakeBackend {
             .map_err(|_| BackendError::Invalid("calls lock poisoned".to_string()))?
             .deleted
             .push(key.to_string());
+        self.created_branches
+            .lock()
+            .map_err(|_| BackendError::Invalid("branches lock poisoned".to_string()))?
+            .remove(key);
+        self.commits
+            .lock()
+            .map_err(|_| BackendError::Invalid("commits lock poisoned".to_string()))?
+            .remove(key);
         Ok(())
     }
 
@@ -438,7 +496,36 @@ impl GitBackend for FakeBackend {
         Ok(())
     }
 
-    async fn list_refs(&self, _key: &str) -> Result<RefsView, BackendError> {
+    async fn list_refs(&self, key: &str) -> Result<RefsView, BackendError> {
+        if let Some(commit) = self.stored_commit(key, "refs/heads/main") {
+            let default_branch = self
+                .created_branches
+                .lock()
+                .map_err(|_| BackendError::Invalid("branches lock poisoned".to_string()))?
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| "refs/heads/main".to_string());
+            return Ok(RefsView {
+                default_branch,
+                refs: vec![RefView {
+                    name: "refs/heads/main".to_string(),
+                    object_id: commit.id,
+                    updated_at: Some(1_700_000_000),
+                }],
+            });
+        }
+        if let Some(default_branch) = self
+            .created_branches
+            .lock()
+            .map_err(|_| BackendError::Invalid("branches lock poisoned".to_string()))?
+            .get(key)
+            .cloned()
+        {
+            return Ok(RefsView {
+                default_branch,
+                refs: Vec::new(),
+            });
+        }
         Ok(self
             .data
             .lock()
@@ -449,11 +536,41 @@ impl GitBackend for FakeBackend {
 
     async fn list_commits(
         &self,
-        _key: &str,
+        key: &str,
         _revision: &str,
         _limit: u32,
         _path: Option<&str>,
     ) -> Result<CommitsView, BackendError> {
+        let commits = self.commits(key);
+        if !commits.is_empty() {
+            let view = commits
+                .into_iter()
+                .rev()
+                .map(|commit| CommitView {
+                    id: commit.id,
+                    parent_ids: commit.parent.into_iter().collect(),
+                    tree_id: String::new(),
+                    author: IdentityView {
+                        name: commit.author.name.clone(),
+                        email: commit.author.email.clone(),
+                        timestamp: None,
+                        utc_offset_seconds: 0,
+                    },
+                    committer: IdentityView {
+                        name: commit.author.name,
+                        email: commit.author.email,
+                        timestamp: None,
+                        utc_offset_seconds: 0,
+                    },
+                    summary: commit.message.lines().next().unwrap_or_default().to_string(),
+                    body: commit.message,
+                })
+                .collect();
+            return Ok(CommitsView {
+                commits: view,
+                next_page_token: String::new(),
+            });
+        }
         Ok(self
             .data
             .lock()
@@ -464,11 +581,47 @@ impl GitBackend for FakeBackend {
 
     async fn list_tree(
         &self,
-        _key: &str,
-        _revision: &str,
-        _path: &str,
+        key: &str,
+        revision: &str,
+        path: &str,
         _depth: Option<u32>,
     ) -> Result<TreeView, BackendError> {
+        if let Some(commit) = self.stored_commit(key, revision) {
+            let prefix = if path.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", path.trim_end_matches('/'))
+            };
+            let entries = commit
+                .files
+                .into_iter()
+                .filter(|(file, _)| file.starts_with(&prefix))
+                .map(|(file, bytes)| TreeEntryView {
+                    path: file,
+                    kind: "blob".to_string(),
+                    object_id: "0".repeat(40),
+                    file_mode: "regular".to_string(),
+                    size: bytes.len() as u64,
+                })
+                .collect();
+            return Ok(TreeView {
+                entries,
+                truncated: false,
+                next_page_token: String::new(),
+            });
+        }
+        if self
+            .created_branches
+            .lock()
+            .map_err(|_| BackendError::Invalid("branches lock poisoned".to_string()))?
+            .contains_key(key)
+        {
+            return Ok(TreeView {
+                entries: Vec::new(),
+                truncated: false,
+                next_page_token: String::new(),
+            });
+        }
         Ok(self
             .data
             .lock()
@@ -477,9 +630,28 @@ impl GitBackend for FakeBackend {
             .clone())
     }
 
-    async fn get_blob(&self, _key: &str, revision: &str) -> Result<BlobView, BackendError> {
+    async fn get_blob(&self, key: &str, revision: &str) -> Result<BlobView, BackendError> {
         if revision.ends_with(":too-large") {
             return Err(BackendError::TooLarge(8 * 1024 * 1024 + 1));
+        }
+        let commits_for_key = self.commits(key);
+        if !commits_for_key.is_empty() {
+            let (rev, path) = revision
+                .split_once(':')
+                .ok_or_else(|| BackendError::Invalid("missing blob path".to_string()))?;
+            let commit = self
+                .stored_commit(key, rev)
+                .ok_or_else(|| BackendError::Invalid("blob not found".to_string()))?;
+            let bytes = commit
+                .files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| BackendError::Invalid("blob not found".to_string()))?;
+            return Ok(BlobView {
+                kind: "blob".to_string(),
+                size: bytes.len() as u64,
+                bytes,
+            });
         }
         let data = self
             .data
@@ -498,6 +670,75 @@ impl GitBackend for FakeBackend {
             .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
             .diff
             .clone())
+    }
+
+    async fn create_commit(
+        &self,
+        key: &str,
+        branch: &str,
+        expected_old: Option<ExpectedOld>,
+        message: &str,
+        author: &CommitIdentity,
+        changes: Vec<FileChange>,
+    ) -> Result<CreatedCommit, BackendError> {
+        if branch != "refs/heads/main" {
+            return Err(BackendError::Invalid(format!(
+                "unsupported test branch `{branch}`"
+            )));
+        }
+        let mut commits = self
+            .commits
+            .lock()
+            .map_err(|_| BackendError::Invalid("commits lock poisoned".to_string()))?;
+        let list = commits.entry(key.to_string()).or_default();
+        let tip = list.last().cloned();
+        match expected_old {
+            Some(ExpectedOld::Absent) if tip.is_some() => {
+                return Err(BackendError::Rpc("FailedPrecondition: branch exists".to_string()));
+            }
+            Some(ExpectedOld::Commit(expected)) => {
+                if tip.as_ref().map(|commit| commit.id.as_str()) != Some(expected.as_str()) {
+                    return Err(BackendError::Rpc(
+                        "FailedPrecondition: expected old commit mismatch".to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        let mut files = tip
+            .as_ref()
+            .map(|commit| commit.files.clone())
+            .unwrap_or_default();
+        for change in changes {
+            match change {
+                FileChange::Put { path, content } => {
+                    files.insert(path, content);
+                }
+                FileChange::Delete { path } => {
+                    files.remove(&path);
+                }
+            }
+        }
+        let hash = format!(
+            "{}:{}:{}",
+            tip.as_ref().map(|c| c.id.as_str()).unwrap_or("root"),
+            list.len(),
+            message
+        );
+        let digest = Sha256::digest(hash.as_bytes());
+        let id: String = digest.iter().take(20).map(|byte| format!("{byte:02x}")).collect();
+        let parent = tip.map(|commit| commit.id);
+        list.push(StoredCommit {
+            id: id.clone(),
+            parent: parent.clone(),
+            message: message.to_string(),
+            author: author.clone(),
+            files,
+        });
+        Ok(CreatedCommit {
+            commit_id: id,
+            parent_id: parent,
+        })
     }
 }
 
