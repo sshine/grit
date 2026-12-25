@@ -114,9 +114,11 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET/PUT .../repos/{repo}/config` | Read or commit a `_config` repository document with `base_commit` CAS |
 | `POST /api/enroute/hooks` | Signed protobuf hook calls from Enroute |
 | `POST /internal/defaults` | Signed Helm defaults update from the chart Job |
-| `GET /` | HTML index of readable repositories |
-| `GET /r/{org}/{repo}?ref=&path=` | HTML repository page, blob view or `_config` editor |
+| `GET /` | GitHub-style profile/repositories page of readable repositories |
+| `GET /settings` | Appearance settings page with light/dark/high-contrast themes |
+| `GET /r/{org}/{repo}?ref=&path=` | GitHub-style repository page, directory/file view or `_config` editor |
 | `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
+| `GET /ui/site.css`, `GET /ui/site.js` | Shared GitHub-like site styles and small interaction helpers |
 
 `GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus Git and API commands for that repository. Request bodies for creation and bindings:
 

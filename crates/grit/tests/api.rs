@@ -951,14 +951,18 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(html.contains("grit --server http://grit.test repo show --org acme --name widget"));
     assert!(html.contains("grit --server http://grit.test refs --org acme --repo widget"));
     assert!(html.contains("Not signed in. <a href=\"/login\">Sign in</a>."));
-    assert!(html.contains("<a href=\"/\">grit</a> &middot; <a href=\"/login\">sign in</a>"));
+    assert!(html.contains("class=\"gh-header\""));
+    assert!(html.contains("href=\"/login\">Sign in</a>"));
+    assert!(html.contains("href=\"/ui/site.css\""));
+    assert!(html.contains("class=\"repo-tabs\""));
+    assert!(html.contains("class=\"readme-box\""));
 
     let signed_in = get(&harness.router, "/r/acme/widget", Some("alice-read")).await?;
     assert_eq!(signed_in.status, StatusCode::OK);
     let signed_html = signed_in.text();
-    assert!(signed_html.contains(
-        "<a href=\"/\">grit</a> &middot; <span>alice</span> &middot; <a href=\"/logout\">sign out</a>"
-    ));
+    assert!(signed_html.contains("class=\"gh-account\""));
+    assert!(signed_html.contains("href=\"/settings\""));
+    assert!(signed_html.contains("href=\"/logout\">Sign out</a>"));
     assert!(signed_html.contains("Signed in as <code>alice</code>."));
 
     let blob_page = get(&harness.router, "/r/acme/widget?path=README.md", None).await?;
@@ -982,6 +986,29 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     let homepage_html = homepage.text();
     assert!(homepage_html.contains("/r/acme/widget"));
     assert!(!homepage_html.contains("/r/acme/secret"));
+    assert!(homepage_html.contains("class=\"profile-layout\""));
+    assert!(homepage_html.contains("data-repo-row"));
+    assert!(homepage_html.contains("Repositories"));
+
+    let settings = get(&harness.router, "/settings", None).await?;
+    assert_eq!(settings.status, StatusCode::OK);
+    let settings_html = settings.text();
+    assert!(settings_html.contains("Theme preferences"));
+    assert!(settings_html.contains("class=\"theme-card"));
+    assert!(settings_html.contains("Light default"));
+    assert!(settings_html.contains("id=\"theme-mode\""));
+    let css = get(&harness.router, "/ui/site.css", None).await?;
+    assert_eq!(css.status, StatusCode::OK);
+    assert!(
+        css.header("content-type")
+            .is_some_and(|value| value.contains("text/css"))
+    );
+    let js = get(&harness.router, "/ui/site.js", None).await?;
+    assert_eq!(js.status, StatusCode::OK);
+    assert!(
+        js.header("content-type")
+            .is_some_and(|value| value.contains("javascript"))
+    );
 
     let private_page = get(&harness.router, "/r/acme/secret", None).await?;
     assert_eq!(private_page.status, StatusCode::UNAUTHORIZED);
@@ -1038,7 +1065,9 @@ fn main() {}
     let page = get(&harness.router, "/r/acme/widget", None).await?;
     assert_eq!(page.status, StatusCode::OK);
     let html = page.text();
-    assert!(html.contains("<section id=\"readme\"><h2>README.md</h2>"));
+    assert!(html.contains("<section id=\"readme\" class=\"readme-box\">"));
+    assert!(html.contains("<div class=\"readme-tab\">README</div>"));
+    assert!(html.contains("<div class=\"markdown-body\">"));
     assert!(html.contains("<table>"));
     assert!(html.contains("<th>Name</th>"));
     assert!(html.contains("<td>one</td>"));
@@ -1092,8 +1121,9 @@ async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<
     .await?;
     assert_eq!(directory.status, StatusCode::OK);
     let directory_html = directory.text();
-    assert!(directory_html.contains("<h1>acme/widget/scripts</h1>"));
     assert!(directory_html.contains("class=\"breadcrumb\""));
+    assert!(directory_html.contains("class=\"file-row\""));
+    assert!(directory_html.contains("class=\"repo-toolbar\""));
     assert!(
         directory_html
             .contains("href=\"/r/acme/widget?ref=refs/heads/main&amp;path=scripts/deploy.sh\"")
@@ -1162,7 +1192,7 @@ Inline <img src=x onerror=alert(1)> HTML.
     let html = page.text();
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
-    assert!(!html.contains("<script>"));
+    assert!(!html.contains("<script>alert"));
     assert!(!html.contains("<img"));
     assert!(!html.contains("href=\"javascript:"));
     assert!(!html.contains("href=\"JaVaScRiPt:"));

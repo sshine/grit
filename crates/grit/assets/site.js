@@ -1,0 +1,249 @@
+(function () {
+  const STORAGE_THEME = "grit-theme";
+  const STORAGE_MODE = "grit-theme-mode";
+
+  function storedTheme() {
+    try {
+      return localStorage.getItem(STORAGE_THEME) || "light";
+    } catch (_) {
+      return "light";
+    }
+  }
+
+  function storedMode() {
+    try {
+      return localStorage.getItem(STORAGE_MODE) || "single";
+    } catch (_) {
+      return "single";
+    }
+  }
+
+  function saveTheme(theme) {
+    try {
+      localStorage.setItem(STORAGE_THEME, theme);
+    } catch (_) {}
+  }
+
+  function saveMode(mode) {
+    try {
+      localStorage.setItem(STORAGE_MODE, mode);
+    } catch (_) {}
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.style.colorScheme =
+      theme.startsWith("dark") ? "dark" : "light";
+  }
+
+  function systemTheme() {
+    return window.matchMedia &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+
+  function applyCurrentPreference() {
+    const mode = storedMode();
+    if (mode === "system") {
+      applyTheme(systemTheme());
+    } else {
+      applyTheme(storedTheme());
+    }
+  }
+
+  function selectThemeCards(theme) {
+    document.querySelectorAll(".theme-card").forEach(function (card) {
+      const input = card.querySelector('input[name="grit-theme"]');
+      const selected = input && input.value === theme;
+      card.classList.toggle("selected", Boolean(selected));
+      if (input) {
+        input.checked = Boolean(selected);
+      }
+    });
+  }
+
+  function initSettings() {
+    const modeSelect = document.getElementById("theme-mode");
+    const cards = document.querySelectorAll(".theme-card");
+    if (!cards.length && !modeSelect) {
+      return;
+    }
+    const mode = storedMode();
+    const theme = storedTheme();
+    if (modeSelect) {
+      modeSelect.value = mode;
+      modeSelect.addEventListener("change", function () {
+        saveMode(modeSelect.value);
+        applyCurrentPreference();
+        if (modeSelect.value === "single") {
+          selectThemeCards(storedTheme());
+        }
+      });
+    }
+    selectThemeCards(theme);
+    cards.forEach(function (card) {
+      const input = card.querySelector('input[name="grit-theme"]');
+      if (!input) {
+        return;
+      }
+      input.addEventListener("change", function () {
+        if (!input.checked) {
+          return;
+        }
+        saveTheme(input.value);
+        saveMode("single");
+        if (modeSelect) {
+          modeSelect.value = "single";
+        }
+        selectThemeCards(input.value);
+        applyTheme(input.value);
+      });
+    });
+  }
+
+  function initUploadlessCopyButtons() {
+    const markdownBody = document.querySelectorAll(".markdown-body pre");
+    markdownBody.forEach(function (pre) {
+      if (pre.querySelector(".copy-button")) {
+        return;
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "copy-button";
+      button.textContent = "Copy";
+      button.addEventListener("click", function () {
+        const text = pre.innerText || "";
+        copyText(text, button);
+      });
+      pre.appendChild(button);
+    });
+
+    document.querySelectorAll("[data-copy]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        const selector = button.getAttribute("data-copy");
+        let text = selector || "";
+        if (
+          selector &&
+          (selector.startsWith("#") ||
+            selector.startsWith(".") ||
+            selector.startsWith("["))
+        ) {
+          const target = document.querySelector(selector);
+          if (target) {
+            text = target.value || target.textContent || "";
+          }
+        }
+        copyText(text, button);
+      });
+    });
+  }
+
+  function copyText(text, button) {
+    const original = button.getAttribute("data-label") || button.textContent;
+    button.setAttribute("data-label", original);
+    const done = function () {
+      button.textContent = "Copied";
+      window.setTimeout(function () {
+        button.textContent = original;
+      }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        fallbackCopy(text, button);
+      });
+    } else {
+      fallbackCopy(text, button);
+    }
+  }
+
+  function fallbackCopy(text, button) {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      document.execCommand("copy");
+      const original = button.textContent;
+      button.textContent = "Copied";
+      window.setTimeout(function () {
+        button.textContent = original;
+      }, 1400);
+    } catch (_) {}
+    document.body.removeChild(textarea);
+  }
+
+  function initFileFilter() {
+    const input = document.querySelector("[data-file-filter]");
+    if (!input) {
+      return;
+    }
+    const container = input.closest(".repo-main") || document;
+    const rows = Array.from(container.querySelectorAll("[data-file-row]"));
+    const empty = container.querySelector(".file-filter-empty");
+    input.addEventListener("input", function () {
+      const needle = input.value.trim().toLowerCase();
+      let visible = 0;
+      rows.forEach(function (row) {
+        const name = (row.getAttribute("data-name") || "").toLowerCase();
+        const match = !needle || name.indexOf(needle) !== -1;
+        row.hidden = !match;
+        if (match) {
+          visible += 1;
+        }
+      });
+      if (empty) {
+        empty.style.display = visible === 0 ? "block" : "none";
+      }
+    });
+  }
+
+  function initRepoFilter() {
+    const input = document.querySelector("[data-repo-filter]");
+    if (!input) {
+      return;
+    }
+    const rows = Array.from(document.querySelectorAll("[data-repo-row]"));
+    const empty = document.querySelector("[data-repo-empty]");
+    input.addEventListener("input", function () {
+      const needle = input.value.trim().toLowerCase();
+      let visible = 0;
+      rows.forEach(function (row) {
+        const haystack = (
+          (row.getAttribute("data-name") || "") +
+          " " +
+          (row.getAttribute("data-desc") || "")
+        ).toLowerCase();
+        const match = !needle || haystack.indexOf(needle) !== -1;
+        row.hidden = !match;
+        if (match) {
+          visible += 1;
+        }
+      });
+      if (empty) {
+        empty.style.display = visible === 0 ? "block" : "none";
+      }
+    });
+  }
+
+  function initDropdowns() {
+    document.addEventListener("click", function (event) {
+      document.querySelectorAll("details.dropdown[open]").forEach(function (details) {
+        if (!details.contains(event.target)) {
+          details.removeAttribute("open");
+        }
+      });
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    applyCurrentPreference();
+    initSettings();
+    initUploadlessCopyButtons();
+    initFileFilter();
+    initRepoFilter();
+    initDropdowns();
+  });
+})();

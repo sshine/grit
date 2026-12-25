@@ -177,7 +177,10 @@ impl AppState {
             .route("/ui/app.js", axum::routing::get(crate::html::ui_js))
             .route("/ui/app_bg.wasm", axum::routing::get(crate::html::ui_wasm))
             .route("/ui/editor.css", axum::routing::get(crate::html::ui_css))
+            .route("/ui/site.css", axum::routing::get(crate::html::ui_site_css))
+            .route("/ui/site.js", axum::routing::get(crate::html::ui_site_js))
             .route("/", axum::routing::get(crate::html::landing))
+            .route("/settings", axum::routing::get(crate::html::settings_page))
             .route("/login", axum::routing::get(crate::html::login))
             .route(
                 "/auth/callback",

@@ -1,19 +1,23 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::config_files::CONFIG_REPO;
-use crate::enroute::{BackendError, TreeEntryView};
+use crate::enroute::{BackendError, CommitView, RefView, TreeEntryView};
 use crate::model::{Action, Identity, OrgRecord, RepoRecord};
 use crate::server::{
-    AccessError, AppState, RevisionTarget, SESSION_COOKIE, ShowHiddenQuery, authenticate_html,
-    authorize_read, evaluate_access, map_access_error, resolve_revision,
+    AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read, evaluate_access,
+    map_access_error, resolve_revision,
 };
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
 static UI_WASM: &[u8] = include_bytes!("../assets/app_bg.wasm");
 static UI_CSS: &[u8] = include_bytes!("../assets/editor.css");
+static SITE_CSS: &[u8] = include_bytes!("../assets/site.css");
+static SITE_JS: &[u8] = include_bytes!("../assets/site.js");
 
 pub async fn ui_js() -> Response {
     static_response("application/javascript; charset=utf-8", UI_JS)
@@ -25,6 +29,14 @@ pub async fn ui_wasm() -> Response {
 
 pub async fn ui_css() -> Response {
     static_response("text/css; charset=utf-8", UI_CSS)
+}
+
+pub async fn ui_site_css() -> Response {
+    static_response("text/css; charset=utf-8", SITE_CSS)
+}
+
+pub async fn ui_site_js() -> Response {
+    static_response("application/javascript; charset=utf-8", SITE_JS)
 }
 
 fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response {
@@ -40,6 +52,16 @@ fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response
     (StatusCode::OK, headers, bytes).into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub struct LandingQuery {
+    #[serde(default)]
+    show_hidden: Option<bool>,
+    #[serde(default, alias = "show-hidden")]
+    show_hidden_dash: Option<bool>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct RepoPageQuery {
     #[serde(rename = "ref")]
@@ -50,7 +72,7 @@ pub struct RepoPageQuery {
 pub async fn landing(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<ShowHiddenQuery>,
+    Query(query): Query<LandingQuery>,
 ) -> Response {
     let identity = match authenticate_html(&state, &headers).await {
         Ok(identity) => identity,
@@ -65,6 +87,11 @@ pub async fn landing(
             );
         }
     };
+    let show_hidden = query
+        .show_hidden
+        .or(query.show_hidden_dash)
+        .unwrap_or(false);
+    let hide_underscores = state.gitops.hide_underscore_repos().unwrap_or(true);
     let orgs = match state.store.list_orgs() {
         Ok(orgs) => orgs,
         Err(error) => {
@@ -78,17 +105,13 @@ pub async fn landing(
             );
         }
     };
-    let show_hidden = query.show_hidden.unwrap_or(false);
-    let hide_underscores = state.gitops.hide_underscore_repos().unwrap_or(true);
-    let toggle = if show_hidden {
-        "<p><a href=\"/\">Hide hidden repositories</a></p>".to_string()
-    } else {
-        "<p><a href=\"/?show_hidden=true\">Show hidden repositories</a></p>".to_string()
-    };
-    let mut body = String::from(
-        "<p>A minimal OIDC-first git forge. API lives under <code>/api/v1</code>.</p>",
-    );
-    body.push_str(&toggle);
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_lowercase();
+    let mut repositories = Vec::new();
     for org in &orgs {
         if org.name == crate::config_files::ROOT_ORG && !show_hidden {
             continue;
@@ -106,42 +129,262 @@ pub async fn landing(
                 );
             }
         };
-        let mut items = String::new();
         for repo in repos {
             if repo.hidden && hide_underscores && !show_hidden {
                 continue;
             }
-            match evaluate_access(
+            if evaluate_access(
                 &state,
                 &identity,
                 org,
                 Some(&repo),
                 Action::ContentsRead,
                 None,
-            ) {
-                Ok(()) => {
-                    items.push_str(&format!(
-                        "<li><a href=\"/r/{}/{}\">{}/{}</a></li>",
-                        escape(&org.name),
-                        escape(&repo.name),
-                        escape(&org.name),
-                        escape(&repo.name)
-                    ));
-                }
-                Err(AccessError::Denied(_)) => {}
-                Err(AccessError::Internal(_)) => {}
+            )
+            .is_err()
+            {
+                continue;
             }
-        }
-        if !items.is_empty() {
-            body.push_str(&format!("<h2>{}</h2><ul>{}</ul>", escape(&org.name), items));
+            let description = org.description.trim();
+            if !search.is_empty() {
+                let haystack = format!(
+                    "{}/{} {} {}",
+                    org.name, repo.name, description, repo.default_branch
+                )
+                .to_lowercase();
+                if !haystack.contains(&search) {
+                    continue;
+                }
+            }
+            repositories.push((org.clone(), repo, description.to_string()));
         }
     }
-    if identity.anonymous {
-        body.push_str(
-            "<p>Use the API or CLI with a ZITADEL access token for private repositories.</p>",
-        );
+    let total = repositories.len();
+    let profile_name = if identity.anonymous {
+        "grit".to_string()
+    } else {
+        identity_display(&identity)
+    };
+    let profile_handle = if identity.anonymous {
+        "git forge".to_string()
+    } else {
+        identity.subject.clone()
+    };
+    let profile_bio = if identity.anonymous {
+        "A minimal OIDC-first Git forge built on Enroute. Sign in to see private repositories."
+            .to_string()
+    } else {
+        format!(
+            "Signed in with {} via OIDC. Manage appearance in settings.",
+            identity.issuer
+        )
+    };
+    let hidden_toggle = if show_hidden {
+        "<a class=\"btn btn-sm\" href=\"/\">Hide hidden repositories</a>"
+    } else {
+        "<a class=\"btn btn-sm\" href=\"/?show_hidden=true\">Show hidden repositories</a>"
+    };
+    let mut rows = String::new();
+    for (org, repo, description) in &repositories {
+        let description_html = if description.is_empty() {
+            "No description provided.".to_string()
+        } else {
+            escape(description)
+        };
+        let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
+        if repo.hidden {
+            badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
+        }
+        if repo.archived {
+            badges.push_str("<span class=\"badge\">Archived</span>");
+        }
+        rows.push_str(&format!(
+            "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
+             <div class=\"repo-row-main\">\
+             <h2 class=\"repo-row-title\"><a href=\"/r/{}/{}\">{}/{}</a>{}</h2>\
+             <p class=\"repo-row-desc\">{}</p>\
+             <div class=\"repo-row-meta\">\
+             <span><span class=\"dot\"></span>{}</span>\
+             <span>{} <code>{}</code></span>\
+             </div></div>\
+             <div class=\"repo-row-actions\"><a class=\"btn btn-sm\" href=\"/r/{}/{}\">View</a></div>\
+             </article>",
+            escape(&org.name),
+            escape(&repo.name),
+            escape(description),
+            escape(&org.name),
+            escape(&repo.name),
+            escape(&org.name),
+            escape(&repo.name),
+            badges,
+            description_html,
+            escape(&repo.visibility),
+            icon("branch"),
+            escape(&repo.default_branch),
+            escape(&org.name),
+            escape(&repo.name)
+        ));
     }
-    html_response(StatusCode::OK, &page("grit", Some(&identity), &body))
+    let list_html = if rows.is_empty() {
+        "<div class=\"empty-state\">No repositories to show.</div>".to_string()
+    } else {
+        format!(
+            "<div class=\"repo-list\">{}<div class=\"empty-state\" data-repo-empty style=\"display:none\">No repositories match this search.</div></div>",
+            rows
+        )
+    };
+    let body = format!(
+        "<div class=\"profile-layout\">\
+         <aside class=\"profile-sidebar\">\
+         <span class=\"gh-avatar gh-avatar-xl\" aria-hidden=\"true\">{}</span>\
+         <h1 class=\"profile-name\">{}</h1>\
+         <div class=\"profile-handle\">{}</div>\
+         <p class=\"profile-bio\">{}</p>\
+         </aside>\
+         <div class=\"profile-main\">\
+         <div class=\"profile-tabs-row\">\
+         <nav class=\"profile-tabs\" aria-label=\"Profile\">\
+         <a class=\"profile-tab active\" href=\"/\">Repositories <span class=\"counter\">{}</span></a>\
+         <a class=\"profile-tab\" href=\"/settings\">Settings</a>\
+         </nav></div>\
+         <div class=\"repo-list-toolbar\">\
+         <input type=\"search\" data-repo-filter placeholder=\"Find a repository...\" aria-label=\"Find a repository\" value=\"{}\">\
+         {}</div>\
+         {}\
+         </div></div>",
+        escape(&if identity.anonymous {
+            "g".to_string()
+        } else {
+            identity_initial(&identity)
+        }),
+        escape(&profile_name),
+        escape(&profile_handle),
+        escape(&profile_bio),
+        total,
+        escape(query.q.as_deref().unwrap_or_default()),
+        hidden_toggle,
+        list_html
+    );
+    html_response(
+        StatusCode::OK,
+        &document_page("Repositories · grit", &identity, None, &body),
+    )
+}
+
+pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let display = identity_display(&identity);
+    let handle = if identity.anonymous {
+        "Not signed in".to_string()
+    } else {
+        format!("@{}", identity.subject)
+    };
+    let account_note = if identity.anonymous {
+        "<a class=\"btn btn-sm\" href=\"/login\">Sign in</a>"
+    } else {
+        "<span class=\"badge\">Signed in</span>"
+    };
+    let themes = [
+        (
+            "light",
+            "Light default",
+            "grit's standard light theme with full color contrast and brightness.",
+        ),
+        (
+            "light_high_contrast",
+            "Light high contrast",
+            "A high-contrast light theme for stronger borders and text.",
+        ),
+        (
+            "dark",
+            "Dark default",
+            "A dimmed dark theme that reduces brightness and glare.",
+        ),
+        (
+            "dark_high_contrast",
+            "Dark high contrast",
+            "A high-contrast dark theme for sharper separation.",
+        ),
+    ];
+    let mut cards = String::new();
+    for (value, name, description) in themes {
+        let selected = value == "light";
+        cards.push_str(&format!(
+            "<label class=\"theme-card{}\" data-preview=\"{}\">\
+             <input type=\"radio\" name=\"grit-theme\" value=\"{}\"{}>\
+             <div class=\"theme-preview\" aria-hidden=\"true\">\
+             <div class=\"preview-header\"><span class=\"bar short\"></span><span class=\"bar medium\"></span><span class=\"bar short\"></span></div>\
+             <div class=\"preview-card\"></div><div class=\"preview-line\"></div>\
+             </div>\
+             <div class=\"theme-info\"><strong><span class=\"theme-radio\"></span>{}</strong><span>{}</span></div>\
+             </label>",
+            if selected { " selected" } else { "" },
+            value,
+            value,
+            if selected { " checked" } else { "" },
+            escape(name),
+            escape(description)
+        ));
+    }
+    let body = format!(
+        "<div class=\"settings-layout\">\
+         <aside class=\"settings-sidebar\">\
+         <div class=\"settings-account\">\
+         <span class=\"gh-avatar gh-avatar-lg\" aria-hidden=\"true\">{}</span>\
+         <div><div class=\"account-name\">{}</div><div class=\"account-handle\">{}</div></div>\
+         </div>\
+         <nav class=\"settings-nav\" aria-label=\"Settings\">\
+         <a href=\"/\">{} Repositories</a>\
+         <a class=\"active\" href=\"/settings\">{} Appearance</a>\
+         <a href=\"/r/_root/_config\">{} Configuration</a>\
+         </nav>{}\
+         </aside>\
+         <section class=\"settings-main\">\
+         <h1>Theme preferences</h1>\
+         <p class=\"settings-lead\">Choose how grit looks to you. Select a single theme, or sync with your system and automatically switch between day and night themes. Selections are applied immediately and saved automatically.</p>\
+         <h2 class=\"settings-section-title\">Theme mode</h2>\
+         <div class=\"appearance-mode\">\
+         <select id=\"theme-mode\" aria-label=\"Theme mode\">\
+         <option value=\"single\">Single theme</option>\
+         <option value=\"system\">Sync with system</option>\
+         </select><label for=\"theme-mode\">grit will use your selected theme</label>\
+         </div>\
+         <div class=\"theme-grid\">{}</div>\
+         </section></div>",
+        escape(&if identity.anonymous {
+            "?".to_string()
+        } else {
+            identity_initial(&identity)
+        }),
+        escape(&display),
+        escape(&handle),
+        icon("repo"),
+        icon("eye"),
+        icon("lock"),
+        account_note,
+        cards
+    );
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            "Theme preferences · Settings",
+            &identity,
+            Some("Settings"),
+            &body,
+        ),
+    )
 }
 
 #[derive(Deserialize)]
@@ -325,17 +568,7 @@ pub async fn repo_page(
             return render_path(&state, &identity, &org, &repo, &path, &target).await;
         }
     }
-    let mut body = format!(
-        "<h1>{}/{}</h1><p>default branch: <code>{}</code></p>",
-        escape(&org.name),
-        escape(&repo.name),
-        escape(&repo.default_branch)
-    );
-    body.push_str(&command_section(&state, &identity, &org, &repo));
-    if let Some(section) = readme_section(&state, &repo, &target).await {
-        body.push_str(&section);
-    }
-    let refs = match state.backend.list_refs(&repo.storage_key).await {
+    let visible_refs = match visible_refs_for(&state, &identity, &org, &repo).await {
         Ok(refs) => refs,
         Err(error) => {
             return html_response(
@@ -348,83 +581,54 @@ pub async fn repo_page(
             );
         }
     };
-    let mut visible_refs = Vec::new();
-    for reference in refs.refs {
-        if evaluate_access(
-            &state,
-            &identity,
-            &org,
-            Some(&repo),
-            Action::ContentsRead,
-            Some(&reference.name),
-        )
-        .is_ok()
-        {
-            visible_refs.push(reference);
-        }
-    }
-    body.push_str("<h2>Refs</h2><ul>");
-    for reference in &visible_refs {
-        body.push_str(&format!(
-            "<li><code>{}</code> <a href=\"/r/{}/{}?ref={}\">{}</a></li>",
-            escape(&reference.name),
-            escape(&org.name),
-            escape(&repo.name),
-            escape_url(&reference.name),
-            escape(
-                reference
-                    .object_id
-                    .get(..12)
-                    .unwrap_or(&reference.object_id)
-            )
-        ));
-    }
-    body.push_str("</ul>");
-
-    match state
+    let commits = fetch_commits(&state, &repo, &target, 10, None).await;
+    let entries = match state
         .backend
         .list_tree(&repo.storage_key, target.spec(), "", Some(1))
         .await
     {
-        Ok(tree) => {
-            body.push_str(&tree_listing_html(&org, &repo, &target, "", &tree.entries));
-        }
-        Err(error) => {
-            body.push_str(&format!(
-                "<p>No tree available: {}</p>",
-                escape(&error.to_string())
-            ));
-        }
-    }
-
-    match state
-        .backend
-        .list_commits(&repo.storage_key, target.spec(), 10, None)
-        .await
-    {
-        Ok(commits) => {
-            body.push_str("<h2>Recent commits</h2><ul>");
-            for commit in commits.commits {
-                body.push_str(&format!(
-                    "<li><code>{}</code> {}</li>",
-                    escape(commit.id.get(..12).unwrap_or(&commit.id)),
-                    escape(&commit.summary)
-                ));
-            }
-            body.push_str("</ul>");
-        }
-        Err(error) => {
-            body.push_str(&format!(
-                "<p>No history available: {}</p>",
-                escape(&error.to_string())
-            ));
-        }
-    }
+        Ok(tree) => tree.entries,
+        Err(_) => Vec::new(),
+    };
+    let row_commits = entry_commits(&state, &repo, &target, &entries, commits.first()).await;
+    let readme = readme_section(&state, &org, &repo, &target).await;
+    let main = format!(
+        "{}{}",
+        file_box_html(
+            &org,
+            &repo,
+            &target,
+            "",
+            &entries,
+            &commits,
+            &row_commits,
+            false
+        ),
+        readme.unwrap_or_default()
+    );
+    let sidebar = repo_sidebar_html(
+        &state,
+        &identity,
+        &org,
+        &repo,
+        &target,
+        &visible_refs,
+        &commits,
+    );
+    let body = format!(
+        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(&org, &repo, &target, &visible_refs),
+        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, ""),
+        main,
+        sidebar
+    );
+    let context = format!("{} / {}", org.name, repo.name);
     html_response(
         StatusCode::OK,
-        &page(
+        &document_page(
             &format!("{}/{}", org.name, repo.name),
-            Some(&identity),
+            &identity,
+            Some(&context),
             &body,
         ),
     )
@@ -530,35 +734,19 @@ fn render_config_page(
         escape(&org.name),
         escape(&repo.name)
     );
+    let context = format!("{} / {}", org.name, repo.name);
+    let page = document_page(
+        &format!("{}/{} — Configuration", org.name, repo.name),
+        identity,
+        Some(&context),
+        &body,
+    );
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    let page = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{}/{}</title><link rel=\"stylesheet\" href=\"/ui/editor.css\"></head>\
-         <body>{}{}</body></html>",
-        escape(&org.name),
-        escape(&repo.name),
-        page_nav(identity),
-        body
-    );
     (StatusCode::OK, headers, page).into_response()
-}
-
-fn page_nav(identity: &Identity) -> String {
-    match identity {
-        identity if !identity.anonymous => format!(
-            "<nav><a href=\"/\">grit</a> &middot; <span>{}</span> &middot; \
-             <a href=\"/logout\">sign out</a></nav>",
-            escape(&identity.subject)
-        ),
-        _ => {
-            "<nav><a href=\"/\">grit</a> &middot; <a href=\"/login\">sign in</a></nav>".to_string()
-        }
-    }
 }
 
 fn command_section(
@@ -596,7 +784,7 @@ fn command_section(
         )
     };
     format!(
-        "<section id=\"command-line\"><h2>Command line</h2>{identity_line}\
+        "<section id=\"command-line\" class=\"sidebar-card command-line\"><h2>Command line</h2>{identity_line}\
          <h3>Log in with read and write access</h3><pre><code>{}</code></pre>\
          <h3>Log in with read-only access</h3><pre><code>{}</code></pre>\
          <h3>Configure Git credentials</h3><pre><code>{}</code></pre>\
@@ -626,6 +814,7 @@ fn render_access_error(error: crate::server::ApiError, identity: &Identity) -> R
 
 async fn readme_section(
     state: &AppState,
+    org: &OrgRecord,
     repo: &RepoRecord,
     target: &RevisionTarget,
 ) -> Option<String> {
@@ -639,8 +828,18 @@ async fn readme_section(
         return None;
     }
     let markdown = String::from_utf8(blob.bytes).ok()?;
+    let raw_url = format!(
+        "/api/v1/orgs/{}/repos/{}/blob?ref={}&path=README.md",
+        escape_url(&org.name),
+        escape_url(&repo.name),
+        escape_url(target.spec())
+    );
     Some(format!(
-        "<section id=\"readme\"><h2>README.md</h2>{}</section>",
+        "<section id=\"readme\" class=\"readme-box\">\
+         <div class=\"readme-header\"><div class=\"readme-tab\">README</div>\
+         <div class=\"readme-actions\"><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>\
+         <div class=\"markdown-body\">{}</div></section>",
+        escape(&raw_url),
         render_markdown(&markdown)
     ))
 }
@@ -677,6 +876,429 @@ fn normalize_repo_path(path: &str) -> Result<String, String> {
     Ok(segments.join("/"))
 }
 
+async fn visible_refs_for(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<Vec<RefView>, BackendError> {
+    let mut visible = Vec::new();
+    for reference in state.backend.list_refs(&repo.storage_key).await?.refs {
+        if evaluate_access(
+            state,
+            identity,
+            org,
+            Some(repo),
+            Action::ContentsRead,
+            Some(&reference.name),
+        )
+        .is_ok()
+        {
+            visible.push(reference);
+        }
+    }
+    Ok(visible)
+}
+
+async fn fetch_commits(
+    state: &AppState,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    limit: u32,
+    path: Option<&str>,
+) -> Vec<CommitView> {
+    state
+        .backend
+        .list_commits(&repo.storage_key, target.spec(), limit, path)
+        .await
+        .map(|commits| commits.commits)
+        .unwrap_or_default()
+}
+
+async fn entry_commits(
+    state: &AppState,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    entries: &[TreeEntryView],
+    fallback: Option<&CommitView>,
+) -> Vec<Option<CommitView>> {
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let commit = state
+            .backend
+            .list_commits(&repo.storage_key, target.spec(), 1, Some(&entry.path))
+            .await
+            .ok()
+            .and_then(|commits| commits.commits.into_iter().next())
+            .or_else(|| fallback.cloned());
+        result.push(commit);
+    }
+    result
+}
+
+fn ref_label(reference: &str) -> String {
+    if let Some(name) = reference.strip_prefix("refs/heads/") {
+        name.to_string()
+    } else if let Some(name) = reference.strip_prefix("refs/tags/") {
+        name.to_string()
+    } else if reference.len() > 12 {
+        reference[..12].to_string()
+    } else {
+        reference.to_string()
+    }
+}
+
+fn relative_time(timestamp: Option<i64>) -> String {
+    let Some(timestamp) = timestamp else {
+        return "recently".to_string();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(timestamp);
+    let delta = now.saturating_sub(timestamp);
+    if delta < 60 {
+        "just now".to_string()
+    } else if delta < 3600 {
+        format!("{} minutes ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} hours ago", delta / 3600)
+    } else if delta < 7 * 86_400 {
+        format!("{} days ago", delta / 86_400)
+    } else if delta < 30 * 86_400 {
+        format!("{} weeks ago", delta / (7 * 86_400))
+    } else if delta < 365 * 86_400 {
+        format!("{} months ago", delta / (30 * 86_400))
+    } else {
+        format!("{} years ago", delta / (365 * 86_400))
+    }
+}
+
+fn ref_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, path: &str) -> String {
+    let mut url = format!(
+        "/r/{}/{}?ref={}",
+        escape_url(&org.name),
+        escape_url(&repo.name),
+        escape_url(reference)
+    );
+    if !path.is_empty() {
+        url.push_str("&path=");
+        url.push_str(&escape_url(path));
+    }
+    url
+}
+
+fn repo_header_html(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    visible_refs: &[RefView],
+) -> String {
+    let root_url = repo_path_url(org, repo, target, None);
+    let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
+    if repo.hidden {
+        badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
+    }
+    if repo.archived {
+        badges.push_str("<span class=\"badge\">Archived</span>");
+    }
+    format!(
+        "<header class=\"repo-header\">\
+         <div class=\"repo-breadcrumb\"><span class=\"repo-icon\">{}</span><a href=\"{}\">{}</a><span class=\"repo-title-sep\">/</span><span class=\"repo-title-name\">{}</span>{}</div>\
+         <div class=\"repo-title-row\"><div class=\"repo-title\">{}</div></div>\
+         <nav class=\"repo-tabs\" aria-label=\"Repository\">\
+         <a class=\"repo-tab active\" href=\"{}\">{} Code</a>\
+         <a class=\"repo-tab\" href=\"#recent-commits\">{} Commits</a>\
+         <a class=\"repo-tab\" href=\"#branches-and-tags\">{} Branches <span class=\"counter\">{}</span></a>\
+         </nav></header>",
+        icon("repo"),
+        escape(&root_url),
+        escape(&org.name),
+        escape(&repo.name),
+        badges,
+        icon("repo"),
+        escape(&root_url),
+        icon("code"),
+        icon("branch"),
+        icon("branch"),
+        visible_refs.len()
+    )
+}
+
+fn repo_toolbar_html(
+    state: &AppState,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    visible_refs: &[RefView],
+    path: &str,
+) -> String {
+    let branch_count = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with("refs/heads/"))
+        .count();
+    let tag_count = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with("refs/tags/"))
+        .count();
+    let clone_url = format!(
+        "{}/{}/{}.git",
+        state.public_url.trim_end_matches('/'),
+        org.name,
+        repo.name
+    );
+    let mut ref_links = String::new();
+    for reference in visible_refs.iter().take(30) {
+        ref_links.push_str(&format!(
+            "<a href=\"{}\"><code>{}</code></a>",
+            escape(&ref_url(org, repo, &reference.name, path)),
+            escape(&reference.name)
+        ));
+    }
+    format!(
+        "<div class=\"repo-toolbar\">\
+         <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
+         <div class=\"dropdown-menu\"><h3>Switch branches and tags</h3>{}</div></details>\
+         <span class=\"toolbar-meta\">{} <strong>{}</strong> {} Branches</span>\
+         <span class=\"toolbar-meta\">{} <strong>{}</strong> {} Tags</span>\
+         <span class=\"spacer\"></span>\
+         <label class=\"file-filter\"><input type=\"search\" placeholder=\"Go to file\" aria-label=\"Go to file\" data-file-filter></label>\
+         <details class=\"dropdown\"><summary class=\"btn btn-primary\">{} Code</summary>\
+         <div class=\"dropdown-menu right\"><h3>Clone HTTPS</h3>\
+         <div class=\"clone-row\"><input id=\"clone-url\" type=\"text\" readonly value=\"{}\">\
+         <button type=\"button\" class=\"copy-button\" data-copy=\"#clone-url\">{} Copy</button></div></div></details>\
+         </div>",
+        icon("branch"),
+        escape(&ref_label(target.spec())),
+        ref_links,
+        icon("branch"),
+        branch_count,
+        branch_count,
+        icon("tag"),
+        tag_count,
+        tag_count,
+        icon("code"),
+        escape(&clone_url),
+        icon("copy")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn file_box_html(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    path: &str,
+    entries: &[TreeEntryView],
+    commits: &[CommitView],
+    row_commits: &[Option<CommitView>],
+    show_parent: bool,
+) -> String {
+    let header_commit = commits.first();
+    let header_author = header_commit
+        .map(|commit| commit.author.name.clone())
+        .unwrap_or_else(|| "grit".to_string());
+    let header_summary = header_commit
+        .map(|commit| commit.summary.clone())
+        .unwrap_or_else(|| "No commits yet".to_string());
+    let header_sha = header_commit
+        .map(|commit| commit.id.get(..12).unwrap_or(&commit.id).to_string())
+        .unwrap_or_default();
+    let header_time = header_commit
+        .map(|commit| relative_time(commit.author.timestamp))
+        .unwrap_or_else(|| "recently".to_string());
+    let commit_count = if commits.len() >= 10 {
+        "Recent commits".to_string()
+    } else {
+        format!("{} Commits", commits.len())
+    };
+    let mut output = format!(
+        "<div class=\"file-box\"><div class=\"file-list-header\">\
+         {}<span class=\"commit-author\">{}</span>\
+         <span class=\"commit-summary\">{}</span>\
+         <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span><span>{}</span><span>{}</span></span>\
+         </div>",
+        avatar_name_html(&header_author, "gh-avatar-sm"),
+        escape(&header_author),
+        escape(&header_summary),
+        escape(&header_sha),
+        escape(&header_time),
+        escape(&commit_count)
+    );
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    if show_parent {
+        let parent = parent_path(path).unwrap_or_default();
+        let parent_url = repo_path_url(
+            org,
+            repo,
+            target,
+            if parent.is_empty() {
+                None
+            } else {
+                Some(&parent)
+            },
+        );
+        output.push_str(&format!(
+            "<a class=\"parent-row\" href=\"{}\">&larr; parent directory</a>",
+            escape(&parent_url)
+        ));
+    }
+    let mut row_count = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        if !path.is_empty() && entry.path == path && entry.kind == "tree" {
+            continue;
+        }
+        let relative = if prefix.is_empty() {
+            entry.path.as_str()
+        } else {
+            entry.path.strip_prefix(&prefix).unwrap_or(&entry.path)
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        row_count += 1;
+        let link = repo_path_url(org, repo, target, Some(&entry.path));
+        let is_tree = entry.kind == "tree";
+        let label = if is_tree {
+            format!("{}/", escape(relative))
+        } else {
+            escape(relative)
+        };
+        let icon_html = if is_tree {
+            format!("<span class=\"file-icon folder\">{}</span>", icon("folder"))
+        } else {
+            format!("<span class=\"file-icon\">{}</span>", icon("file"))
+        };
+        let commit = row_commits.get(index).and_then(|value| value.as_ref());
+        let summary = commit
+            .map(|commit| commit.summary.clone())
+            .unwrap_or_else(|| header_summary.clone());
+        let time = commit
+            .map(|commit| relative_time(commit.author.timestamp))
+            .unwrap_or_else(|| header_time.clone());
+        output.push_str(&format!(
+            "<div class=\"file-row\" data-file-row data-name=\"{}\">{}<a class=\"file-name\" href=\"{}\">{}</a><span class=\"file-commit\">{}</span><span class=\"file-time\">{}</span></div>",
+            escape(relative),
+            icon_html,
+            escape(&link),
+            label,
+            escape(&summary),
+            escape(&time)
+        ));
+    }
+    if row_count == 0 {
+        output.push_str("<div class=\"empty-state\">This directory is empty.</div>");
+    }
+    output.push_str(
+        "<div class=\"file-filter-empty\">No files match this filter in the current directory.</div></div>",
+    );
+    output
+}
+
+fn repo_sidebar_html(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    visible_refs: &[RefView],
+    commits: &[CommitView],
+) -> String {
+    let description = if org.description.trim().is_empty() {
+        "No description provided.".to_string()
+    } else {
+        escape(org.description.trim())
+    };
+    let mut meta = format!(
+        "<li>{}<span><strong>{}</strong></span></li>\
+         <li>{}<span>default branch <strong>{}</strong></span></li>",
+        icon("eye"),
+        escape(&repo.visibility),
+        icon("branch"),
+        escape(&repo.default_branch)
+    );
+    if repo.hidden {
+        meta.push_str(&format!(
+            "<li>{}<span><strong>Hidden</strong> underscore-prefixed repository</span></li>",
+            icon("lock")
+        ));
+    }
+    if repo.archived {
+        meta.push_str("<li><strong>Archived</strong></li>");
+    }
+    let mut output = format!(
+        "<section class=\"sidebar-card\"><h2>About</h2><p class=\"about-text\">{}</p><ul class=\"sidebar-meta-list\">{}</ul></section>",
+        description, meta
+    );
+    let mut contributors = Vec::new();
+    for commit in commits {
+        let name = commit.author.name.trim();
+        if !name.is_empty() && !contributors.iter().any(|existing| existing == name) {
+            contributors.push(name.to_string());
+        }
+    }
+    if !contributors.is_empty() {
+        let mut list = String::new();
+        for name in contributors {
+            list.push_str(&format!(
+                "<li class=\"contributor\">{}<span>{}</span></li>",
+                avatar_name_html(&name, "gh-avatar-md"),
+                escape(&name)
+            ));
+        }
+        output.push_str(&format!(
+            "<section class=\"sidebar-card\"><h2>Contributors</h2><ul class=\"contributor-list\">{}</ul></section>",
+            list
+        ));
+    }
+    if !visible_refs.is_empty() {
+        let mut list = String::new();
+        for reference in visible_refs.iter().take(30) {
+            let is_current = reference.name == target.spec();
+            list.push_str(&format!(
+                "<li><a class=\"branch-link{}\" href=\"{}\"><code>{}</code><span>{}</span></a></li>",
+                if is_current { " current" } else { "" },
+                escape(&ref_url(org, repo, &reference.name, "")),
+                escape(&reference.name),
+                escape(
+                    reference
+                        .object_id
+                        .get(..7)
+                        .unwrap_or(&reference.object_id)
+                )
+            ));
+        }
+        output.push_str(&format!(
+            "<section class=\"sidebar-card\" id=\"branches-and-tags\"><h2>Branches and tags</h2><ul class=\"branch-list\">{}</ul></section>",
+            list
+        ));
+    }
+    if !commits.is_empty() {
+        let mut list = String::new();
+        for commit in commits.iter().take(5) {
+            list.push_str(&format!(
+                "<li><a class=\"commit-summary\" href=\"/r/{}/{}?ref={}\">{}</a><small><code>{}</code> &middot; {}</small></li>",
+                escape(&org.name),
+                escape(&repo.name),
+                escape_url(&commit.id),
+                escape(&commit.summary),
+                escape(commit.id.get(..7).unwrap_or(&commit.id)),
+                escape(&relative_time(commit.author.timestamp))
+            ));
+        }
+        output.push_str(&format!(
+            "<section class=\"sidebar-card\" id=\"recent-commits\"><h2>Recent commits</h2><ul class=\"commit-list\">{}</ul></section>",
+            list
+        ));
+    }
+    output.push_str(&command_section(state, identity, org, repo));
+    output
+}
+
 async fn render_path(
     state: &AppState,
     identity: &Identity,
@@ -691,17 +1313,37 @@ async fn render_path(
         .await
     {
         Ok(tree) => {
-            let title = format!("{}/{} — {}", org.name, repo.name, path);
-            let mut body = format!(
-                "<h1>{}/{}/{}</h1><p>ref: <code>{}</code></p>",
-                escape(&org.name),
-                escape(&repo.name),
-                escape(path),
-                escape(target.spec())
+            let visible_refs = visible_refs_for(state, identity, org, repo)
+                .await
+                .unwrap_or_default();
+            let commits = fetch_commits(state, repo, target, 10, Some(path)).await;
+            let row_commits =
+                entry_commits(state, repo, target, &tree.entries, commits.first()).await;
+            let mut main = breadcrumb_html(org, repo, target, path, true);
+            main.push_str(&file_box_html(
+                org,
+                repo,
+                target,
+                path,
+                &tree.entries,
+                &commits,
+                &row_commits,
+                true,
+            ));
+            let sidebar =
+                repo_sidebar_html(state, identity, org, repo, target, &visible_refs, &commits);
+            let body = format!(
+                "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+                repo_header_html(org, repo, target, &visible_refs),
+                repo_toolbar_html(state, org, repo, target, &visible_refs, path),
+                main,
+                sidebar
             );
-            body.push_str(&breadcrumb_html(org, repo, target, path, true));
-            body.push_str(&tree_listing_html(org, repo, target, path, &tree.entries));
-            html_response(StatusCode::OK, &page(&title, Some(identity), &body))
+            let title = format!("{}/{}/{}", org.name, repo.name, path);
+            html_response(
+                StatusCode::OK,
+                &document_page(&title, identity, Some(&title), &body),
+            )
         }
         Err(_) => render_blob(state, identity, org, repo, path, target).await,
     }
@@ -793,61 +1435,6 @@ fn breadcrumb_html(
     output
 }
 
-fn tree_listing_html(
-    org: &OrgRecord,
-    repo: &RepoRecord,
-    target: &RevisionTarget,
-    path: &str,
-    entries: &[TreeEntryView],
-) -> String {
-    let mut output = String::new();
-    if !path.is_empty() {
-        output.push_str(&breadcrumb_html(org, repo, target, path, true));
-    }
-    output.push_str("<h2>Files</h2>");
-    let prefix = if path.is_empty() {
-        String::new()
-    } else {
-        format!("{path}/")
-    };
-    let mut items = Vec::new();
-    for entry in entries {
-        if !path.is_empty() && entry.path == path && entry.kind == "tree" {
-            continue;
-        }
-        let relative = if prefix.is_empty() {
-            entry.path.as_str()
-        } else {
-            entry.path.strip_prefix(&prefix).unwrap_or(&entry.path)
-        };
-        if relative.is_empty() {
-            continue;
-        }
-        let link = repo_path_url(org, repo, target, Some(&entry.path));
-        let label = if entry.kind == "tree" {
-            format!("{}/", escape(relative))
-        } else {
-            escape(relative)
-        };
-        items.push(format!(
-            "<li><a href=\"{}\">{}</a> <small>({})</small></li>",
-            escape(&link),
-            label,
-            escape(&entry.kind)
-        ));
-    }
-    if items.is_empty() {
-        output.push_str("<p>This directory is empty.</p>");
-    } else {
-        output.push_str("<ul>");
-        for item in items {
-            output.push_str(&item);
-        }
-        output.push_str("</ul>");
-    }
-    output
-}
-
 async fn render_blob(
     state: &AppState,
     identity: &Identity,
@@ -859,33 +1446,46 @@ async fn render_blob(
     let spec = format!("{}:{}", target.spec(), path);
     match state.backend.get_blob(&repo.storage_key, &spec).await {
         Ok(blob) => {
-            let body = if blob.bytes.contains(&0) {
+            let visible_refs = visible_refs_for(state, identity, org, repo)
+                .await
+                .unwrap_or_default();
+            let filename = path.rsplit('/').next().unwrap_or(path);
+            let raw_url = format!(
+                "/api/v1/orgs/{}/repos/{}/blob?ref={}&path={}",
+                escape_url(&org.name),
+                escape_url(&repo.name),
+                escape_url(target.spec()),
+                escape_url(path)
+            );
+            let content = if blob.bytes.contains(&0) {
                 format!(
-                    "{}<p>Binary object ({} bytes).</p>",
-                    breadcrumb_html(org, repo, target, path, false),
+                    "<div class=\"blob-empty\">Binary object ({} bytes).</div>",
                     blob.size
                 )
             } else {
                 match String::from_utf8(blob.bytes) {
-                    Ok(text) => format!(
-                        "{}<pre>{}</pre>",
-                        breadcrumb_html(org, repo, target, path, false),
-                        escape(&text)
-                    ),
+                    Ok(text) => format!("<pre>{}</pre>", escape(&text)),
                     Err(_) => format!(
-                        "{}<p>Binary object ({} bytes).</p>",
-                        breadcrumb_html(org, repo, target, path, false),
+                        "<div class=\"blob-empty\">Binary object ({} bytes).</div>",
                         blob.size
                     ),
                 }
             };
+            let body = format!(
+                "{}{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\"><button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
+                repo_header_html(org, repo, target, &visible_refs),
+                repo_toolbar_html(state, org, repo, target, &visible_refs, path),
+                breadcrumb_html(org, repo, target, path, false),
+                icon("file"),
+                escape(filename),
+                icon("copy"),
+                escape(&raw_url),
+                content
+            );
+            let title = format!("{}/{} — {}", repo.org, repo.name, path);
             html_response(
                 StatusCode::OK,
-                &page(
-                    &format!("{}/{} — {}", repo.org, repo.name, path),
-                    Some(identity),
-                    &body,
-                ),
+                &document_page(&title, identity, Some(&title), &body),
             )
         }
         Err(error) => match error {
@@ -919,23 +1519,121 @@ fn html_response(status: StatusCode, body: &str) -> Response {
 }
 
 fn page(title: &str, identity: Option<&Identity>, body: &str) -> String {
-    let nav = match identity {
-        Some(identity) if !identity.anonymous => format!(
-            "<nav><a href=\"/\">grit</a> &middot; <span>{}</span> &middot; \
-             <a href=\"/logout\">sign out</a></nav>",
-            escape(&identity.subject)
-        ),
-        _ => {
-            "<nav><a href=\"/\">grit</a> &middot; <a href=\"/login\">sign in</a></nav>".to_string()
-        }
+    let identity = identity.cloned().unwrap_or_else(Identity::anonymous);
+    document_page(
+        title,
+        &identity,
+        None,
+        &format!("<div class=\"simple-page\">{body}</div>"),
+    )
+}
+
+fn document_page(title: &str, identity: &Identity, context: Option<&str>, body: &str) -> String {
+    let context_html = context.map_or_else(String::new, |context| {
+        format!(
+            "<span class=\"gh-header-context\"><span class=\"context-main\">{}</span></span>",
+            escape(context)
+        )
+    });
+    let account = if identity.anonymous {
+        "<a class=\"btn btn-sm\" href=\"/login\">Sign in</a>".to_string()
+    } else {
+        format!(
+            "<a class=\"gh-account\" href=\"/settings\"><span class=\"gh-avatar gh-avatar-sm\">{}</span><span>{}</span></a>\
+             <a class=\"btn btn-sm\" href=\"/logout\">Sign out</a>",
+            escape(&identity_initial(identity)),
+            escape(&identity_display(identity))
+        )
     };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head>\
-         <body>{}{}</body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{}</title>\
+         <link rel=\"stylesheet\" href=\"/ui/site.css\">\
+         <link rel=\"stylesheet\" href=\"/ui/editor.css\">\
+         <script>(function(){{try{{var m=localStorage.getItem('grit-theme-mode')||'single';var t=localStorage.getItem('grit-theme')||'light';if(m==='system'){{t=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}}document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}}})();</script>\
+         </head><body>\
+         <header class=\"gh-header\"><div class=\"gh-header-inner\">\
+         <a class=\"gh-logo\" href=\"/\" aria-label=\"grit home\">{}</a>\
+         <a class=\"gh-brand\" href=\"/\">grit</a>{}\
+         <form class=\"gh-search\" action=\"/\" method=\"get\">\
+         <input type=\"search\" name=\"q\" placeholder=\"Search repositories\" aria-label=\"Search repositories\">\
+         </form>\
+         <div class=\"gh-header-actions\">{}</div>\
+         </div></header>\
+         <main class=\"gh-main\">{}</main>\
+         <script src=\"/ui/site.js\" defer></script>\
+         </body></html>",
         escape(title),
-        nav,
+        icon("logo"),
+        context_html,
+        account,
         body
     )
+}
+
+fn identity_display(identity: &Identity) -> String {
+    identity
+        .name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| identity.subject.clone())
+}
+
+fn identity_initial(identity: &Identity) -> String {
+    identity_display(identity)
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn avatar_name_html(name: &str, class: &str) -> String {
+    let initial = name
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string());
+    format!(
+        "<span class=\"gh-avatar {class}\">{}</span>",
+        escape(&initial)
+    )
+}
+
+fn icon(name: &str) -> &'static str {
+    match name {
+        "logo" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"32\" height=\"32\" fill=\"currentColor\"><path d=\"M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.48c-2.23.49-2.7-.95-2.7-.95-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.96 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.08-1.87 3.76-3.65 3.96.29.25.54.73.54 1.47v2.18c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z\"/></svg>"
+        }
+        "repo" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5v-1.5h1.75V2H4.5a1 1 0 0 0-1 1v10.5c0 .28.22.5.5.5H7V15.5H4A2.5 2.5 0 0 1 1.5 13V3.5A1 1 0 0 1 2 2.5Z\"/><path d=\"M8 8h5v1.5H8z\"/></svg>"
+        }
+        "folder" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M1.75 3A1.75 1.75 0 0 1 3.5 1.25h2.19c.46 0 .9.18 1.24.5l.8.75h4.77A1.75 1.75 0 0 1 14.25 4.25v7.5a1.75 1.75 0 0 1-1.75 1.75h-9A1.75 1.75 0 0 1 1.75 11.75V3z\"/></svg>"
+        }
+        "file" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M3.75 1.5a.75.75 0 0 0-.75.75v11.5c0 .41.34.75.75.75h8.5a.75.75 0 0 0 .75-.75V5.5L9.5 1.5h-5.75ZM9 2.75 12 5.5H9V2.75Z\"/></svg>"
+        }
+        "code" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M4.72 3.22a.75.75 0 0 1 1.06 1.06L2.06 8l3.72 3.72a.75.75 0 1 1-1.06 1.06L.47 8.53a.75.75 0 0 1 0-1.06l4.25-4.25Zm6.56 0a.75.75 0 1 0-1.06 1.06L13.94 8l-3.72 3.72a.75.75 0 1 0 1.06 1.06l4.25-4.25a.75.75 0 0 0 0-1.06l-4.25-4.25Z\"/></svg>"
+        }
+        "branch" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M4.75 2.5a1.25 1.25 0 1 0-2.5 0 1.25 1.25 0 0 0 2.5 0Zm0 1.62v7.76a1.25 1.25 0 1 1-1.5 0V4.12a3.25 3.25 0 0 1 3.25 3.25v3.13a2.25 2.25 0 0 0 2.25 2.25 1.25 1.25 0 1 1 0 1.5 3.75 3.75 0 0 1-3.75-3.75V7.38A3.24 3.24 0 0 1 4.75 4.12ZM12.75 12.38a1.25 1.25 0 1 0-2.5 0 1.25 1.25 0 0 0 2.5 0Z\"/></svg>"
+        }
+        "tag" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M1 7.775V2.75C1 1.784 1.784 1 2.75 1h5.025c.464 0 .91.184 1.238.513l6.25 6.25a1.75 1.75 0 0 1 0 2.474l-5.026 5.026a1.75 1.75 0 0 1-2.474 0l-6.25-6.25A1.75 1.75 0 0 1 1 7.775Zm4 0a1.25 1.25 0 1 0 0-2.5 1.25 1.25 0 0 0 0 2.5Z\"/></svg>"
+        }
+        "eye" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M8 2c3.1 0 5.7 2.1 7 4.8.2.5.2 1.1 0 1.6C13.7 11.1 11.1 13.2 8 13.2S2.3 11.1 1 8.4a1.8 1.8 0 0 1 0-1.6C2.3 4.1 4.9 2 8 2Zm0 1.5C5.6 3.5 3.4 5 2.3 7.5c0 .2 0 .4.1.5C3.5 10.5 5.6 12 8 12s4.5-1.5 5.6-4c.1-.1.1-.3.1-.5C12.6 5 10.4 3.5 8 3.5Zm0 1.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z\"/></svg>"
+        }
+        "copy" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"currentColor\"><path d=\"M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25v-7.5Z\"/><path d=\"M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25v-7.5Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25h-7.5Z\"/></svg>"
+        }
+        "lock" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M4 4a4 4 0 0 1 8 0v2h.25A1.75 1.75 0 0 1 14 7.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4V4Zm1.5 2h5V4a2.5 2.5 0 0 0-5 0v2Z\"/></svg>"
+        }
+        _ => "",
+    }
 }
 
 fn escape(input: &str) -> String {
