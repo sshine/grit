@@ -140,12 +140,6 @@ fn App(org: String, repo: String) -> impl IntoView {
     view! {
         <div class="grit-app">
             <style>{STYLES}</style>
-            <header class="grit-header">
-                <div class="grit-heading">
-                    <span class="grit-title">"Grit Configuration"</span>
-                    <span class="grit-repo">{format!("{org}/{repo}")}</span>
-                </div>
-            </header>
             {move || {
                 if loading.get() {
                     view! { <div class="grit-state">"Loading configuration…"</div> }.into_any()
@@ -472,9 +466,7 @@ fn render_editor(
     } else {
         "grit-textarea grit-textarea-readonly"
     };
-    let notice = if !can_edit {
-        Some("This file is read-only because you do not have permission to edit this repository.")
-    } else if !file.editable {
+    let notice = if can_edit && !file.editable {
         Some("This file is read-only and cannot be edited.")
     } else {
         None

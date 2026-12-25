@@ -466,17 +466,210 @@ async fn hidden_repositories_and_root_config_are_filtered_and_show_hidden_works(
     assert!(html.contains("id=\"grit-config-app\""));
     assert!(html.contains("data-org=\"acme\""));
     assert!(html.contains("/ui/app.js"));
+    assert!(html.contains("class=\"repo-header\""));
+    assert!(html.contains("class=\"repo-tab active\" href=\"/r/acme/_config?view=edit\">"));
+    assert!(html.contains("href=\"/r/acme/_config?ref=refs/heads/main&amp;view=repo\">"));
+    assert!(html.contains(" Edit</a>"));
+
+    // An editor defaults authorized users to the config editor, while the
+    // query parameter opens the regular repository view.
+    let owner_default = get(&harness.router, "/r/acme/_config", Some("alice-owner")).await?;
+    assert_eq!(owner_default.status, StatusCode::OK);
+    assert!(owner_default.text().contains("id=\"grit-config-app\""));
+    let owner_repo = get(
+        &harness.router,
+        "/r/acme/_config?view=repo",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(owner_repo.status, StatusCode::OK);
+    let owner_repo_html = owner_repo.text();
+    assert!(!owner_repo_html.contains("grit-config-app"));
+    assert!(owner_repo_html.contains("class=\"repo-tabs\""));
+    assert!(owner_repo_html.contains("href=\"/r/acme/_config?view=edit\">"));
+    assert!(owner_repo_html.contains("config.toml"));
+    assert!(owner_repo_html.contains("org.toml"));
+
+    // Readers who cannot modify configuration get the regular repository view
+    // by default, but may still inspect the read-only editor explicitly.
     let read_only_page = get(&harness.router, "/r/acme/_config", Some("alice-read")).await?;
     assert_eq!(read_only_page.status, StatusCode::OK);
-    assert!(read_only_page.text().contains("grit-config-app"));
+    let read_only_html = read_only_page.text();
+    assert!(!read_only_html.contains("grit-config-app"));
+    assert!(read_only_html.contains("class=\"repo-tabs\""));
+    assert!(read_only_html.contains("href=\"/r/acme/_config?view=edit\">"));
+    let read_only_editor = get(
+        &harness.router,
+        "/r/acme/_config?view=edit",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(read_only_editor.status, StatusCode::OK);
+    assert!(read_only_editor.text().contains("grit-config-app"));
+
     let denied_page = get(&harness.router, "/r/acme/_config", None).await?;
-    assert_eq!(denied_page.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(denied_page.status, StatusCode::NOT_FOUND);
+    let denied_html = denied_page.text();
+    assert!(denied_html.contains("class=\"not-found-page\""));
+    assert!(denied_html.contains(">404<"));
+    assert!(denied_html.contains("寻隐者不遇"));
     let js = get(&harness.router, "/ui/app.js", None).await?;
     assert_eq!(js.status, StatusCode::OK);
     assert!(
         js.header("content-type")
             .is_some_and(|v| v.contains("javascript"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unauthorized_pages_are_hidden_by_default_and_pedagogical_when_disabled() -> Result<()> {
+    let (harness, org) = seeded_harness().await?;
+    let _repo = harness.store.create_repo(
+        &org,
+        "secret",
+        "repo-acme-secret",
+        "refs/heads/main",
+        &VisibilityPreset::Private,
+    )?;
+
+    let anonymous_hidden = get(&harness.router, "/r/acme/secret", None).await?;
+    assert_eq!(anonymous_hidden.status, StatusCode::NOT_FOUND);
+    let hidden_html = anonymous_hidden.text();
+    assert!(hidden_html.contains("class=\"not-found-page\""));
+    assert!(hidden_html.contains(">404<"));
+    assert!(hidden_html.contains("寻隐者不遇"));
+    assert!(!hidden_html.contains("Repository exists"));
+    assert!(!hidden_html.contains("Could not find the capability"));
+    let reader_hidden = get(&harness.router, "/r/acme/secret", Some("alice-read")).await?;
+    assert_eq!(reader_hidden.status, StatusCode::NOT_FOUND);
+    assert!(
+        !reader_hidden
+            .text()
+            .contains("Could not find the capability")
+    );
+
+    let doc = get(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(doc.status, StatusCode::OK);
+    let doc_json = doc.json()?;
+    let files = doc_json["files"]
+        .as_array()
+        .ok_or_else(|| anyhow!("files missing"))?;
+    let config_file = files
+        .iter()
+        .find(|file| file["path"] == ROOT_CONFIG_FILE)
+        .ok_or_else(|| anyhow!("root config.toml missing"))?;
+    let content = config_file["content"]
+        .as_str()
+        .ok_or_else(|| anyhow!("root config content missing"))?;
+    assert!(content.contains("hide_unauthorized_pages = true"));
+    let mut root_config =
+        config_files::parse_root_config(content).map_err(|error| anyhow!(error))?;
+    assert!(root_config.display.hide_unauthorized_pages);
+    root_config.display.hide_unauthorized_pages = false;
+    let updated = config_files::render_root_config(&root_config).map_err(|error| anyhow!(error))?;
+    let put = put_json(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": doc_json["head"],
+            "files": [{ "path": ROOT_CONFIG_FILE, "content": updated }]
+        }),
+    )
+    .await?;
+    assert_eq!(put.status, StatusCode::OK);
+
+    let reader_denied = get(&harness.router, "/r/acme/secret", Some("alice-read")).await?;
+    assert_eq!(reader_denied.status, StatusCode::FORBIDDEN);
+    let reader_html = reader_denied.text();
+    assert!(reader_html.contains("Access denied"));
+    assert!(reader_html.contains(
+        "Could not find the capability `contents:read` for acme/secret at `refs/heads/main`. Maybe you need a stronger role."
+    ));
+    let anonymous_denied = get(&harness.router, "/r/acme/secret", None).await?;
+    assert_eq!(anonymous_denied.status, StatusCode::UNAUTHORIZED);
+    assert!(anonymous_denied.text().contains(
+        "Could not find the capability `contents:read` for acme/secret at `refs/heads/main`. Maybe you need a stronger role."
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_config_site_branding_drives_landing_page() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+
+    let doc = get(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(doc.status, StatusCode::OK);
+    let doc_json = doc.json()?;
+    let files = doc_json["files"]
+        .as_array()
+        .ok_or_else(|| anyhow!("files missing"))?;
+    let config_file = files
+        .iter()
+        .find(|file| file["path"] == ROOT_CONFIG_FILE)
+        .ok_or_else(|| anyhow!("root config.toml missing"))?;
+    let mut root_config = config_files::parse_root_config(
+        config_file["content"]
+            .as_str()
+            .ok_or_else(|| anyhow!("root config content missing"))?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(root_config.site.title, "grit");
+    root_config.site.title = "Gritty Forge".to_string();
+    root_config.site.subtitle = "Git home".to_string();
+    root_config.site.description = "A custom configured forge description.".to_string();
+    let updated = config_files::render_root_config(&root_config).map_err(|error| anyhow!(error))?;
+    let put = put_json(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": doc_json["head"],
+            "files": [{ "path": ROOT_CONFIG_FILE, "content": updated }]
+        }),
+    )
+    .await?;
+    assert_eq!(put.status, StatusCode::OK);
+
+    let landing = get(&harness.router, "/", None).await?;
+    assert_eq!(landing.status, StatusCode::OK);
+    let html = landing.text();
+    assert!(html.contains("<title>Repositories · Gritty Forge</title>"));
+    assert!(html.contains("<a class=\"gh-brand\" href=\"/\">Gritty Forge</a>"));
+    assert!(html.contains("<h1 class=\"profile-name\">Gritty Forge</h1>"));
+    assert!(html.contains("<div class=\"profile-handle\">Git home</div>"));
+    assert!(html.contains("<p class=\"profile-bio\">A custom configured forge description.</p>"));
+    assert!(html.contains("Find a repository"));
+    assert!(!html.contains("Search repositories"));
+    assert!(!html.contains("class=\"gh-search\""));
+    assert!(!html.contains("A minimal OIDC-first Git forge built on Enroute"));
+
+    let config_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config repo missing"))?;
+    let latest = harness
+        .backend
+        .latest_files(&config_repo.storage_key)
+        .remove(ROOT_CONFIG_FILE)
+        .ok_or_else(|| anyhow!("root config file missing"))?;
+    let latest = String::from_utf8(latest)?;
+    assert!(latest.contains("[site]"));
+    assert!(latest.contains("title = \"Gritty Forge\""));
+    assert!(latest.contains("subtitle = \"Git home\""));
+    assert!(latest.contains("description = \"A custom configured forge description.\""));
     Ok(())
 }
 

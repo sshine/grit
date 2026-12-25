@@ -5,12 +5,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::config_files::CONFIG_REPO;
+use crate::config_files::{CONFIG_REPO, SiteSettings};
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::model::{Action, Identity, OrgRecord, RepoRecord};
 use crate::server::{
-    AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read, evaluate_access,
-    map_access_error, resolve_revision,
+    AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read,
+    config_write_allowed, evaluate_access, map_access_error, resolve_revision,
 };
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
@@ -90,6 +90,16 @@ pub struct RepoPageQuery {
     #[serde(rename = "ref")]
     rev: Option<String>,
     path: Option<String>,
+    view: Option<String>,
+}
+
+fn show_config_editor(view: Option<&str>, can_edit: bool) -> bool {
+    let normalized = view.map(str::to_ascii_lowercase);
+    match normalized.as_deref() {
+        Some("repo" | "repository" | "code") => false,
+        Some("edit" | "config" | "editor") => true,
+        _ => can_edit,
+    }
 }
 
 pub async fn landing(
@@ -103,6 +113,7 @@ pub async fn landing(
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    &state,
                     "Unauthorized",
                     None,
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -121,6 +132,7 @@ pub async fn landing(
             return html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &page(
+                    &state,
                     "Server error",
                     Some(&identity),
                     &format!("<p>{}</p>", escape(&error.to_string())),
@@ -145,6 +157,7 @@ pub async fn landing(
                 return html_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &page(
+                        &state,
                         "Server error",
                         Some(&identity),
                         &format!("<p>{}</p>", escape(&error.to_string())),
@@ -187,19 +200,19 @@ pub async fn landing(
         }
     }
     let total = repositories.len();
+    let site = site_settings(&state);
     let profile_name = if identity.anonymous {
-        "grit".to_string()
+        site.title.clone()
     } else {
         identity_display(&identity)
     };
     let profile_handle = if identity.anonymous {
-        "git forge".to_string()
+        site.subtitle.clone()
     } else {
         identity.subject.clone()
     };
     let profile_bio = if identity.anonymous {
-        "A minimal OIDC-first Git forge built on Enroute. Sign in to see private repositories."
-            .to_string()
+        site.description.clone()
     } else {
         format!(
             "Signed in with {} via OIDC. Manage appearance in settings.",
@@ -231,10 +244,9 @@ pub async fn landing(
              <h2 class=\"repo-row-title\"><a href=\"/r/{}/{}\">{}/{}</a>{}</h2>\
              <p class=\"repo-row-desc\">{}</p>\
              <div class=\"repo-row-meta\">\
-             <span><span class=\"dot\"></span>{}</span>\
-             <span>{} <code>{}</code></span>\
+             <span class=\"repo-meta-item\"><span class=\"dot\"></span>{}</span>\
+             <span class=\"repo-meta-item\">{}<code>{}</code></span>\
              </div></div>\
-             <div class=\"repo-row-actions\"><a class=\"btn btn-sm\" href=\"/r/{}/{}\">View</a></div>\
              </article>",
             escape(&org.name),
             escape(&repo.name),
@@ -247,9 +259,7 @@ pub async fn landing(
             description_html,
             escape(&repo.visibility),
             icon("branch"),
-            escape(&repo.default_branch),
-            escape(&org.name),
-            escape(&repo.name)
+            escape(&repo.default_branch)
         ));
     }
     let list_html = if rows.is_empty() {
@@ -280,7 +290,7 @@ pub async fn landing(
          {}\
          </div></div>",
         escape(&if identity.anonymous {
-            "g".to_string()
+            initial_from_name(&site.title)
         } else {
             identity_initial(&identity)
         }),
@@ -292,9 +302,10 @@ pub async fn landing(
         hidden_toggle,
         list_html
     );
+    let title = format!("Repositories · {}", site.title);
     html_response(
         StatusCode::OK,
-        &document_page("Repositories · grit", &identity, None, &body),
+        &document_page(&state, &title, &identity, None, &body),
     )
 }
 
@@ -305,6 +316,7 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    &state,
                     "Unauthorized",
                     None,
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -406,6 +418,7 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
     html_response(
         StatusCode::OK,
         &document_page(
+            &state,
             "Theme preferences · Settings",
             &identity,
             Some("Settings"),
@@ -429,6 +442,7 @@ pub async fn login(State(state): State<AppState>) -> Response {
         Err(error) => html_response(
             StatusCode::BAD_GATEWAY,
             &page(
+                &state,
                 "Sign in unavailable",
                 None,
                 &format!("<p>{}</p>", escape(&error.to_string())),
@@ -446,6 +460,7 @@ pub async fn auth_callback(
         return html_response(
             StatusCode::UNAUTHORIZED,
             &page(
+                &state,
                 "Sign in failed",
                 None,
                 &format!("<p>{}: {}</p>", escape(&error), escape(&description)),
@@ -456,6 +471,7 @@ pub async fn auth_callback(
         return html_response(
             StatusCode::BAD_REQUEST,
             &page(
+                &state,
                 "Sign in failed",
                 None,
                 "<p>Missing authorization code or state.</p>",
@@ -473,6 +489,7 @@ pub async fn auth_callback(
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    &state,
                     "Sign in failed",
                     None,
                     &format!("<p>{}</p>", escape(&error.to_string())),
@@ -484,6 +501,7 @@ pub async fn auth_callback(
         return html_response(
             StatusCode::UNAUTHORIZED,
             &page(
+                &state,
                 "Sign in failed",
                 None,
                 &format!("<p>{}</p>", escape(&error.to_string())),
@@ -535,6 +553,7 @@ pub async fn repo_page(
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    &state,
                     "Unauthorized",
                     None,
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -543,23 +562,16 @@ pub async fn repo_page(
         }
     };
     let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page(
-                "Not found",
-                Some(&identity),
-                "<p>Organisation not found.</p>",
-            ),
-        );
+        return not_found_response(&state, &identity);
     };
     let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
-        );
+        return not_found_response(&state, &identity);
     };
     if repo.name == CONFIG_REPO {
-        return render_config_page(&state, &identity, &org, &repo);
+        let can_edit = config_write_allowed(&state, &identity, &org, &repo).unwrap_or(false);
+        if show_config_editor(query.view.as_deref(), can_edit) {
+            return render_config_page(&state, &identity, &org, &repo).await;
+        }
     }
     let target = match resolve_revision(&state, &repo, query.rev.as_deref()).await {
         Ok(target) => target,
@@ -567,6 +579,7 @@ pub async fn repo_page(
             return html_response(
                 error.status,
                 &page(
+                    &state,
                     "Error",
                     Some(&identity),
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -575,7 +588,7 @@ pub async fn repo_page(
         }
     };
     if let Err(error) = authorize_read(&state, &identity, &org, &repo, &target).await {
-        return render_access_error(error, &identity);
+        return render_access_error(&state, error, &identity);
     }
     if let Some(path) = &query.path {
         let path = match normalize_repo_path(path) {
@@ -584,6 +597,7 @@ pub async fn repo_page(
                 return html_response(
                     StatusCode::BAD_REQUEST,
                     &page(
+                        &state,
                         "Invalid path",
                         Some(&identity),
                         &format!("<p>{}</p>", escape(&message)),
@@ -601,6 +615,7 @@ pub async fn repo_page(
             return html_response(
                 StatusCode::BAD_GATEWAY,
                 &page(
+                    &state,
                     "Backend error",
                     Some(&identity),
                     &format!("<p>{}</p>", escape(&error.to_string())),
@@ -652,6 +667,7 @@ pub async fn repo_page(
     html_response(
         StatusCode::OK,
         &document_page(
+            &state,
             &format!("{}/{}", org.name, repo.name),
             &identity,
             Some(&context),
@@ -679,6 +695,7 @@ pub async fn commits_page(
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    &state,
                     "Unauthorized",
                     None,
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -687,30 +704,18 @@ pub async fn commits_page(
         }
     };
     let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page(
-                "Not found",
-                Some(&identity),
-                "<p>Organisation not found.</p>",
-            ),
-        );
+        return not_found_response(&state, &identity);
     };
     let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
-        );
+        return not_found_response(&state, &identity);
     };
-    if repo.name == CONFIG_REPO {
-        return render_config_page(&state, &identity, &org, &repo);
-    }
     let target = match resolve_revision(&state, &repo, query.rev.as_deref()).await {
         Ok(target) => target,
         Err(error) => {
             return html_response(
                 error.status,
                 &page(
+                    &state,
                     "Error",
                     Some(&identity),
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -719,7 +724,7 @@ pub async fn commits_page(
         }
     };
     if let Err(error) = authorize_read(&state, &identity, &org, &repo, &target).await {
-        return render_access_error(error, &identity);
+        return render_access_error(&state, error, &identity);
     }
     let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
         .await
@@ -748,6 +753,7 @@ pub async fn commits_page(
                 return html_response(
                     StatusCode::BAD_GATEWAY,
                     &page(
+                        &state,
                         "Backend error",
                         Some(&identity),
                         &format!("<p>{}</p>", escape(&error.to_string())),
@@ -855,6 +861,7 @@ pub async fn commits_page(
     html_response(
         StatusCode::OK,
         &document_page(
+            &state,
             &format!("Commits · {}/{}", org.name, repo.name),
             &identity,
             Some(&context),
@@ -892,6 +899,7 @@ async fn refs_overview_page(
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    state,
                     "Unauthorized",
                     None,
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -900,30 +908,18 @@ async fn refs_overview_page(
         }
     };
     let Some(org) = state.store.find_org(org_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page(
-                "Not found",
-                Some(&identity),
-                "<p>Organisation not found.</p>",
-            ),
-        );
+        return not_found_response(state, &identity);
     };
     let Some(repo) = state.store.find_repo(&org.name, repo_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
-        );
+        return not_found_response(state, &identity);
     };
-    if repo.name == CONFIG_REPO {
-        return render_config_page(state, &identity, &org, &repo);
-    }
     let target = match resolve_revision(state, &repo, None).await {
         Ok(target) => target,
         Err(error) => {
             return html_response(
                 error.status,
                 &page(
+                    state,
                     "Error",
                     Some(&identity),
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -932,7 +928,7 @@ async fn refs_overview_page(
         }
     };
     if let Err(error) = authorize_read(state, &identity, &org, &repo, &target).await {
-        return render_access_error(error, &identity);
+        return render_access_error(state, error, &identity);
     }
     let visible_refs = visible_refs_for(state, &identity, &org, &repo)
         .await
@@ -1032,6 +1028,7 @@ async fn refs_overview_page(
     html_response(
         StatusCode::OK,
         &document_page(
+            state,
             &format!("{} · {}/{}", count_heading, org.name, repo.name),
             &identity,
             Some(&context),
@@ -1051,6 +1048,7 @@ pub async fn commit_page(
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    &state,
                     "Unauthorized",
                     None,
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -1059,27 +1057,14 @@ pub async fn commit_page(
         }
     };
     let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page(
-                "Not found",
-                Some(&identity),
-                "<p>Organisation not found.</p>",
-            ),
-        );
+        return not_found_response(&state, &identity);
     };
     let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
-        );
+        return not_found_response(&state, &identity);
     };
-    if repo.name == CONFIG_REPO {
-        return render_config_page(&state, &identity, &org, &repo);
-    }
     let target = RevisionTarget::Other(commit_id.clone());
     if let Err(error) = authorize_read(&state, &identity, &org, &repo, &target).await {
-        return render_access_error(error, &identity);
+        return render_access_error(&state, error, &identity);
     }
     let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
         .await
@@ -1097,6 +1082,7 @@ pub async fn commit_page(
             return html_response(
                 StatusCode::BAD_GATEWAY,
                 &page(
+                    &state,
                     "Backend error",
                     Some(&identity),
                     &format!("<p>{}</p>", escape(&error.to_string())),
@@ -1105,14 +1091,7 @@ pub async fn commit_page(
         }
     };
     let Some(commit) = commit else {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page(
-                "Commit not found",
-                Some(&identity),
-                "<p>Commit not found.</p>",
-            ),
-        );
+        return not_found_response(&state, &identity);
     };
     let diff = match state
         .backend
@@ -1124,6 +1103,7 @@ pub async fn commit_page(
             return html_response(
                 StatusCode::BAD_GATEWAY,
                 &page(
+                    &state,
                     "Backend error",
                     Some(&identity),
                     &format!("<p>{}</p>", escape(&error.to_string())),
@@ -1258,6 +1238,7 @@ pub async fn commit_page(
     html_response(
         StatusCode::OK,
         &document_page(
+            &state,
             &format!("{} · {}/{}", commit.summary, org.name, repo.name),
             &identity,
             Some(&context),
@@ -1343,6 +1324,7 @@ pub async fn config_page(
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 &page(
+                    &state,
                     "Unauthorized",
                     None,
                     &format!("<p>{}</p>", escape(&error.message)),
@@ -1357,6 +1339,7 @@ pub async fn config_page(
                 return html_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &page(
+                        &state,
                         "Server error",
                         Some(&identity),
                         "<p>Could not load root organisation.</p>",
@@ -1375,25 +1358,11 @@ pub async fn config_page(
             org
         }
         None => {
-            return html_response(
-                StatusCode::NOT_FOUND,
-                &page(
-                    "Not found",
-                    Some(&identity),
-                    "<p>Organisation not found.</p>",
-                ),
-            );
+            return not_found_response(&state, &identity);
         }
     };
     if repo_name != CONFIG_REPO {
-        return html_response(
-            StatusCode::NOT_FOUND,
-            &page(
-                "Not found",
-                Some(&identity),
-                "<p>Not a configuration repository.</p>",
-            ),
-        );
+        return not_found_response(&state, &identity);
     }
     let repo = match state.store.find_repo(&org.name, CONFIG_REPO).ok().flatten() {
         Some(repo) => repo,
@@ -1403,6 +1372,7 @@ pub async fn config_page(
                 return html_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &page(
+                        &state,
                         "Server error",
                         Some(&identity),
                         &format!("<p>{}</p>", escape(&error.to_string())),
@@ -1411,10 +1381,10 @@ pub async fn config_page(
             }
         },
     };
-    render_config_page(&state, &identity, &org, &repo)
+    render_config_page(&state, &identity, &org, &repo).await
 }
 
-fn render_config_page(
+async fn render_config_page(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,
@@ -1424,16 +1394,23 @@ fn render_config_page(
         evaluate_access(state, identity, org, Some(repo), Action::ContentsRead, None)
     {
         let error = map_access_error(error, identity.anonymous);
-        return render_access_error(error, identity);
+        return render_access_error(state, error, identity);
     }
+    let target = RevisionTarget::Ref(repo.default_branch.clone());
+    let visible_refs = visible_refs_for(state, identity, org, repo)
+        .await
+        .unwrap_or_default();
+    let header = repo_header_html(state, org, repo, &target, &visible_refs, "edit", "");
     let body = format!(
-        "<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\"></div>\
+        "{}<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\"></div>\
          <script type=\"module\" src=\"/ui/app.js\"></script>",
+        header,
         escape(&org.name),
         escape(&repo.name)
     );
     let context = format!("{} / {}", org.name, repo.name);
     let page = document_page(
+        state,
         &format!("{}/{} — Configuration", org.name, repo.name),
         identity,
         Some(&context),
@@ -1499,10 +1476,24 @@ fn command_section(
     )
 }
 
-fn render_access_error(error: crate::server::ApiError, identity: &Identity) -> Response {
+fn render_access_error(
+    state: &AppState,
+    error: crate::server::ApiError,
+    identity: &Identity,
+) -> Response {
+    let hide_unauthorized = state.gitops.hide_unauthorized_pages().unwrap_or(true);
+    if hide_unauthorized
+        && matches!(
+            error.status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        return not_found_response(state, identity);
+    }
     html_response(
         error.status,
         &page(
+            state,
             "Access denied",
             Some(identity),
             &format!("<p>{}</p>", escape(&error.message)),
@@ -1989,17 +1980,12 @@ fn relative_time(timestamp: Option<i64>) -> String {
 }
 
 fn ref_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, path: &str) -> String {
-    let mut url = format!(
-        "/r/{}/{}?ref={}",
-        escape_url(&org.name),
-        escape_url(&repo.name),
-        escape_url(reference)
-    );
-    if !path.is_empty() {
-        url.push_str("&path=");
-        url.push_str(&escape_url(path));
-    }
-    url
+    repo_path_url(
+        org,
+        repo,
+        &RevisionTarget::Ref(reference.to_string()),
+        if path.is_empty() { None } else { Some(path) },
+    )
 }
 
 fn ref_count_name(single: &str, plural: &str, count: usize) -> String {
@@ -2095,30 +2081,12 @@ fn repo_header_html(
             escape(&reference.name)
         ));
     }
-    format!(
-        "<header class=\"repo-header\">\
-         <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div>\
-         <div class=\"repo-header-controls\">\
-         <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
-         <div class=\"dropdown-menu right\"><h3>Switch ref</h3>{}</div></details>\
-         <div class=\"clone-inline\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\">\
-         <button type=\"button\" class=\"btn btn-primary copy-button\" data-copy=\"#clone-url\">{} Copy</button></div>\
-         </div></div>\
-         <nav class=\"repo-tabs\" aria-label=\"Repository\">\
+    let mut tabs = format!(
+        "<nav class=\"repo-tabs\" aria-label=\"Repository\">\
          <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
-         </nav></header>",
-        icon("repo"),
-        escape(&root_url),
-        escape(&repo.name),
-        badges,
-        icon("branch"),
-        escape(&ref_label(target.spec())),
-        ref_links,
-        escape(&clone_url),
-        icon("copy"),
+         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
         code_active,
         escape(&root_url),
         icon("code"),
@@ -2135,6 +2103,41 @@ fn repo_header_html(
         icon("tag"),
         tag_label,
         tag_count
+    );
+    if repo.name == CONFIG_REPO {
+        let edit_active = if active == "edit" { " active" } else { "" };
+        let edit_url = format!(
+            "/r/{}/{}?view=edit",
+            escape_url(&org.name),
+            escape_url(&repo.name)
+        );
+        tabs.push_str(&format!(
+            "<a class=\"repo-tab{}\" href=\"{}\">{} Edit</a>",
+            edit_active,
+            escape(&edit_url),
+            icon("edit")
+        ));
+    }
+    tabs.push_str("</nav>");
+    format!(
+        "<header class=\"repo-header\">\
+         <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div>\
+         <div class=\"repo-header-controls\">\
+         <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
+         <div class=\"dropdown-menu right\"><h3>Switch ref</h3>{}</div></details>\
+         <div class=\"clone-inline\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\">\
+         <button type=\"button\" class=\"btn btn-primary copy-button\" data-copy=\"#clone-url\">{} Copy</button></div>\
+         </div></div>{}</header>",
+        icon("repo"),
+        escape(&root_url),
+        escape(&repo.name),
+        badges,
+        icon("branch"),
+        escape(&ref_label(target.spec())),
+        ref_links,
+        escape(&clone_url),
+        icon("copy"),
+        tabs
     )
 }
 
@@ -2384,7 +2387,7 @@ async fn render_path(
             let title = format!("{}/{}/{}", org.name, repo.name, path);
             html_response(
                 StatusCode::OK,
-                &document_page(&title, identity, Some(&title), &body),
+                &document_page(state, &title, identity, Some(&title), &body),
             )
         }
         Err(_) => render_blob(state, identity, org, repo, path, target).await,
@@ -2408,6 +2411,9 @@ fn repo_path_url(
     {
         url.push_str("&path=");
         url.push_str(&escape_url(path));
+    }
+    if repo.name == CONFIG_REPO {
+        url.push_str("&view=repo");
     }
     url
 }
@@ -2526,26 +2532,20 @@ async fn render_blob(
             let title = format!("{}/{} — {}", repo.org, repo.name, path);
             html_response(
                 StatusCode::OK,
-                &document_page(&title, identity, Some(&title), &body),
+                &document_page(state, &title, identity, Some(&title), &body),
             )
         }
         Err(error) => match error {
             BackendError::TooLarge(size) => html_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &page(
+                    state,
                     "Too large",
                     Some(identity),
                     &format!("<p>Object is {size} bytes.</p>"),
                 ),
             ),
-            other => html_response(
-                StatusCode::NOT_FOUND,
-                &page(
-                    "Not found",
-                    Some(identity),
-                    &format!("<p>{}</p>", escape(&other.to_string())),
-                ),
-            ),
+            _ => not_found_response(state, identity),
         },
     }
 }
@@ -2559,9 +2559,14 @@ fn html_response(status: StatusCode, body: &str) -> Response {
     (status, headers, body.to_string()).into_response()
 }
 
-fn page(title: &str, identity: Option<&Identity>, body: &str) -> String {
+fn site_settings(state: &AppState) -> SiteSettings {
+    state.gitops.site_settings().unwrap_or_default()
+}
+
+fn page(state: &AppState, title: &str, identity: Option<&Identity>, body: &str) -> String {
     let identity = identity.cloned().unwrap_or_else(Identity::anonymous);
     document_page(
+        state,
         title,
         &identity,
         None,
@@ -2569,7 +2574,35 @@ fn page(title: &str, identity: Option<&Identity>, body: &str) -> String {
     )
 }
 
-fn document_page(title: &str, identity: &Identity, context: Option<&str>, body: &str) -> String {
+const NOT_FOUND_POEM: &str = r#"<section class="not-found-page" aria-labelledby="not-found-title">
+  <div class="not-found-code" aria-hidden="true">404</div>
+  <h1 id="not-found-title" class="not-found-title">Not found</h1>
+  <div class="not-found-poem" lang="zh">
+    <div class="not-found-poem-title">寻隐者不遇</div>
+    <div class="not-found-poem-author">贾岛</div>
+    <p>松下问童子，<br>言师采药去。<br>只在此山中，<br>云深不知处。</p>
+  </div>
+  <p class="not-found-translation">Seeking the Hermit and Not Finding Him · Jia Dao<br>Under the pine I ask the boy, who says the master went to gather herbs. He is somewhere in these mountains, but the clouds are deep and I know not where.</p>
+</section>"#;
+
+fn not_found_response(state: &AppState, identity: &Identity) -> Response {
+    html_response(
+        StatusCode::NOT_FOUND,
+        &document_page(state, "404 Not Found", identity, None, NOT_FOUND_POEM),
+    )
+}
+
+fn document_page(
+    state: &AppState,
+    title: &str,
+    identity: &Identity,
+    context: Option<&str>,
+    body: &str,
+) -> String {
+    let site = site_settings(state);
+    let brand = escape(&site.title);
+    let logo_label = format!("{} home", brand);
+    let site_description = escape(&site.description);
     let context_html = context.map_or_else(String::new, |context| {
         format!(
             "<span class=\"gh-header-context\"><span class=\"context-main\">{}</span></span>",
@@ -2589,6 +2622,7 @@ fn document_page(title: &str, identity: &Identity, context: Option<&str>, body: 
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"description\" content=\"{}\">\
          <title>{}</title>\
          <link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/ui/logo/32.png\">\
          <link rel=\"apple-touch-icon\" href=\"/ui/logo/128.png\">\
@@ -2597,17 +2631,17 @@ fn document_page(title: &str, identity: &Identity, context: Option<&str>, body: 
          <script>(function(){{try{{var m=localStorage.getItem('grit-theme-mode')||'single';var t=localStorage.getItem('grit-theme')||'light';if(m==='system'){{t=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}}document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}}})();</script>\
          </head><body>\
          <header class=\"gh-header\"><div class=\"gh-header-inner\">\
-         <a class=\"gh-logo\" href=\"/\" aria-label=\"grit home\"><img class=\"gh-logo-img\" src=\"/ui/logo/32.png\" srcset=\"/ui/logo/32.png 1x, /ui/logo/64.png 2x\" width=\"32\" height=\"32\" alt=\"\"></a>\
-         <a class=\"gh-brand\" href=\"/\">grit</a>{}\
-         <form class=\"gh-search\" action=\"/\" method=\"get\">\
-         <input type=\"search\" name=\"q\" placeholder=\"Search repositories\" aria-label=\"Search repositories\">\
-         </form>\
+         <a class=\"gh-logo\" href=\"/\" aria-label=\"{}\"><img class=\"gh-logo-img\" src=\"/ui/logo/32.png\" srcset=\"/ui/logo/32.png 1x, /ui/logo/64.png 2x\" width=\"32\" height=\"32\" alt=\"\"></a>\
+         <a class=\"gh-brand\" href=\"/\">{}</a>{}\
          <div class=\"gh-header-actions\">{}</div>\
          </div></header>\
          <main class=\"gh-main\">{}</main>\
          <script src=\"/ui/site.js\" defer></script>\
          </body></html>",
+        site_description,
         escape(title),
+        logo_label,
+        brand,
         context_html,
         account,
         body
@@ -2622,12 +2656,15 @@ fn identity_display(identity: &Identity) -> String {
         .unwrap_or_else(|| identity.subject.clone())
 }
 
-fn identity_initial(identity: &Identity) -> String {
-    identity_display(identity)
-        .chars()
+fn initial_from_name(name: &str) -> String {
+    name.chars()
         .find(|character| character.is_alphanumeric())
         .map(|character| character.to_uppercase().collect())
         .unwrap_or_else(|| "?".to_string())
+}
+
+fn identity_initial(identity: &Identity) -> String {
+    initial_from_name(&identity_display(identity))
 }
 
 fn avatar_name_html(name: &str, class: &str) -> String {
@@ -2642,12 +2679,15 @@ fn avatar_name_html(name: &str, class: &str) -> String {
     )
 }
 
-// Repository, branch and tag icons are from Font Awesome Free 6.7.2
+// Repository, branch, tag and edit icons are from Font Awesome Free 6.7.2
 // (https://fontawesome.com, icons CC BY 4.0).
 fn icon(name: &str) -> &'static str {
     match name {
         "repo" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 448 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M0 96C0 43 43 0 96 0l96 0 0 190.7c0 13.4 15.5 20.9 26 12.5L272 160l54 43.2c10.5 8.4 26 .9 26-12.5L352 0l32 0 32 0c17.7 0 32 14.3 32 32l0 320c0 17.7-14.3 32-32 32l0 64c17.7 0 32 14.3 32 32s-14.3 32-32 32l-32 0L96 512c-53 0-96-43-96-96L0 96zM64 416c0 17.7 14.3 32 32 32l256 0 0-64L96 384c-17.7 0-32 14.3-32 32z\"/></svg>"
+        }
+        "edit" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 512 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M471.6 21.7c-21.9-21.9-57.3-21.9-79.2 0L362.3 51.7l97.9 97.9 30.1-30.1c21.9-21.9 21.9-57.3 0-79.2L471.6 21.7zm-299.2 220c-6.1 6.1-10.8 13.6-13.5 21.9l-29.6 88.8c-2.9 8.6-.6 18.1 5.8 24.6s15.9 8.7 24.6 5.8l88.8-29.6c8.2-2.7 15.7-7.4 21.9-13.5L437.7 172.3 339.7 74.3 172.4 241.7zM96 64C43 64 0 107 0 160L0 416c0 53 43 96 96 96l256 0c53 0 96-43 96-96l0-96c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 96c0 17.7-14.3 32-32 32L96 448c-17.7 0-32-14.3-32-32l0-256c0-17.7 14.3-32 32-32l96 0c17.7 0 32-14.3 32-32s-14.3-32-32-32L96 64z\"/></svg>"
         }
         "folder" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M1.75 3A1.75 1.75 0 0 1 3.5 1.25h2.19c.46 0 .9.18 1.24.5l.8.75h4.77A1.75 1.75 0 0 1 14.25 4.25v7.5a1.75 1.75 0 0 1-1.75 1.75h-9A1.75 1.75 0 0 1 1.75 11.75V3z\"/></svg>"
@@ -2730,5 +2770,14 @@ mod tests {
         assert_eq!(ref_count_name("Tag", "Tags", 0), "Tags");
         assert_eq!(ref_count_name("Tag", "Tags", 1), "Tag");
         assert_eq!(ref_count_name("Tag", "Tags", 2), "Tags");
+    }
+
+    #[test]
+    fn config_repo_view_defaults_to_edit_only_when_writable() {
+        assert!(!show_config_editor(None, false));
+        assert!(show_config_editor(None, true));
+        assert!(!show_config_editor(Some("repo"), true));
+        assert!(show_config_editor(Some("edit"), false));
+        assert!(show_config_editor(Some("config"), false));
     }
 }

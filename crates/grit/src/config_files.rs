@@ -20,6 +20,11 @@ pub const ROOT_ORGS_FILE: &str = "orgs.toml";
 pub const ORG_FILE: &str = "org.toml";
 pub const DEFAULTS_FILE: &str = "defaults.toml";
 
+pub const DEFAULT_SITE_TITLE: &str = "grit";
+pub const DEFAULT_SITE_SUBTITLE: &str = "git forge";
+pub const DEFAULT_SITE_DESCRIPTION: &str =
+    "A minimal OIDC-first Git forge built on Enroute. Sign in to see private repositories.";
+
 pub fn repo_file_path(repo_name: &str) -> String {
     format!("repos/{repo_name}.toml")
 }
@@ -37,6 +42,26 @@ pub fn is_reserved_repo_name(repo_name: &str) -> bool {
 pub struct RootConfigFile {
     pub gitops: GitopsSettings,
     pub display: DisplaySettings,
+    #[serde(default)]
+    pub site: SiteSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SiteSettings {
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+}
+
+impl Default for SiteSettings {
+    fn default() -> Self {
+        Self {
+            title: DEFAULT_SITE_TITLE.to_string(),
+            subtitle: DEFAULT_SITE_SUBTITLE.to_string(),
+            description: DEFAULT_SITE_DESCRIPTION.to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +74,12 @@ pub struct GitopsSettings {
 #[serde(deny_unknown_fields)]
 pub struct DisplaySettings {
     pub hide_underscore_repos: bool,
+    #[serde(default = "default_true")]
+    pub hide_unauthorized_pages: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for RootConfigFile {
@@ -59,7 +90,9 @@ impl Default for RootConfigFile {
             },
             display: DisplaySettings {
                 hide_underscore_repos: true,
+                hide_unauthorized_pages: true,
             },
+            site: SiteSettings::default(),
         }
     }
 }
@@ -653,6 +686,20 @@ visibility = "private"
     }
 
     #[test]
+    fn old_root_config_without_site_section_uses_site_defaults() {
+        let parsed = parse_root_config(
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
+        )
+        .expect("old root config");
+        assert_eq!(parsed.site, SiteSettings::default());
+        assert!(parsed.display.hide_unauthorized_pages);
+        let rendered = render_root_config(&parsed).expect("render root config");
+        assert!(rendered.contains("[site]"));
+        assert!(rendered.contains("title = \"grit\""));
+        assert!(rendered.contains("hide_unauthorized_pages = true"));
+    }
+
+    #[test]
     fn root_files_roundtrip() {
         let bundle = RootConfigBundle {
             orgs: vec!["acme".to_string(), "grit".to_string()],
@@ -679,6 +726,7 @@ visibility = "private"
         let parsed = validate_root_files(&files).expect("valid root config");
         assert_eq!(parsed.orgs, vec!["acme", "grit"]);
         assert!(parsed.config.display.hide_underscore_repos);
+        assert_eq!(parsed.config.site, SiteSettings::default());
         assert_eq!(
             parsed.repo_defaults.repo.visibility.as_deref(),
             Some("internal")

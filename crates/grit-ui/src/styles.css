@@ -72,54 +72,22 @@ body {
 
 .grit-app {
     box-sizing: border-box;
-    min-height: 100vh;
+    min-height: calc(100vh - 230px);
     display: flex;
     flex-direction: column;
     background: var(--grit-bg);
     color: var(--grit-fg);
-    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family: inherit;
     font-size: 14px;
     line-height: 1.45;
+    border: 1px solid var(--grit-border);
+    border-radius: 6px;
 }
 
 .grit-app *,
 .grit-app *::before,
 .grit-app *::after {
     box-sizing: border-box;
-}
-
-.grit-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 12px 20px;
-    background: var(--grit-surface);
-    border-bottom: 1px solid var(--grit-border);
-    position: sticky;
-    top: 0;
-    z-index: 10;
-}
-
-.grit-heading {
-    display: flex;
-    align-items: baseline;
-    flex-wrap: wrap;
-    gap: 10px;
-    min-width: 0;
-}
-
-.grit-title {
-    font-size: 16px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-}
-
-.grit-repo {
-    color: var(--grit-muted);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-    font-size: 13px;
-    overflow-wrap: anywhere;
 }
 
 .grit-workspace {
@@ -383,6 +351,7 @@ body {
     padding: 12px 20px;
     background: var(--grit-surface);
     border-top: 1px solid var(--grit-border);
+    border-radius: 0 0 5px 5px;
     box-shadow: var(--grit-shadow);
 }
 
@@ -421,10 +390,6 @@ body {
 }
 
 @media (max-width: 720px) {
-    .grit-header {
-        padding: 10px 12px;
-    }
-
     .grit-banner {
         margin: 10px 12px 0;
     }

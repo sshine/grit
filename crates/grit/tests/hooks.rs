@@ -279,7 +279,7 @@ async fn fine_grained_scope_and_binding_intersect_on_ref_patterns() -> Result<()
         response.judgements[1].judgement,
         hook::Judgement::Refuse as i32
     );
-    assert!(response.judgements[1].reason.contains("binding"));
+    assert!(response.judgements[1].reason.contains("capability"));
     assert!(!response.judgements[1].reason.is_empty());
 
     Ok(())

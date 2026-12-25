@@ -904,7 +904,7 @@ fn config_file_editable(
     )
 }
 
-fn config_write_allowed(
+pub(crate) fn config_write_allowed(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,

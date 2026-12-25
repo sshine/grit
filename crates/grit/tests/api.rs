@@ -989,6 +989,10 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(homepage_html.contains("class=\"profile-layout\""));
     assert!(homepage_html.contains("data-repo-row"));
     assert!(homepage_html.contains("Repositories"));
+    assert!(!homepage_html.contains("Search repositories"));
+    assert!(!homepage_html.contains("class=\"gh-search\""));
+    assert!(!homepage_html.contains("class=\"repo-row-actions\""));
+    assert!(!homepage_html.contains(">View</a>"));
 
     let settings = get(&harness.router, "/settings", None).await?;
     assert_eq!(settings.status, StatusCode::OK);
@@ -1011,8 +1015,13 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     );
 
     let private_page = get(&harness.router, "/r/acme/secret", None).await?;
-    assert_eq!(private_page.status, StatusCode::UNAUTHORIZED);
-    assert!(private_page.text().contains("Access denied"));
+    assert_eq!(private_page.status, StatusCode::NOT_FOUND);
+    let private_html = private_page.text();
+    assert!(private_html.contains("class=\"not-found-page\""));
+    assert!(private_html.contains(">404<"));
+    assert!(private_html.contains("寻隐者不遇"));
+    assert!(!private_html.contains("Access denied"));
+    assert!(!private_html.contains("Could not find the capability"));
 
     let invalid = get(&harness.router, "/r/acme/widget", Some("bogus")).await?;
     assert_eq!(invalid.status, StatusCode::UNAUTHORIZED);

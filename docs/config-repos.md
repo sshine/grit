@@ -35,7 +35,26 @@ allow_mutations = true
 
 [display]
 hide_underscore_repos = true
+hide_unauthorized_pages = true
+
+[site]
+title = "grit"
+subtitle = "git forge"
+description = "A minimal OIDC-first Git forge built on Enroute. Sign in to see private repositories."
 ```
+
+The `[site]` values configure the header brand and the anonymous landing page
+profile (title, subtitle and description). Missing `[site]` sections in older
+root configs fall back to these defaults and are added to the root
+`config.toml` on startup. The Helm defaults Job only manages `[gitops]` and
+`display.hide_underscore_repos`; it preserves an edited `[site]` section and
+`display.hide_unauthorized_pages`.
+
+When `display.hide_unauthorized_pages` is `true` (the default), HTML pages the
+caller is not allowed to read return `404 Not found`, matching GitHub's
+approach of not revealing whether a private repository exists. Setting it to
+`false` returns the actual `401`/`403` response with a pedagogical policy
+message explaining which capability is missing.
 
 ```toml
 # org-template.toml — initial org.toml for new organisations
@@ -149,13 +168,20 @@ management rights.
 
 ## Web editor
 
-`/r/{org}/_config` and `/r/{org}/_config/config` (and the equivalent `_root`
-paths) render a Leptos client-side editor instead of the generic repository
-page. The editor loads the files and `can_edit`/`editable` flags from
+`_config` repositories use the same repository header and tabs as regular
+repositories, with an extra **Edit** tab after branches and tags. Callers who
+may modify configuration land in the Leptos client-side editor at
+`/r/{org}/_config`; callers without edit rights land in the regular repository
+view instead. `?view=repo` explicitly opens the regular repository view and
+`?view=edit` opens the editor (read-only when the caller cannot modify it).
+`/r/{org}/_config/config` continues to open the editor directly.
+
+The editor loads the files and `can_edit`/`editable` flags from
 `GET /api/v1/orgs/{org}/repos/{repo}/config` and saves through
 `PUT /api/v1/orgs/{org}/repos/{repo}/config` with `base_commit` compare-and-swap.
 It is editable when the caller may write the selected file, greyed out when
 read-only, and denied by the page's normal access check when the caller cannot
-read the repository at all. The save bar is pinned to the viewport with a count
-of unapplied changes, and leaving with unapplied changes triggers a browser
-warning. The frontend source and rebuild instructions live in `crates/grit-ui/`.
+read the repository at all. Read-only repositories show a single top banner;
+the save bar is pinned to the viewport with a count of unapplied changes, and
+leaving with unapplied changes triggers a browser warning. The frontend source
+and rebuild instructions live in `crates/grit-ui/`.

@@ -29,7 +29,8 @@ impl Policy {
             )
         {
             return Err(format!(
-                "token scope does not allow `{action}` on {}{}",
+                "Token scope does not grant the capability `{action}` for {}{}. \
+                 Maybe you need a stronger token scope.",
                 resource_name(org, repo),
                 ref_suffix(refname)
             ));
@@ -37,7 +38,8 @@ impl Policy {
 
         if !binding_allows(identity, bindings, action, refname) {
             return Err(format!(
-                "no policy binding allows `{action}` on {}{}",
+                "Could not find the capability `{action}` for {}{}. \
+                 Maybe you need a stronger role.",
                 resource_name(org, repo),
                 ref_suffix(refname)
             ));
@@ -47,7 +49,8 @@ impl Policy {
             && !delegator_binding_allows(delegator, bindings, action, refname)
         {
             return Err(format!(
-                "delegator `{}` is not allowed `{action}` on {}{}",
+                "Could not find the capability `{action}` for delegator `{}` on {}{}. \
+                 Maybe the delegator needs a stronger role.",
                 delegator.sub,
                 resource_name(org, repo),
                 ref_suffix(refname)

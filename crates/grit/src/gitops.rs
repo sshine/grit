@@ -27,6 +27,28 @@ use crate::store::{BootstrapConfig, Store, StoreError};
 const ROOT_CONFIG_MESSAGE: &str = "Apply Helm configuration defaults";
 const SYSTEM_AUTHOR: &str = "grit";
 
+fn root_config_missing_settings_fields(files: &BTreeMap<String, String>) -> bool {
+    let Some(text) = files.get(ROOT_CONFIG_FILE) else {
+        return false;
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    let missing_site = value
+        .get("site")
+        .and_then(toml::Value::as_table)
+        .is_none_or(|site| {
+            ["title", "subtitle", "description"]
+                .iter()
+                .any(|field| !site.contains_key(*field))
+        });
+    let missing_display = value
+        .get("display")
+        .and_then(toml::Value::as_table)
+        .is_none_or(|display| !display.contains_key("hide_unauthorized_pages"));
+    missing_site || missing_display
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum GitOpsError {
     #[error("storage error: {0}")]
@@ -86,6 +108,23 @@ impl GitOps {
 
     pub fn hide_underscore_repos(&self) -> Result<bool, GitOpsError> {
         Ok(self.store.setting_bool("hide_underscore_repos", true)?)
+    }
+
+    pub fn hide_unauthorized_pages(&self) -> Result<bool, GitOpsError> {
+        Ok(self.store.setting_bool("hide_unauthorized_pages", true)?)
+    }
+
+    pub fn site_settings(&self) -> Result<config_files::SiteSettings, GitOpsError> {
+        let defaults = config_files::SiteSettings::default();
+        Ok(config_files::SiteSettings {
+            title: self.store.setting_string("site_title", &defaults.title)?,
+            subtitle: self
+                .store
+                .setting_string("site_subtitle", &defaults.subtitle)?,
+            description: self
+                .store
+                .setting_string("site_description", &defaults.description)?,
+        })
     }
 
     pub async fn initialize(&self, bootstrap: Option<&BootstrapConfig>) -> Result<(), GitOpsError> {
@@ -177,6 +216,25 @@ impl GitOps {
                 .await?;
             self.apply_root_files(&initial)?;
             self.store.set_org_description(org.id, "")?;
+            return Ok(repo);
+        }
+        if root_config_missing_settings_fields(&files) {
+            let bundle = config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
+            let mut updated = files;
+            updated.insert(
+                ROOT_CONFIG_FILE.to_string(),
+                config_files::render_root_config(&bundle.config).map_err(GitOpsError::Config)?,
+            );
+            self.commit_tree(
+                &org,
+                &repo,
+                head.as_deref(),
+                &updated,
+                false,
+                "Add missing root configuration settings",
+                &system_identity(),
+            )
+            .await?;
             return Ok(repo);
         }
         self.apply_root_files(&files)?;
@@ -629,6 +687,16 @@ impl GitOps {
             "hide_underscore_repos",
             bundle.config.display.hide_underscore_repos,
         )?;
+        self.store.set_setting_bool(
+            "hide_unauthorized_pages",
+            bundle.config.display.hide_unauthorized_pages,
+        )?;
+        self.store
+            .set_setting_string("site_title", &bundle.config.site.title)?;
+        self.store
+            .set_setting_string("site_subtitle", &bundle.config.site.subtitle)?;
+        self.store
+            .set_setting_string("site_description", &bundle.config.site.description)?;
         for org in &bundle.orgs {
             self.store.ensure_org(org)?;
         }
@@ -953,7 +1021,9 @@ impl GitOps {
         text: &str,
         identity: &CommitIdentity,
     ) -> Result<(), GitOpsError> {
-        let defaults: RootConfigFile = toml::from_str(text)
+        let mut defaults: RootConfigFile = toml::from_str(text)
+            .map_err(|error| GitOpsError::Config(format!("parse defaults: {error}")))?;
+        let defaults_value: toml::Value = toml::from_str(text)
             .map_err(|error| GitOpsError::Config(format!("parse defaults: {error}")))?;
         let org = self.ensure_root_org().await?;
         let names = self
@@ -966,12 +1036,21 @@ impl GitOps {
         let repo = self.ensure_root_config(&names).await?;
         let (_, files) = self.load_files(&repo).await?;
         let current = config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
+        let hide_unauthorized_explicit = defaults_value
+            .get("display")
+            .and_then(|display| display.get("hide_unauthorized_pages"))
+            .is_some();
+        if !hide_unauthorized_explicit {
+            defaults.display.hide_unauthorized_pages =
+                current.config.display.hide_unauthorized_pages;
+        }
         let mut updated = BTreeMap::from([
             (
                 ROOT_CONFIG_FILE.to_string(),
                 config_files::render_root_config(&RootConfigFile {
                     gitops: defaults.gitops,
                     display: defaults.display,
+                    site: current.config.site,
                 })
                 .map_err(GitOpsError::Config)?,
             ),
