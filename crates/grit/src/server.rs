@@ -1915,7 +1915,7 @@ async fn apply_defaults_endpoint(
     let authority = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
+        .map(|value| value.strip_suffix(":80").unwrap_or(value).to_string())
         .unwrap_or_else(|| state.hook_authority.clone());
     let covered = hook_sig::Covered {
         method: "POST",

@@ -272,18 +272,21 @@ pub fn thumbprint(key: &VerifyingKey) -> String {
 
 /// Derive the authority and path Enroute signs from the configured hook URL.
 pub fn authority_and_path(url: &str) -> Result<(String, String), HookSigError> {
-    let without_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .ok_or(HookSigError::BadKey)?;
-    let (authority, path) = without_scheme
-        .split_once('/')
-        .map(|(authority, path)| (authority, format!("/{path}")))
-        .unwrap_or((without_scheme, "/".to_string()));
+    let parsed = url::Url::parse(url).map_err(|_| HookSigError::BadKey)?;
+    let host = parsed.host_str().ok_or(HookSigError::BadKey)?;
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let path = if parsed.path().is_empty() {
+        "/".to_string()
+    } else {
+        parsed.path().to_string()
+    };
     if authority.is_empty() || path.is_empty() {
         return Err(HookSigError::BadKey);
     }
-    Ok((authority.to_string(), path))
+    Ok((authority, path))
 }
 
 #[cfg(test)]
@@ -360,5 +363,10 @@ mod tests {
             authority_and_path("http://grit.ns.svc.cluster.local/api/enroute/hooks").expect("url");
         assert_eq!(authority, "grit.ns.svc.cluster.local");
         assert_eq!(path, "/api/enroute/hooks");
+        let (authority, path) =
+            authority_and_path("http://grit.grit.svc.cluster.local:80/internal/defaults")
+                .expect("url");
+        assert_eq!(authority, "grit.grit.svc.cluster.local");
+        assert_eq!(path, "/internal/defaults");
     }
 }
