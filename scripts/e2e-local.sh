@@ -209,6 +209,81 @@ fi
 GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
     "$GRIT" repo list --org acme --show-hidden | grep -q '"name": "_config"'
 
+echo "==> rejecting unauthenticated and read-only access to creation pages"
+new_anonymous="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${GRIT_PORT}/new")"
+[ "$new_anonymous" = "401" ] || { echo "expected 401 for anonymous /new, got $new_anonymous" >&2; exit 1; }
+org_anonymous="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${GRIT_PORT}/new/org")"
+[ "$org_anonymous" = "401" ] || { echo "expected 401 for anonymous /new/org, got $org_anonymous" >&2; exit 1; }
+new_reader="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $READ_ONLY" "http://127.0.0.1:${GRIT_PORT}/new")"
+[ "$new_reader" = "403" ] || { echo "expected 403 for read-only /new, got $new_reader" >&2; exit 1; }
+org_reader="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $READ_ONLY" "http://127.0.0.1:${GRIT_PORT}/new/org")"
+[ "$org_reader" = "403" ] || { echo "expected 403 for read-only /new/org, got $org_reader" >&2; exit 1; }
+
+echo "==> creating a repository through the /new HTML form"
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/new?org=acme" | grep -q 'Create a new repository'
+form_repo_meta="$(curl -sS -o "$DIR/form-repo-response.html" -w '%{http_code} %{redirect_url}' \
+    -H "Authorization: Bearer $TOKEN" \
+    -X POST "http://127.0.0.1:${GRIT_PORT}/new" \
+    --data-urlencode org=acme \
+    --data-urlencode name=formrepo \
+    --data-urlencode 'description=Created through the form' \
+    --data-urlencode visibility=public \
+    --data-urlencode default_branch=trunk)"
+[ "$form_repo_meta" = "302 http://127.0.0.1:${GRIT_PORT}/r/acme/formrepo" ] || {
+    echo "unexpected /new form response: $form_repo_meta" >&2
+    exit 1
+}
+form_repo_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/formrepo")"
+echo "$form_repo_json" | grep -qE '"description"[[:space:]]*:[[:space:]]*"Created through the form"'
+echo "$form_repo_json" | grep -qE '"visibility"[[:space:]]*:[[:space:]]*"public"'
+echo "$form_repo_json" | grep -qE '"default_branch"[[:space:]]*:[[:space:]]*"refs/heads/trunk"'
+mkdir -p "$DIR/formrepo-work"
+cd "$DIR/formrepo-work"
+git init -q -b trunk
+git config user.name "Alice"
+git config user.email "alice@example.com"
+printf 'created through the form\n' >README.md
+git add README.md
+git commit -qm "initial commit in form-created repository"
+git push -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/formrepo.git" trunk
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/formrepo/tree?ref=refs/heads/trunk" \
+    | grep -q 'README.md'
+
+echo "==> creating an organisation through the /new/org HTML form"
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/new/org" | grep -q 'Create a new organization'
+org_meta="$(curl -sS -o "$DIR/new-org-response.html" -w '%{http_code} %{redirect_url}' \
+    -H "Authorization: Bearer $TOKEN" \
+    -X POST "http://127.0.0.1:${GRIT_PORT}/new/org" \
+    --data-urlencode name=beta \
+    --data-urlencode 'description=Beta organisation' \
+    --data-urlencode visibility=internal \
+    --data-urlencode default_branch=develop)"
+[ "$org_meta" = "302 http://127.0.0.1:${GRIT_PORT}/r/beta/_config?view=settings" ] || {
+    echo "unexpected /new/org form response: $org_meta" >&2
+    exit 1
+}
+orgs_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs?show_hidden=true")"
+echo "$orgs_json" | grep -qE '"name"[[:space:]]*:[[:space:]]*"beta"'
+root_config_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/_root/repos/_config/config")"
+echo "$root_config_json" | grep -qE '"path"[[:space:]]*:[[:space:]]*"orgs.toml"'
+echo "$root_config_json" | grep -q 'beta'
+beta_config_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/beta/repos/_config/config")"
+echo "$beta_config_json" | grep -q 'Beta organisation'
+echo "$beta_config_json" | grep -q 'user:alice'
+echo "$beta_config_json" | grep -q 'org:manage'
+echo "$beta_config_json" | grep -q 'repo:create'
+echo "$beta_config_json" | grep -q 'refs/heads/develop'
+GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
+    "$GRIT" repo create --org beta --name first --visibility internal >/dev/null
+GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
+    "$GRIT" repo list --org beta | grep -q '"name": "first"'
+
 echo "==> pushing a config repository change and verifying it applies"
 rm -rf "$DIR/config-clone"
 git clone -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/_config.git" "$DIR/config-clone"
