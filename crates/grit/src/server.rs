@@ -19,7 +19,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, TokenVerifier};
+use crate::config_files::RootConfigFile;
 use crate::enroute::{BackendError, GitBackend, RefsView, TreeView};
+use crate::gitops::GitOps;
 use crate::hook_sig::{self, HookVerifyingKey};
 use crate::model::{
     Action, AuditEvent, BindingRecord, Identity, OrgRecord, RepoRecord, VisibilityPreset,
@@ -48,6 +50,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub verifier: Arc<dyn TokenVerifier>,
     pub backend: Arc<dyn GitBackend>,
+    pub gitops: Arc<GitOps>,
     pub hook_keys: Arc<Vec<HookVerifyingKey>>,
     pub hook_authority: String,
     pub hook_path: String,
@@ -59,6 +62,7 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<Store>,
         verifier: Arc<dyn TokenVerifier>,
@@ -67,6 +71,7 @@ impl AppState {
         hook_endpoint_url: &str,
         public_url: String,
         oidc: OidcPublicConfig,
+        defaults: RootConfigFile,
     ) -> Result<Self, String> {
         let (hook_authority, hook_path) =
             hook_sig::authority_and_path(hook_endpoint_url).map_err(|error| error.to_string())?;
@@ -75,10 +80,12 @@ impl AppState {
             oidc.client_id.clone(),
             oidc.audience.clone(),
         ));
+        let gitops = Arc::new(GitOps::new(store.clone(), backend.clone(), defaults));
         Ok(Self {
             store,
             verifier,
             backend,
+            gitops,
             hook_keys: Arc::new(hook_keys),
             hook_authority,
             hook_path,

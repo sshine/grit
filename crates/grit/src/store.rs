@@ -57,6 +57,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS orgs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS repos (
@@ -66,8 +67,13 @@ impl Store {
                 storage_key TEXT NOT NULL UNIQUE,
                 visibility_preset TEXT NOT NULL DEFAULT 'private',
                 default_branch TEXT NOT NULL DEFAULT 'refs/heads/main',
+                archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(org_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS bindings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,6 +104,44 @@ impl Store {
             );
             ",
         )?;
+        ensure_column(
+            &connection,
+            "orgs",
+            "description",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(
+            &connection,
+            "repos",
+            "archived",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    pub fn setting_bool(&self, key: &str, default: bool) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        let value: Option<String> = connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match value.as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => default,
+        })
+    }
+
+    pub fn set_setting_bool(&self, key: &str, value: bool) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, if value { "true" } else { "false" }],
+        )?;
         Ok(())
     }
 
@@ -114,14 +158,9 @@ impl Store {
             params![name],
         )?;
         let record = connection.query_row(
-            "SELECT id, name FROM orgs WHERE name = ?1",
+            "SELECT id, name, description FROM orgs WHERE name = ?1",
             params![name],
-            |row| {
-                Ok(OrgRecord {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                })
-            },
+            map_org,
         )?;
         Ok(record)
     }
@@ -130,14 +169,9 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT id, name FROM orgs WHERE name = ?1",
+                "SELECT id, name, description FROM orgs WHERE name = ?1",
                 params![name],
-                |row| {
-                    Ok(OrgRecord {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                    })
-                },
+                map_org,
             )
             .optional()
             .map_err(StoreError::from)
@@ -145,15 +179,24 @@ impl Store {
 
     pub fn list_orgs(&self) -> Result<Vec<OrgRecord>, StoreError> {
         let connection = self.lock()?;
-        let mut statement = connection.prepare("SELECT id, name FROM orgs ORDER BY name")?;
-        let rows = statement.query_map([], |row| {
-            Ok(OrgRecord {
-                id: row.get(0)?,
-                name: row.get(1)?,
-            })
-        })?;
+        let mut statement =
+            connection.prepare("SELECT id, name, description FROM orgs ORDER BY name")?;
+        let rows = statement.query_map([], map_org)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    pub fn set_org_description(
+        &self,
+        org_id: i64,
+        description: &str,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE orgs SET description = ?1 WHERE id = ?2",
+            params![description, org_id],
+        )?;
+        Ok(())
     }
 
     pub fn rename_org(&self, org_id: i64, new_name: &str) -> Result<OrgRecord, StoreError> {
@@ -178,14 +221,9 @@ impl Store {
             }
         }
         let record = connection.query_row(
-            "SELECT id, name FROM orgs WHERE id = ?1",
+            "SELECT id, name, description FROM orgs WHERE id = ?1",
             params![org_id],
-            |row| {
-                Ok(OrgRecord {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                })
-            },
+            map_org,
         )?;
         Ok(record)
     }
@@ -233,6 +271,8 @@ impl Store {
             storage_key: storage_key.to_string(),
             visibility: visibility.as_str().to_string(),
             default_branch: default_branch.to_string(),
+            hidden: name.starts_with('_'),
+            archived: false,
         };
         Ok(record)
     }
@@ -245,7 +285,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE o.name = ?1 AND r.name = ?2",
                 params![org_name, repo_name],
@@ -259,7 +299,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.storage_key = ?1",
                 params![storage_key],
@@ -273,7 +313,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.id = ?1",
                 params![repo_id],
@@ -286,7 +326,7 @@ impl Store {
     pub fn list_repos(&self, org_id: i64) -> Result<Vec<RepoRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch
+            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived
              FROM repos r JOIN orgs o ON o.id = r.org_id
              WHERE r.org_id = ?1 ORDER BY r.name",
         )?;
@@ -326,6 +366,59 @@ impl Store {
             "UPDATE repos SET default_branch = ?1 WHERE id = ?2",
             params![default_branch, repo_id],
         )?;
+        Ok(())
+    }
+
+    pub fn set_repo_archived(&self, repo_id: i64, archived: bool) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET archived = ?1 WHERE id = ?2",
+            params![i64::from(archived), repo_id],
+        )?;
+        Ok(())
+    }
+
+    /// Replace the configuration-managed bindings for an org or repository
+    /// scope. Preset bindings remain owned by the visibility preset.
+    pub fn replace_config_bindings(
+        &self,
+        org_id: i64,
+        repo_id: Option<i64>,
+        bindings: &[(String, Action, Option<String>)],
+    ) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        match repo_id {
+            Some(repo_id) => {
+                transaction.execute(
+                    "DELETE FROM bindings
+                     WHERE org_id = ?1 AND repo_id = ?2 AND origin NOT LIKE 'preset:%'",
+                    params![org_id, repo_id],
+                )?;
+            }
+            None => {
+                transaction.execute(
+                    "DELETE FROM bindings
+                     WHERE org_id = ?1 AND repo_id IS NULL AND origin NOT LIKE 'preset:%'",
+                    params![org_id],
+                )?;
+            }
+        }
+        for (subject, action, ref_pattern) in bindings {
+            if action.is_ref_scoped() {
+                // Validated by the caller.
+            } else if ref_pattern.is_some() {
+                return Err(StoreError::Invalid(format!(
+                    "action `{action}` is not ref-scoped"
+                )));
+            }
+            transaction.execute(
+                "INSERT OR IGNORE INTO bindings(org_id, repo_id, subject, action, ref_pattern, origin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'config')",
+                params![org_id, repo_id, subject, action.as_str(), ref_pattern],
+            )?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -549,16 +642,47 @@ fn apply_preset_bindings(
     Ok(())
 }
 
+fn map_org(row: &rusqlite::Row<'_>) -> Result<OrgRecord, rusqlite::Error> {
+    Ok(OrgRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+    })
+}
+
 fn map_repo(row: &rusqlite::Row<'_>) -> Result<RepoRecord, rusqlite::Error> {
+    let name: String = row.get(3)?;
     Ok(RepoRecord {
         id: row.get(0)?,
         org_id: row.get(1)?,
         org: row.get(2)?,
-        name: row.get(3)?,
+        hidden: name.starts_with('_'),
+        name,
         storage_key: row.get(4)?,
         visibility: row.get(5)?,
         default_branch: row.get(6)?,
+        archived: row.get::<_, i64>(7)? != 0,
     })
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for existing in columns {
+        if existing? == column {
+            return Ok(());
+        }
+    }
+    connection.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+        [],
+    )?;
+    Ok(())
 }
 
 fn map_binding(row: &rusqlite::Row<'_>) -> Result<BindingRecord, rusqlite::Error> {

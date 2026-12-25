@@ -291,6 +291,8 @@ mod tests {
         Identity {
             subject: subject.to_string(),
             issuer: "https://idp.example".to_string(),
+            name: None,
+            email: None,
             org: None,
             groups: Vec::new(),
             roles: Vec::new(),
@@ -324,6 +326,8 @@ mod tests {
             storage_key: "repo-1".to_string(),
             visibility: "private".to_string(),
             default_branch: "refs/heads/main".to_string(),
+            hidden: false,
+            archived: false,
         }
     }
 

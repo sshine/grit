@@ -222,6 +222,10 @@ pub struct Delegator {
 pub struct Identity {
     pub subject: String,
     pub issuer: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
     pub org: Option<String>,
     pub groups: Vec<String>,
     pub roles: Vec<String>,
@@ -238,6 +242,8 @@ impl Identity {
         Self {
             subject: "anonymous".to_string(),
             issuer: "anonymous".to_string(),
+            name: None,
+            email: None,
             org: None,
             groups: Vec::new(),
             roles: Vec::new(),
@@ -257,6 +263,30 @@ impl Identity {
             &self.subject
         }
     }
+
+    pub fn commit_identity(&self) -> crate::enroute::CommitIdentity {
+        let name = self
+            .name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| self.subject.clone());
+        let email = self
+            .email
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| format!("{}@oidc.invalid", self.subject));
+        crate::enroute::CommitIdentity {
+            name: sanitize_commit_field(&name),
+            email: sanitize_commit_field(&email),
+        }
+    }
+}
+
+fn sanitize_commit_field(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !matches!(character, '<' | '>' | '\n' | '\r' | '\0'))
+        .collect()
 }
 
 /// An organisation registry record.
@@ -266,6 +296,9 @@ pub struct OrgRecord {
     pub id: i64,
     /// Organisation name used in API paths.
     pub name: String,
+    /// Description projected from `_config/org.toml`.
+    #[serde(default)]
+    pub description: String,
 }
 
 /// A repository registry record.
@@ -286,6 +319,13 @@ pub struct RepoRecord {
     pub visibility: String,
     /// Full default branch ref, such as `refs/heads/main`.
     pub default_branch: String,
+    /// Whether the repository is hidden from default listings because its name
+    /// starts with an underscore.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Whether the repository is archived.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 impl RepoRecord {

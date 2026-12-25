@@ -257,6 +257,8 @@ impl OidcVerifier {
         Ok(Identity {
             subject: claims.sub,
             issuer: claims.iss,
+            name: claims.name,
+            email: claims.email,
             org,
             groups,
             roles,
@@ -354,6 +356,10 @@ struct Claims {
     iss: String,
     #[allow(dead_code)]
     exp: usize,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
     #[serde(default)]
     jti: Option<String>,
     #[serde(default)]

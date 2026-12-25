@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::auth::OidcVerifier;
+use crate::config_files::RootConfigFile;
 use crate::enroute::EnrouteBackend;
 use crate::hook_sig::load_hook_keys;
 use crate::server::{AppState, OidcPublicConfig};
@@ -23,6 +24,7 @@ pub struct ServerConfig {
     pub oidc_groups_claim: String,
     pub enroute_url: String,
     pub bootstrap: Option<PathBuf>,
+    pub defaults: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -37,15 +39,20 @@ impl ServerConfig {
         Ok(Some(config))
     }
 
+    pub fn defaults_config(&self) -> Result<RootConfigFile, String> {
+        let Some(path) = &self.defaults else {
+            return Ok(RootConfigFile::default());
+        };
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("read Helm defaults {}: {error}", path.display()))?;
+        toml::from_str(&text)
+            .map_err(|error| format!("parse Helm defaults {}: {error}", path.display()))
+    }
+
     pub fn build_state(&self) -> Result<AppState, String> {
         let store = Arc::new(
             Store::open(&self.database).map_err(|error| format!("open database: {error}"))?,
         );
-        if let Some(bootstrap) = self.bootstrap_config()? {
-            store
-                .apply_bootstrap(&bootstrap)
-                .map_err(|error| format!("apply bootstrap policy: {error}"))?;
-        }
         let hook_keys = load_hook_keys(&self.hook_signing_keys)
             .map_err(|error| format!("load hook verifying keys: {error}"))?;
         let verifier = Arc::new(OidcVerifier::new(
@@ -71,6 +78,7 @@ impl ServerConfig {
                 client_id: self.oidc_client_id.clone(),
                 audience: self.oidc_audience.clone(),
             },
+            self.defaults_config()?,
         )
     }
 }

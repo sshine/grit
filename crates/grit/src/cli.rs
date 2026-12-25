@@ -102,6 +102,8 @@ struct ServeArgs {
     enroute_url: String,
     #[arg(long, env = "GRIT_BOOTSTRAP")]
     bootstrap: Option<PathBuf>,
+    #[arg(long, env = "GRIT_DEFAULTS")]
+    defaults: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -133,6 +135,7 @@ impl ServeArgs {
             oidc_groups_claim: self.oidc_groups_claim,
             enroute_url: self.enroute_url,
             bootstrap: self.bootstrap,
+            defaults: self.defaults,
         })
     }
 }
@@ -388,9 +391,17 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     init_tracing();
     let config = args.into_config()?;
     let bind = config.bind;
+    let bootstrap = config
+        .bootstrap_config()
+        .map_err(|error| anyhow!(error))?;
     let state = config
         .build_state()
         .map_err(|error| anyhow!("build server state: {error}"))?;
+    state
+        .gitops
+        .initialize(bootstrap.as_ref())
+        .await
+        .map_err(|error| anyhow!("initialize configuration repositories: {error}"))?;
     let listener = TokioTcpListener::bind(bind)
         .await
         .with_context(|| format!("bind {bind}"))?;

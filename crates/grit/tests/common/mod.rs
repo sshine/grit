@@ -159,6 +159,8 @@ pub fn identity(subject: &str, scopes: &[&str]) -> Identity {
     Identity {
         subject: subject.to_string(),
         issuer: TEST_ISSUER.to_string(),
+        name: None,
+        email: None,
         org: Some("acme".to_string()),
         groups: Vec::new(),
         roles: Vec::new(),
@@ -867,6 +869,7 @@ impl Harness {
                 client_id: "grit-cli".to_string(),
                 audience: "grit".to_string(),
             },
+            grit::config_files::RootConfigFile::default(),
         )
         .map_err(|error| anyhow!(error))?;
         let router = state.clone().router();

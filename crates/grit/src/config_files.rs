@@ -588,7 +588,7 @@ visibility = "private"
         assert_eq!(config.visibility, VisibilityPreset::Private);
         assert!(config.hidden);
         let base = resolved.repos.get("base").expect("base");
-        assert!(base.hidden.not());
+        assert!(!base.hidden);
         assert_eq!(base.default_branch, "refs/heads/main");
     }
 
@@ -659,15 +659,5 @@ visibility = "private"
             parsed.repo_defaults.repo.visibility.as_deref(),
             Some("internal")
         );
-    }
-}
-
-trait BoolExt {
-    fn not(self) -> bool;
-}
-
-impl BoolExt for bool {
-    fn not(self) -> bool {
-        !self
     }
 }
