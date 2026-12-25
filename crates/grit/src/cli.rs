@@ -425,11 +425,30 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let state = config
         .build_state()
         .map_err(|error| anyhow!("build server state: {error}"))?;
-    state
-        .gitops
-        .initialize(bootstrap.as_ref())
-        .await
-        .map_err(|error| anyhow!("initialize configuration repositories: {error}"))?;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match state.gitops.initialize(bootstrap.as_ref()).await {
+            Ok(()) => break,
+            Err(error)
+                if attempt < 60
+                    && matches!(
+                        &error,
+                        crate::gitops::GitOpsError::Backend(
+                            crate::enroute::BackendError::Rpc(message)
+                        ) if message.contains("Unavailable")
+                            || message.contains("transport")
+                            || message.contains("connect")
+                    ) =>
+            {
+                tracing::debug!(%error, attempt, "waiting for Enroute before initialising config repositories");
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(error) => {
+                return Err(anyhow!("initialize configuration repositories: {error}"));
+            }
+        }
+    }
     let listener = TokioTcpListener::bind(bind)
         .await
         .with_context(|| format!("bind {bind}"))?;

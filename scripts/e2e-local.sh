@@ -200,4 +200,40 @@ printf 'protocol=http\nhost=127.0.0.1:%s\n\n' "$GIT_PORT" \
 printf 'protocol=http\nhost=127.0.0.1:%s\n\n' "$GIT_PORT" \
     | GRIT_TOKEN_STORE="$DIR/no-session.json" "$GRIT" git-credential get 2>/dev/null | grep -q '^quit=1$'
 
+echo "==> checking hidden _config repository visibility through the CLI"
+if GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
+    "$GRIT" repo list --org acme | grep -q '"name": "_config"'; then
+    echo "hidden _config repo appeared in default listing" >&2
+    exit 1
+fi
+GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
+    "$GRIT" repo list --org acme --show-hidden | grep -q '"name": "_config"'
+
+echo "==> pushing a config repository change and verifying it applies"
+rm -rf "$DIR/config-clone"
+git clone -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/_config.git" "$DIR/config-clone"
+[ -f "$DIR/config-clone/repos/widget.toml" ]
+sed -i 's/visibility = "private"/visibility = "public"/' "$DIR/config-clone/repos/widget.toml"
+cd "$DIR/config-clone"
+git config user.name "Alice"
+git config user.email "alice@example.com"
+git add repos/widget.toml
+git commit -qm "Make widget public via config push"
+git push -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/_config.git" main
+GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
+    "$GRIT" repo show --org acme --name widget | grep -q '"visibility": "public"'
+
+echo "==> applying signed Helm defaults"
+cat >"$DIR/defaults.toml" <<'TOML'
+[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = false
+TOML
+"$GRIT" config apply-defaults --server "http://127.0.0.1:${GRIT_PORT}" \
+    --key "$DIR/hook-private.pem" --file "$DIR/defaults.toml"
+GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
+    "$GRIT" repo list --org acme | grep -q '"name": "_config"'
+
 echo "local end-to-end check passed"
