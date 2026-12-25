@@ -897,6 +897,38 @@ button.copy-button:hover {
   margin-bottom: 12px;
 }
 
+.repo-header-controls {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.clone-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clone-inline input {
+  width: 280px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-muted);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.repo-header-controls .copy-button {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
 .repo-title {
   display: inline-flex;
   align-items: center;
@@ -966,6 +998,24 @@ button.copy-button:hover {
   align-items: center;
   gap: 8px;
   margin: 16px 0;
+}
+
+@media (max-width: 760px) {
+  .repo-header-controls {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .clone-inline {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .clone-inline input {
+    width: auto;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
 }
 
 .repo-toolbar .spacer {

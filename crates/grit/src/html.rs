@@ -643,9 +643,8 @@ pub async fn repo_page(
         &commits,
     );
     let body = format!(
-        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&org, &repo, &target, &visible_refs, "code"),
-        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, "", false),
+        "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(&state, &org, &repo, &target, &visible_refs, "code", ""),
         main,
         sidebar
     );
@@ -847,9 +846,8 @@ pub async fn commits_page(
         &view.commits,
     );
     let body = format!(
-        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&org, &repo, &target, &visible_refs, "commits"),
-        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, "", true),
+        "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(&state, &org, &repo, &target, &visible_refs, "commits", ""),
         main,
         sidebar
     );
@@ -1006,11 +1004,13 @@ async fn refs_overview_page(
     } else {
         "Tags"
     };
+    let singular = if kind == "branches" { "Branch" } else { "Tag" };
+    let count_heading = ref_count_name(singular, heading, filtered.len());
     let main = format!(
         "<div class=\"file-box\"><div class=\"file-list-header\"><strong>{} {}</strong><span class=\"commit-summary\"></span><span class=\"commit-meta\"><span>{}</span></span></div>{}</div>",
         filtered.len(),
-        heading,
-        heading.to_lowercase(),
+        count_heading,
+        count_heading.to_lowercase(),
         rows
     );
     let sidebar = repo_sidebar_html(
@@ -1023,9 +1023,8 @@ async fn refs_overview_page(
         &commits,
     );
     let body = format!(
-        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&org, &repo, &target, &visible_refs, "branches"),
-        repo_toolbar_html(state, &org, &repo, &target, &visible_refs, "", false),
+        "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(state, &org, &repo, &target, &visible_refs, kind, ""),
         main,
         sidebar
     );
@@ -1033,7 +1032,7 @@ async fn refs_overview_page(
     html_response(
         StatusCode::OK,
         &document_page(
-            &format!("{} · {}/{}", heading, org.name, repo.name),
+            &format!("{} · {}/{}", count_heading, org.name, repo.name),
             &identity,
             Some(&context),
             &body,
@@ -1250,9 +1249,8 @@ pub async fn commit_page(
         std::slice::from_ref(&commit),
     );
     let body = format!(
-        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&org, &repo, &target, &visible_refs, "commits"),
-        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, "", true),
+        "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(&state, &org, &repo, &target, &visible_refs, "commits", ""),
         main,
         sidebar
     );
@@ -1694,6 +1692,14 @@ fn ref_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, path: &str) -> S
     url
 }
 
+fn ref_count_name(single: &str, plural: &str, count: usize) -> String {
+    if count == 1 {
+        single.to_string()
+    } else {
+        plural.to_string()
+    }
+}
+
 fn branches_page_url(org: &OrgRecord, repo: &RepoRecord) -> String {
     format!(
         "/r/{}/{}/branches",
@@ -1723,16 +1729,36 @@ fn commits_page_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, page: u
     url
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repo_header_html(
+    state: &AppState,
     org: &OrgRecord,
     repo: &RepoRecord,
     target: &RevisionTarget,
     visible_refs: &[RefView],
     active: &str,
+    path: &str,
 ) -> String {
     let root_url = repo_path_url(org, repo, target, None);
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
     let branches_url = branches_page_url(org, repo);
+    let tags_url = tags_page_url(org, repo);
+    let clone_url = format!(
+        "{}/{}/{}.git",
+        state.public_url.trim_end_matches('/'),
+        org.name,
+        repo.name
+    );
+    let branch_count = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with("refs/heads/"))
+        .count();
+    let tag_count = visible_refs
+        .iter()
+        .filter(|reference| reference.name.starts_with("refs/tags/"))
+        .count();
+    let branch_label = ref_count_name("Branch", "Branches", branch_count);
+    let tag_label = ref_count_name("Tag", "Tags", tag_count);
     let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
     if repo.hidden {
         badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
@@ -1743,22 +1769,46 @@ fn repo_header_html(
     let code_active = if active == "code" { " active" } else { "" };
     let commits_active = if active == "commits" { " active" } else { "" };
     let branches_active = if active == "branches" { " active" } else { "" };
-    let branch_count = visible_refs
-        .iter()
-        .filter(|reference| reference.name.starts_with("refs/heads/"))
-        .count();
+    let tags_active = if active == "tags" { " active" } else { "" };
+    let mut ref_links = String::new();
+    for reference in visible_refs.iter().take(30) {
+        let url = if active == "commits" {
+            commits_page_url(org, repo, &reference.name, 1)
+        } else if active == "code" || active == "branches" || active == "tags" {
+            ref_url(org, repo, &reference.name, path)
+        } else {
+            ref_url(org, repo, &reference.name, "")
+        };
+        ref_links.push_str(&format!(
+            "<a href=\"{}\"><code>{}</code></a>",
+            escape(&url),
+            escape(&reference.name)
+        ));
+    }
     format!(
         "<header class=\"repo-header\">\
-         <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div></div>\
+         <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div>\
+         <div class=\"repo-header-controls\">\
+         <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
+         <div class=\"dropdown-menu right\"><h3>Switch ref</h3>{}</div></details>\
+         <div class=\"clone-inline\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\">\
+         <button type=\"button\" class=\"btn btn-primary copy-button\" data-copy=\"#clone-url\">{} Copy</button></div>\
+         </div></div>\
          <nav class=\"repo-tabs\" aria-label=\"Repository\">\
          <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Branches <span class=\"counter\">{}</span></a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
          </nav></header>",
         icon("repo"),
         escape(&root_url),
         escape(&repo.name),
         badges,
+        icon("branch"),
+        escape(&ref_label(target.spec())),
+        ref_links,
+        escape(&clone_url),
+        icon("copy"),
         code_active,
         escape(&root_url),
         icon("code"),
@@ -1768,77 +1818,13 @@ fn repo_header_html(
         branches_active,
         escape(&branches_url),
         icon("branch"),
-        branch_count
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn repo_toolbar_html(
-    state: &AppState,
-    org: &OrgRecord,
-    repo: &RepoRecord,
-    target: &RevisionTarget,
-    visible_refs: &[RefView],
-    path: &str,
-    commits_page: bool,
-) -> String {
-    let branch_count = visible_refs
-        .iter()
-        .filter(|reference| reference.name.starts_with("refs/heads/"))
-        .count();
-    let tag_count = visible_refs
-        .iter()
-        .filter(|reference| reference.name.starts_with("refs/tags/"))
-        .count();
-    let clone_url = format!(
-        "{}/{}/{}.git",
-        state.public_url.trim_end_matches('/'),
-        org.name,
-        repo.name
-    );
-    let mut ref_links = String::new();
-    for reference in visible_refs.iter().take(30) {
-        let url = if commits_page {
-            commits_page_url(org, repo, &reference.name, 1)
-        } else {
-            ref_url(org, repo, &reference.name, path)
-        };
-        ref_links.push_str(&format!(
-            "<a href=\"{}\"><code>{}</code></a>",
-            escape(&url),
-            escape(&reference.name)
-        ));
-    }
-    let file_filter = if commits_page {
-        ""
-    } else {
-        "<label class=\"file-filter\"><input type=\"search\" placeholder=\"Go to file\" aria-label=\"Go to file\" data-file-filter></label>"
-    };
-    format!(
-        "<div class=\"repo-toolbar\">\
-         <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
-         <div class=\"dropdown-menu\"><h3>Switch branches and tags</h3>{}</div></details>\
-         <a class=\"toolbar-meta\" href=\"{}\">{} <strong>{}</strong> Branches</a>\
-         <a class=\"toolbar-meta\" href=\"{}\">{} <strong>{}</strong> Tags</a>\
-         <span class=\"spacer\"></span>{}\
-         <details class=\"dropdown\"><summary class=\"btn btn-primary\">{} Code</summary>\
-         <div class=\"dropdown-menu right\"><h3>Clone HTTPS</h3>\
-         <div class=\"clone-row\"><input id=\"clone-url\" type=\"text\" readonly value=\"{}\">\
-         <button type=\"button\" class=\"copy-button\" data-copy=\"#clone-url\">{} Copy</button></div></div></details>\
-         </div>",
-        icon("branch"),
-        escape(&ref_label(target.spec())),
-        ref_links,
-        escape(&branches_page_url(org, repo)),
-        icon("branch"),
+        branch_label,
         branch_count,
-        escape(&tags_page_url(org, repo)),
+        tags_active,
+        escape(&tags_url),
         icon("tag"),
-        tag_count,
-        file_filter,
-        icon("code"),
-        escape(&clone_url),
-        icon("copy")
+        tag_label,
+        tag_count
     )
 }
 
@@ -1986,7 +1972,7 @@ fn repo_sidebar_html(
     org: &OrgRecord,
     repo: &RepoRecord,
     _target: &RevisionTarget,
-    visible_refs: &[RefView],
+    _visible_refs: &[RefView],
     commits: &[CommitView],
 ) -> String {
     let description = if !repo.description.trim().is_empty() {
@@ -2038,26 +2024,6 @@ fn repo_sidebar_html(
             list
         ));
     }
-    let branch_count = visible_refs
-        .iter()
-        .filter(|reference| reference.name.starts_with("refs/heads/"))
-        .count();
-    let tag_count = visible_refs
-        .iter()
-        .filter(|reference| reference.name.starts_with("refs/tags/"))
-        .count();
-    output.push_str(&format!(
-        "<section class=\"sidebar-card\" id=\"branches-and-tags\"><h2>Branches and tags</h2><ul class=\"branch-list\">\
-         <li><a class=\"branch-link\" href=\"{}\">{} <span>Branches</span><span class=\"counter\">{}</span></a></li>\
-         <li><a class=\"branch-link\" href=\"{}\">{} <span>Tags</span><span class=\"counter\">{}</span></a></li>\
-         </ul></section>",
-        escape(&branches_page_url(org, repo)),
-        icon("branch"),
-        branch_count,
-        escape(&tags_page_url(org, repo)),
-        icon("tag"),
-        tag_count
-    ));
     output.push_str(&command_section(state, identity, org, repo));
     output
 }
@@ -2096,9 +2062,8 @@ async fn render_path(
             let sidebar =
                 repo_sidebar_html(state, identity, org, repo, target, &visible_refs, &commits);
             let body = format!(
-                "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-                repo_header_html(org, repo, target, &visible_refs, "code"),
-                repo_toolbar_html(state, org, repo, target, &visible_refs, path, false),
+                "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+                repo_header_html(state, org, repo, target, &visible_refs, "code", path),
                 main,
                 sidebar
             );
@@ -2235,9 +2200,8 @@ async fn render_blob(
                 }
             };
             let body = format!(
-                "{}{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\"><button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
-                repo_header_html(org, repo, target, &visible_refs, "code"),
-                repo_toolbar_html(state, org, repo, target, &visible_refs, path, false),
+                "{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\"><button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
+                repo_header_html(state, org, repo, target, &visible_refs, "code", path),
                 breadcrumb_html(org, repo, target, path, false),
                 icon("file"),
                 escape(filename),
@@ -2364,10 +2328,12 @@ fn avatar_name_html(name: &str, class: &str) -> String {
     )
 }
 
+// Repository, branch and tag icons are from Font Awesome Free 6.7.2
+// (https://fontawesome.com, icons CC BY 4.0).
 fn icon(name: &str) -> &'static str {
     match name {
         "repo" => {
-            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5v-1.5h1.75V2H4.5a1 1 0 0 0-1 1v10.5c0 .28.22.5.5.5H7V15.5H4A2.5 2.5 0 0 1 1.5 13V3.5A1 1 0 0 1 2 2.5Z\"/><path d=\"M8 8h5v1.5H8z\"/></svg>"
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 448 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M0 96C0 43 43 0 96 0l96 0 0 190.7c0 13.4 15.5 20.9 26 12.5L272 160l54 43.2c10.5 8.4 26 .9 26-12.5L352 0l32 0 32 0c17.7 0 32 14.3 32 32l0 320c0 17.7-14.3 32-32 32l0 64c17.7 0 32 14.3 32 32s-14.3 32-32 32l-32 0L96 512c-53 0-96-43-96-96L0 96zM64 416c0 17.7 14.3 32 32 32l256 0 0-64L96 384c-17.7 0-32 14.3-32 32z\"/></svg>"
         }
         "folder" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M1.75 3A1.75 1.75 0 0 1 3.5 1.25h2.19c.46 0 .9.18 1.24.5l.8.75h4.77A1.75 1.75 0 0 1 14.25 4.25v7.5a1.75 1.75 0 0 1-1.75 1.75h-9A1.75 1.75 0 0 1 1.75 11.75V3z\"/></svg>"
@@ -2379,10 +2345,10 @@ fn icon(name: &str) -> &'static str {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M4.72 3.22a.75.75 0 0 1 1.06 1.06L2.06 8l3.72 3.72a.75.75 0 1 1-1.06 1.06L.47 8.53a.75.75 0 0 1 0-1.06l4.25-4.25Zm6.56 0a.75.75 0 1 0-1.06 1.06L13.94 8l-3.72 3.72a.75.75 0 1 0 1.06 1.06l4.25-4.25a.75.75 0 0 0 0-1.06l-4.25-4.25Z\"/></svg>"
         }
         "branch" => {
-            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M4.75 2.5a1.25 1.25 0 1 0-2.5 0 1.25 1.25 0 0 0 2.5 0Zm0 1.62v7.76a1.25 1.25 0 1 1-1.5 0V4.12a3.25 3.25 0 0 1 3.25 3.25v3.13a2.25 2.25 0 0 0 2.25 2.25 1.25 1.25 0 1 1 0 1.5 3.75 3.75 0 0 1-3.75-3.75V7.38A3.24 3.24 0 0 1 4.75 4.12ZM12.75 12.38a1.25 1.25 0 1 0-2.5 0 1.25 1.25 0 0 0 2.5 0Z\"/></svg>"
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 448 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M439.55 236.05L244 40.45a28.87 28.87 0 0 0-40.81 0l-40.66 40.63 51.52 51.52c27.06-9.14 52.68 16.77 43.39 43.68l49.66 49.66c34.23-11.8 61.18 31 35.47 56.69-26.49 26.49-70.21-2.87-56-37.34L240.22 199v121.85c25.3 12.54 22.26 41.85 9.08 55a34.34 34.34 0 0 1-48.55 0c-17.57-17.6-11.07-46.91 11.25-56v-123c-20.8-8.51-24.6-30.74-18.64-45L142.57 101 8.45 235.14a28.86 28.86 0 0 0 0 40.81l195.61 195.6a28.86 28.86 0 0 0 40.8 0l194.69-194.69a28.86 28.86 0 0 0 0-40.81z\"/></svg>"
         }
         "tag" => {
-            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M1 7.775V2.75C1 1.784 1.784 1 2.75 1h5.025c.464 0 .91.184 1.238.513l6.25 6.25a1.75 1.75 0 0 1 0 2.474l-5.026 5.026a1.75 1.75 0 0 1-2.474 0l-6.25-6.25A1.75 1.75 0 0 1 1 7.775Zm4 0a1.25 1.25 0 1 0 0-2.5 1.25 1.25 0 0 0 0 2.5Z\"/></svg>"
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 448 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M0 80L0 229.5c0 17 6.7 33.3 18.7 45.3l176 176c25 25 65.5 25 90.5 0L418.7 317.3c25-25 25-65.5 0-90.5l-176-176c-12-12-28.3-18.7-45.3-18.7L48 32C21.5 32 0 53.5 0 80zm112 32a32 32 0 1 1 0 64 32 32 0 1 1 0-64z\"/></svg>"
         }
         "eye" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M8 2c3.1 0 5.7 2.1 7 4.8.2.5.2 1.1 0 1.6C13.7 11.1 11.1 13.2 8 13.2S2.3 11.1 1 8.4a1.8 1.8 0 0 1 0-1.6C2.3 4.1 4.9 2 8 2Zm0 1.5C5.6 3.5 3.4 5 2.3 7.5c0 .2 0 .4.1.5C3.5 10.5 5.6 12 8 12s4.5-1.5 5.6-4c.1-.1.1-.3.1-.5C12.6 5 10.4 3.5 8 3.5Zm0 1.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z\"/></svg>"
@@ -2440,5 +2406,15 @@ mod tests {
         assert_eq!(relative_time(Some(now - 7200)), "2 hours ago");
         assert_eq!(relative_time(Some(now - 86_400)), "1 day ago");
         assert_eq!(relative_time(Some(now - 7 * 86_400)), "1 week ago");
+    }
+
+    #[test]
+    fn ref_count_labels_are_singular_when_one() {
+        assert_eq!(ref_count_name("Branch", "Branches", 0), "Branches");
+        assert_eq!(ref_count_name("Branch", "Branches", 1), "Branch");
+        assert_eq!(ref_count_name("Branch", "Branches", 2), "Branches");
+        assert_eq!(ref_count_name("Tag", "Tags", 0), "Tags");
+        assert_eq!(ref_count_name("Tag", "Tags", 1), "Tag");
+        assert_eq!(ref_count_name("Tag", "Tags", 2), "Tags");
     }
 }

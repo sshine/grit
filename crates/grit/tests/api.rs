@@ -1123,7 +1123,9 @@ async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<
     let directory_html = directory.text();
     assert!(directory_html.contains("class=\"breadcrumb\""));
     assert!(directory_html.contains("class=\"file-row\""));
-    assert!(directory_html.contains("class=\"repo-toolbar\""));
+    assert!(directory_html.contains("class=\"repo-header-controls\""));
+    assert!(directory_html.contains("class=\"clone-inline\""));
+    assert!(!directory_html.contains("Go to file"));
     assert!(
         directory_html
             .contains("href=\"/r/acme/widget?ref=refs/heads/main&amp;path=scripts/deploy.sh\"")
@@ -1181,6 +1183,12 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert!(repo_html.contains("class=\"commit-count\""));
     assert!(repo_html.contains("href=\"/r/acme/widget/branches\""));
     assert!(repo_html.contains("href=\"/r/acme/widget/tags\""));
+    assert!(repo_html.contains("Branches <span class=\"counter\">2</span>"));
+    assert!(repo_html.contains("Tag <span class=\"counter\">1</span>"));
+    assert!(repo_html.contains("class=\"clone-inline\""));
+    assert!(repo_html.contains("aria-label=\"Clone URL\""));
+    assert!(!repo_html.contains("Go to file"));
+    assert!(!repo_html.contains("Branches and tags"));
     assert!(!repo_html.contains("1 1 Branches"));
     assert!(!repo_html.contains("0 0 Tags"));
     assert!(repo_html.contains("class=\"gh-logo-img\""));
@@ -1197,7 +1205,7 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     let tags = get(&harness.router, "/r/acme/widget/tags", None).await?;
     assert_eq!(tags.status, StatusCode::OK);
     let tags_html = tags.text();
-    assert!(tags_html.contains("Tags"));
+    assert!(tags_html.contains("1 Tag"));
     assert!(tags_html.contains("data-name=\"v1.0.0\""));
     assert!(!tags_html.contains("data-name=\"feature/login\""));
 
