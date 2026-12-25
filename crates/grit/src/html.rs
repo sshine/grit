@@ -25,6 +25,7 @@ static UI_WASM: &[u8] = include_bytes!("../assets/app_bg.wasm");
 static UI_CSS: &[u8] = include_bytes!("../assets/editor.css");
 static SITE_CSS: &[u8] = include_bytes!("../assets/site.css");
 static SITE_JS: &[u8] = include_bytes!("../assets/site.js");
+static FONT_MONO: &[u8] = include_bytes!("../assets/ComicShannsMono-Regular.ttf");
 static LOGO_16: &[u8] = include_bytes!("../assets/logo-16.png");
 static LOGO_32: &[u8] = include_bytes!("../assets/logo-32.png");
 static LOGO_64: &[u8] = include_bytes!("../assets/logo-64.png");
@@ -51,6 +52,10 @@ pub async fn ui_site_css() -> Response {
 
 pub async fn ui_site_js() -> Response {
     static_response("application/javascript; charset=utf-8", SITE_JS)
+}
+
+pub async fn ui_font() -> Response {
+    static_response("font/ttf", FONT_MONO)
 }
 
 pub async fn ui_logo(Path(name): Path<String>) -> Response {
@@ -269,7 +274,7 @@ pub async fn landing(
         rows.push_str(&format!(
             "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
              <div class=\"repo-row-main\">\
-             <h2 class=\"repo-row-title\"><a href=\"/r/{}/{}\">{}/{}</a>{}</h2>\
+             <h2 class=\"repo-row-title\"><a href=\"/orgs/{}\">{}</a><span class=\"repo-title-sep\">/</span><a href=\"/r/{}/{}\">{}</a>{}</h2>\
              <p class=\"repo-row-desc\">{}</p>\
              <div class=\"repo-row-meta\">\
              <span class=\"repo-meta-item\"><span class=\"dot\"></span>{}</span>\
@@ -279,9 +284,10 @@ pub async fn landing(
             escape(&org.name),
             escape(&repo.name),
             escape(description),
+            escape_url(&org.name),
             escape(&org.name),
-            escape(&repo.name),
-            escape(&org.name),
+            escape_url(&org.name),
+            escape_url(&repo.name),
             escape(&repo.name),
             badges,
             description_html,
@@ -341,6 +347,213 @@ pub async fn landing(
     )
 }
 
+pub async fn org_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org_name): Path<String>,
+    Query(query): Query<LandingQuery>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    let show_hidden = query
+        .show_hidden
+        .or(query.show_hidden_dash)
+        .unwrap_or(false);
+    let hide_underscores = state.gitops.hide_underscore_repos().unwrap_or(true);
+    let can_read_org = matches!(
+        evaluate_access(&state, &identity, &org, None, Action::OrgRead, None),
+        Ok(())
+    );
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_lowercase();
+    let repos = match state.store.list_repos(org.id) {
+        Ok(repos) => repos,
+        Err(error) => {
+            return html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &page(
+                    &state,
+                    "Server error",
+                    Some(&identity),
+                    &format!("<p>{}</p>", escape(&error.to_string())),
+                ),
+            );
+        }
+    };
+    let mut repositories = Vec::new();
+    for repo in repos {
+        if repo.hidden && hide_underscores && !show_hidden {
+            continue;
+        }
+        if evaluate_access(
+            &state,
+            &identity,
+            &org,
+            Some(&repo),
+            Action::ContentsRead,
+            None,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let description = if !repo.description.trim().is_empty() {
+            repo.description.trim().to_string()
+        } else {
+            org.description.trim().to_string()
+        };
+        if !search.is_empty() {
+            let haystack = format!(
+                "{}/{} {} {}",
+                org.name, repo.name, description, repo.default_branch
+            )
+            .to_lowercase();
+            if !haystack.contains(&search) {
+                continue;
+            }
+        }
+        repositories.push((repo, description));
+    }
+    if !can_read_org && repositories.is_empty() {
+        return not_found_response(&state, &identity);
+    }
+    let total = repositories.len();
+    let org_path = format!("/orgs/{}", escape_url(&org.name));
+    let hidden_toggle = if show_hidden {
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">Hide hidden repositories</a>",
+            escape(&org_path)
+        )
+    } else {
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}?show_hidden=true\">Show hidden repositories</a>",
+            escape(&org_path)
+        )
+    };
+    let mut rows = String::new();
+    for (repo, description) in &repositories {
+        let description_html = if description.is_empty() {
+            "No description provided.".to_string()
+        } else {
+            escape(description)
+        };
+        let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
+        if repo.hidden {
+            badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
+        }
+        if repo.archived {
+            badges.push_str("<span class=\"badge\">Archived</span>");
+        }
+        rows.push_str(&format!(
+            "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
+             <div class=\"repo-row-main\">\
+             <h2 class=\"repo-row-title\"><a href=\"/r/{}/{}\">{}</a>{}</h2>\
+             <p class=\"repo-row-desc\">{}</p>\
+             <div class=\"repo-row-meta\">\
+             <span class=\"repo-meta-item\"><span class=\"dot\"></span>{}</span>\
+             <span class=\"repo-meta-item\">{}<code>{}</code></span>\
+             </div></div>\
+             </article>",
+            escape(&org.name),
+            escape(&repo.name),
+            escape(description),
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            escape(&repo.name),
+            badges,
+            description_html,
+            escape(&repo.visibility),
+            icon("branch"),
+            escape(&repo.default_branch)
+        ));
+    }
+    let list_html = if rows.is_empty() {
+        "<div class=\"empty-state\">No repositories to show.</div>".to_string()
+    } else {
+        format!(
+            "<div class=\"repo-list\">{}<div class=\"empty-state\" data-repo-empty style=\"display:none\">No repositories match this search.</div></div>",
+            rows
+        )
+    };
+    let org_description = if org.description.trim().is_empty() {
+        "No description provided.".to_string()
+    } else {
+        escape(org.description.trim())
+    };
+    let settings_tab = if config_settings_editable(&state, &identity, &org).unwrap_or(false) {
+        format!(
+            "<a class=\"profile-tab\" href=\"/r/{}/{}?view=settings\">Settings</a>",
+            escape_url(&org.name),
+            CONFIG_REPO
+        )
+    } else {
+        String::new()
+    };
+    let org_avatar = format!(
+        "<span class=\"gh-avatar gh-avatar-xl\" aria-hidden=\"true\">{}</span>",
+        escape(&initial_from_name(&org.name))
+    );
+    let body = format!(
+        "<div class=\"profile-layout\">\
+         <aside class=\"profile-sidebar\">\
+         {}\
+         <h1 class=\"profile-name\">{}</h1>\
+         <div class=\"profile-handle\">organisation</div>\
+         <p class=\"profile-bio\">{}</p>\
+         </aside>\
+         <div class=\"profile-main\">\
+         <div class=\"profile-tabs-row\">\
+         <nav class=\"profile-tabs\" aria-label=\"Organisation\">\
+         <a class=\"profile-tab active\" href=\"{}\">Repositories <span class=\"counter\">{}</span></a>\
+         {}\
+         </nav></div>\
+         <div class=\"repo-list-toolbar\">\
+         <input type=\"search\" data-repo-filter placeholder=\"Find a repository...\" aria-label=\"Find a repository\" value=\"{}\">\
+         {}</div>\
+         {}\
+         </div></div>",
+        org_avatar,
+        escape(&org.name),
+        org_description,
+        escape(&org_path),
+        total,
+        settings_tab,
+        escape(query.q.as_deref().unwrap_or_default()),
+        hidden_toggle,
+        list_html
+    );
+    let site = site_settings(&state);
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &state,
+            &format!("{} · {}", org.name, site.title),
+            &identity,
+            Some(PageContext::Plain(&org.name)),
+            &body,
+        ),
+    )
+}
+
 pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let identity = match authenticate_html(&state, &headers).await {
         Ok(identity) => identity,
@@ -382,6 +595,16 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
             "dark",
             "Dark default",
             "A dimmed dark theme that reduces brightness and glare.",
+        ),
+        (
+            "dark_green",
+            "Green on dark",
+            "Green foreground and links on the standard dark background.",
+        ),
+        (
+            "dark_purple_cyan",
+            "Purple/cyan on dark",
+            "Purple foreground and links with cyan accents on the standard dark background.",
         ),
         (
             "dark_high_contrast",
@@ -454,7 +677,7 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
             &state,
             "Theme preferences · Settings",
             &identity,
-            Some("Settings"),
+            Some(PageContext::Plain("Settings")),
             &body,
         ),
     )
@@ -719,14 +942,17 @@ pub async fn repo_page(
         main,
         sidebar
     );
-    let context = format!("{} / {}", org.name, repo.name);
     html_response(
         StatusCode::OK,
         &document_page(
             &state,
             &format!("{}/{}", org.name, repo.name),
             &identity,
-            Some(&context),
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: None,
+            }),
             &body,
         ),
     )
@@ -913,14 +1139,17 @@ pub async fn commits_page(
         main,
         sidebar
     );
-    let context = format!("{} / {}", org.name, repo.name);
     html_response(
         StatusCode::OK,
         &document_page(
             &state,
             &format!("Commits · {}/{}", org.name, repo.name),
             &identity,
-            Some(&context),
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: None,
+            }),
             &body,
         ),
     )
@@ -1080,14 +1309,17 @@ async fn refs_overview_page(
         main,
         sidebar
     );
-    let context = format!("{} / {}", org.name, repo.name);
     html_response(
         StatusCode::OK,
         &document_page(
             state,
             &format!("{} · {}/{}", count_heading, org.name, repo.name),
             &identity,
-            Some(&context),
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: None,
+            }),
             &body,
         ),
     )
@@ -1290,14 +1522,17 @@ pub async fn commit_page(
         main,
         sidebar
     );
-    let context = format!("{} / {} / commit", org.name, repo.name);
     html_response(
         StatusCode::OK,
         &document_page(
             &state,
             &format!("{} · {}/{}", commit.summary, org.name, repo.name),
             &identity,
-            Some(&context),
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: Some("commit"),
+            }),
             &body,
         ),
     )
@@ -1464,12 +1699,15 @@ async fn render_config_page(
         escape(&org.name),
         escape(&repo.name)
     );
-    let context = format!("{} / {}", org.name, repo.name);
     let page = document_page(
         state,
         &format!("{}/{} — Configuration", org.name, repo.name),
         identity,
-        Some(&context),
+        Some(PageContext::Repo {
+            org: &org.name,
+            repo: &repo.name,
+            suffix: None,
+        }),
         &body,
     );
     let mut headers = HeaderMap::new();
@@ -2294,7 +2532,6 @@ async fn render_config_settings_page(
         error_html,
         form_html
     );
-    let context = format!("{} / {}", org.name, repo.name);
     let status = error
         .as_ref()
         .map(|(status, _)| *status)
@@ -2305,7 +2542,11 @@ async fn render_config_settings_page(
             state,
             &format!("{}/{} — Settings", org.name, repo.name),
             identity,
-            Some(&context),
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: None,
+            }),
             &body,
         ),
     )
@@ -3387,8 +3628,8 @@ fn repo_header_html(
         .iter()
         .filter(|reference| reference.name.starts_with("refs/tags/"))
         .count();
-    let branch_label = ref_count_name("Branch", "Branches", branch_count);
-    let tag_label = ref_count_name("Tag", "Tags", tag_count);
+    let branch_label = "Branches";
+    let tag_label = "Tags";
     let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
     if repo.hidden {
         badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
@@ -3465,23 +3706,23 @@ fn repo_header_html(
     tabs.push_str("</nav>");
     format!(
         "<header class=\"repo-header\">\
-         <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div>\
-         <div class=\"repo-header-controls\">\
+         <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div></div>\
+         <div class=\"repo-tabs-row\">{}<div class=\"repo-header-controls\">\
          <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
          <div class=\"dropdown-menu right\"><h3>Switch ref</h3>{}</div></details>\
          <div class=\"clone-inline\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\">\
          <button type=\"button\" class=\"btn btn-primary copy-button\" data-copy=\"#clone-url\">{} Copy</button></div>\
-         </div></div>{}</header>",
+         </div></div></header>",
         icon("repo"),
         escape(&root_url),
         escape(&repo.name),
         badges,
+        tabs,
         icon("branch"),
         escape(&ref_label(target.spec())),
         ref_links,
         escape(&clone_url),
-        icon("copy"),
-        tabs
+        icon("copy")
     )
 }
 
@@ -3731,7 +3972,17 @@ async fn render_path(
             let title = format!("{}/{}/{}", org.name, repo.name, path);
             html_response(
                 StatusCode::OK,
-                &document_page(state, &title, identity, Some(&title), &body),
+                &document_page(
+                    state,
+                    &title,
+                    identity,
+                    Some(PageContext::Repo {
+                        org: &org.name,
+                        repo: &repo.name,
+                        suffix: Some(path),
+                    }),
+                    &body,
+                ),
             )
         }
         Err(_) => render_blob(state, identity, org, repo, path, target).await,
@@ -3876,7 +4127,17 @@ async fn render_blob(
             let title = format!("{}/{} — {}", repo.org, repo.name, path);
             html_response(
                 StatusCode::OK,
-                &document_page(state, &title, identity, Some(&title), &body),
+                &document_page(
+                    state,
+                    &title,
+                    identity,
+                    Some(PageContext::Repo {
+                        org: &org.name,
+                        repo: &repo.name,
+                        suffix: Some(path),
+                    }),
+                    &body,
+                ),
             )
         }
         Err(error) => match error {
@@ -3936,23 +4197,59 @@ fn not_found_response(state: &AppState, identity: &Identity) -> Response {
     )
 }
 
+enum PageContext<'a> {
+    Plain(&'a str),
+    Repo {
+        org: &'a str,
+        repo: &'a str,
+        suffix: Option<&'a str>,
+    },
+}
+
+fn header_context_html(context: Option<PageContext<'_>>) -> String {
+    match context {
+        None => String::new(),
+        Some(PageContext::Plain(text)) => format!(
+            "<span class=\"gh-header-context\"><span class=\"context-main\">{}</span></span>",
+            escape(text)
+        ),
+        Some(PageContext::Repo { org, repo, suffix }) => {
+            let mut html = format!(
+                "<span class=\"gh-header-context\">\
+                 <a href=\"/orgs/{}\">{}</a>\
+                 <span class=\"context-sep\">/</span>\
+                 <a href=\"/r/{}/{}\">{}</a>",
+                escape_url(org),
+                escape(org),
+                escape_url(org),
+                escape_url(repo),
+                escape(repo)
+            );
+            if let Some(suffix) = suffix.filter(|suffix| !suffix.is_empty()) {
+                html.push_str(&format!(
+                    "<span class=\"context-sep\">/</span><span class=\"context-main\">{}</span>",
+                    escape(suffix)
+                ));
+            }
+            html.push_str("</span>");
+            html
+        }
+    }
+}
+
 fn document_page(
     state: &AppState,
     title: &str,
     identity: &Identity,
-    context: Option<&str>,
+    context: Option<PageContext<'_>>,
     body: &str,
 ) -> String {
     let site = site_settings(state);
     let brand = escape(&site.title);
+    let version = env!("CARGO_PKG_VERSION");
     let logo_label = format!("{} home", brand);
     let site_description = escape(&site.description);
-    let context_html = context.map_or_else(String::new, |context| {
-        format!(
-            "<span class=\"gh-header-context\"><span class=\"context-main\">{}</span></span>",
-            escape(context)
-        )
-    });
+    let context_html = header_context_html(context);
     let account = if identity.anonymous {
         "<a class=\"btn btn-sm\" href=\"/login\">Sign in</a>".to_string()
     } else {
@@ -3977,7 +4274,7 @@ fn document_page(
          </head><body>\
          <header class=\"gh-header\"><div class=\"gh-header-inner\">\
          <a class=\"gh-logo\" href=\"/\" aria-label=\"{}\"><img class=\"gh-logo-img\" src=\"/ui/logo/32.png\" srcset=\"/ui/logo/32.png 1x, /ui/logo/64.png 2x\" width=\"32\" height=\"32\" alt=\"\"></a>\
-         <a class=\"gh-brand\" href=\"/\">{}</a>{}\
+         <a class=\"gh-brand\" href=\"/\">{}</a><span class=\"gh-version\">v{}</span>{}\
          <div class=\"gh-header-actions\">{}</div>\
          </div></header>\
          <main class=\"gh-main\">{}</main>\
@@ -3987,6 +4284,7 @@ fn document_page(
         escape(title),
         logo_label,
         brand,
+        version,
         context_html,
         header_actions,
         body

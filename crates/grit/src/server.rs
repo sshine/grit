@@ -185,6 +185,10 @@ impl AppState {
             .route("/ui/editor.css", axum::routing::get(crate::html::ui_css))
             .route("/ui/site.css", axum::routing::get(crate::html::ui_site_css))
             .route("/ui/site.js", axum::routing::get(crate::html::ui_site_js))
+            .route(
+                "/ui/font/ComicShannsMono-Regular.ttf",
+                axum::routing::get(crate::html::ui_font),
+            )
             .route("/ui/logo/{name}", axum::routing::get(crate::html::ui_logo))
             .route(
                 "/ui/avatar/{key}",
@@ -207,6 +211,7 @@ impl AppState {
                 axum::routing::get(crate::html::tags_page),
             )
             .route("/", axum::routing::get(crate::html::landing))
+            .route("/orgs/{org}", axum::routing::get(crate::html::org_page))
             .route("/settings", axum::routing::get(crate::html::settings_page))
             .route("/login", axum::routing::get(crate::html::login))
             .route(

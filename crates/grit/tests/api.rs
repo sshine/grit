@@ -952,6 +952,12 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(html.contains("grit --server http://grit.test refs --org acme --repo widget"));
     assert!(html.contains("Not signed in. <a href=\"/login\">Sign in</a>."));
     assert!(html.contains("class=\"gh-header\""));
+    assert!(html.contains(&format!(
+        "<span class=\"gh-version\">v{}</span>",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(html.contains("<a href=\"/orgs/acme\">acme</a>"));
+    assert!(html.contains("<a href=\"/r/acme/widget\">widget</a>"));
     assert!(html.contains("href=\"/login\">Sign in</a>"));
     assert!(html.contains("href=\"/ui/site.css\""));
     assert!(html.contains("class=\"repo-tabs\""));
@@ -1000,6 +1006,10 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(settings_html.contains("Theme preferences"));
     assert!(settings_html.contains("class=\"theme-card"));
     assert!(settings_html.contains("Light default"));
+    assert!(settings_html.contains("Green on dark"));
+    assert!(settings_html.contains("Purple/cyan on dark"));
+    assert!(settings_html.contains("value=\"dark_green\""));
+    assert!(settings_html.contains("value=\"dark_purple_cyan\""));
     assert!(settings_html.contains("id=\"theme-mode\""));
     let css = get(&harness.router, "/ui/site.css", None).await?;
     assert_eq!(css.status, StatusCode::OK);
@@ -1007,6 +1017,21 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
         css.header("content-type")
             .is_some_and(|value| value.contains("text/css"))
     );
+    let css_text = css.text();
+    assert!(css_text.contains("@font-face"));
+    assert!(css_text.contains("Comic Shanns Mono"));
+    assert!(css_text.contains("[data-theme=\"dark_green\"]"));
+    assert!(css_text.contains("[data-theme=\"dark_purple_cyan\"]"));
+    let font = get(
+        &harness.router,
+        "/ui/font/ComicShannsMono-Regular.ttf",
+        None,
+    )
+    .await?;
+    assert_eq!(font.status, StatusCode::OK);
+    assert_eq!(font.header("content-type"), Some("font/ttf"));
+    assert!(font.body.len() > 1000);
+    assert_eq!(&font.body[..4], b"\x00\x01\x00\x00");
     let js = get(&harness.router, "/ui/site.js", None).await?;
     assert_eq!(js.status, StatusCode::OK);
     assert!(
@@ -1197,7 +1222,7 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert!(repo_html.contains("href=\"/r/acme/widget/branches\""));
     assert!(repo_html.contains("href=\"/r/acme/widget/tags\""));
     assert!(repo_html.contains("Branches <span class=\"counter\">2</span>"));
-    assert!(repo_html.contains("Tag <span class=\"counter\">1</span>"));
+    assert!(repo_html.contains("Tags <span class=\"counter\">1</span>"));
     assert!(repo_html.contains("class=\"clone-inline\""));
     assert!(repo_html.contains("aria-label=\"Clone URL\""));
     assert!(!repo_html.contains("Go to file"));
@@ -1438,6 +1463,27 @@ async fn html_commit_page_shows_message_and_diff() -> Result<()> {
     assert!(html.contains("hello from grit"));
     assert!(html.contains("1 changed file"));
     assert!(html.contains("<span class=\"diff-num\">1</span>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_org_overview_lists_readable_repositories() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+
+    let page = get(&harness.router, "/orgs/acme", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("<h1 class=\"profile-name\">acme</h1>"));
+    assert!(html.contains("class=\"profile-layout\""));
+    assert!(html.contains("href=\"/r/acme/widget\""));
+    assert!(html.contains("data-repo-row"));
+    assert!(html.contains(">widget</a>"));
+    assert!(!html.contains("/r/acme/_config?view=settings"));
+
+    let missing = get(&harness.router, "/orgs/missing", None).await?;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(missing.text().contains("class=\"not-found-page\""));
     Ok(())
 }
 

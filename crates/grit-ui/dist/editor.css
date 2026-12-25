@@ -1,3 +1,11 @@
+@font-face {
+    font-family: "Comic Shanns Mono";
+    src: url("/ui/font/ComicShannsMono-Regular.ttf") format("truetype");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+
 :root {
     color-scheme: light;
     --grit-bg: #ffffff;
@@ -21,26 +29,44 @@
 }
 
 html[data-theme="dark"],
+html[data-theme="dark_green"],
+html[data-theme="dark_purple_cyan"],
 html[data-theme="dark_high_contrast"] {
     color-scheme: dark;
-    --grit-bg: #0d1117;
-    --grit-surface: #161b22;
-    --grit-sidebar: #010409;
-    --grit-border: #30363d;
+    --grit-bg: #1b1f24;
+    --grit-surface: #22272f;
+    --grit-sidebar: #14171c;
+    --grit-border: #373e49;
     --grit-fg: #e6edf3;
-    --grit-muted: #8b949e;
+    --grit-muted: #9ba5b4;
     --grit-accent: #58a6ff;
     --grit-accent-fg: #ffffff;
     --grit-danger: #f85149;
     --grit-warn-bg: #3b2f12;
     --grit-warn-fg: #e3b341;
     --grit-warn-border: #9e6a03;
-    --grit-code-bg: #0d1117;
-    --grit-readonly-bg: #161b22;
-    --grit-badge-bg: #21262d;
-    --grit-dirty-bg: #13233a;
+    --grit-code-bg: #1b1f24;
+    --grit-readonly-bg: #22272f;
+    --grit-badge-bg: #2b313a;
+    --grit-dirty-bg: #1b2f4a;
     --grit-dirty-fg: #79c0ff;
-    --grit-shadow: 0 -4px 16px rgba(1, 4, 9, 0.5);
+    --grit-shadow: 0 -4px 16px rgba(0, 0, 0, 0.45);
+}
+
+html[data-theme="dark_green"] {
+    --grit-fg: #d7f5de;
+    --grit-muted: #96c9a1;
+    --grit-accent: #2ea043;
+    --grit-accent-fg: #ffffff;
+    --grit-dirty-fg: #7ee787;
+}
+
+html[data-theme="dark_purple_cyan"] {
+    --grit-fg: #ebe4fb;
+    --grit-muted: #aea3ce;
+    --grit-accent: #8957e5;
+    --grit-accent-fg: #ffffff;
+    --grit-dirty-fg: #56d4dd;
 }
 
 html[data-theme="light_high_contrast"] {
@@ -172,7 +198,7 @@ body {
 .grit-file-path {
     min-width: 0;
     overflow-wrap: anywhere;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-family: "Comic Shanns Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     font-size: 12.5px;
 }
 
@@ -229,14 +255,14 @@ body {
 .grit-editor-path {
     min-width: 0;
     overflow-wrap: anywhere;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-family: "Comic Shanns Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     font-size: 13px;
     font-weight: 600;
 }
 
 .grit-head {
     color: var(--grit-muted);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-family: "Comic Shanns Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     font-size: 12px;
 }
 
@@ -259,7 +285,7 @@ body {
     border-radius: 8px;
     background: var(--grit-code-bg);
     color: var(--grit-fg);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-family: "Comic Shanns Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     font-size: 13.5px;
     line-height: 1.55;
     tab-size: 2;
