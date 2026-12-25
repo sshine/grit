@@ -1,0 +1,87 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "grit.fullname" . }}-apply-defaults-{{ include (print $.Template.BasePath "/configmap-defaults.yaml") . | sha256sum | trunc 10 }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: apply-defaults
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-weight: "5"
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "grit.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: apply-defaults
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "grit.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.grit.podSecurityContext | nindent 8 }}
+      containers:
+        - name: apply-defaults
+          image: {{ include "grit.image" . }}
+          imagePullPolicy: {{ .Values.grit.image.pullPolicy }}
+          args:
+            - config
+            - apply-defaults
+            - --server
+            - {{ printf "http://%s.%s.svc.cluster.local:%v" (include "grit.fullname" .) .Release.Namespace .Values.grit.port | quote }}
+            - --key
+            - /etc/grit/hook-keys/signing-key.pem
+            - --file
+            - /etc/grit/defaults/defaults.toml
+          resources:
+            {{- toYaml .Values.grit.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.grit.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: defaults
+              mountPath: /etc/grit/defaults
+              readOnly: true
+            - name: hook-keys
+              mountPath: /etc/grit/hook-keys
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: defaults
+          configMap:
+            name: {{ include "grit.fullname" . }}-defaults
+            defaultMode: 0440
+        - name: hook-keys
+          secret:
+            secretName: {{ include "grit.hookKeysSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: signing-key.pem
+                path: signing-key.pem
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

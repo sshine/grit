@@ -59,6 +59,13 @@ hookKeys:
   signingKeyPem: ""
   publicKeyPem: ""
 
+# These defaults are seeded/applied to the root _config repository. Leaving
+# them unset keeps the chart defaults without changing an existing root config
+# on redeploy.
+# gitops:
+#   allowConfigMutations: true
+#   hideUnderscoreRepos: true
+
 grit:
   image:
     repository: git.shine.town/sshine/grit

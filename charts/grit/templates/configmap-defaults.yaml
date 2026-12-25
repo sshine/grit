@@ -1,0 +1,30 @@
+{{- $gitops := default dict .Values.gitops -}}
+{{- $allowConfigMutations := true -}}
+{{- if hasKey $gitops "allowConfigMutations" -}}
+{{- $allowConfigMutations = $gitops.allowConfigMutations -}}
+{{- end -}}
+{{- $hideUnderscoreRepos := true -}}
+{{- if hasKey $gitops "hideUnderscoreRepos" -}}
+{{- $hideUnderscoreRepos = $gitops.hideUnderscoreRepos -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "grit.fullname" . }}-defaults
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+data:
+  defaults.toml: |
+    # Grit root _config repository defaults.
+    # GRIT_DEFAULTS seeds these when the root config repository does not exist
+    # yet. The post-install/post-upgrade Job applies them with
+    # `grit config apply-defaults` so redeploys stay in sync.
+
+    [gitops]
+    # Allow Grit to mutate configuration in the root _config repository.
+    allow_mutations = {{ printf "%t" $allowConfigMutations }}
+
+    [display]
+    # Hide repositories whose names start with an underscore.
+    hide_underscore_repos = {{ printf "%t" $hideUnderscoreRepos }}

@@ -33,6 +33,15 @@ Grit is deployed as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
    - Configure `grit git-credential` as the Git credential helper for
      {{ .Values.grit.publicUrl }}.
 
+5. Chart defaults and root config
+   - Chart defaults are rendered to ConfigMap {{ include "grit.fullname" . }}-defaults
+     as defaults.toml and mounted at /etc/grit/defaults.
+   - The post-install/post-upgrade Job {{ include "grit.fullname" . }}-apply-defaults-*
+     runs `grit config apply-defaults` against the root _config repository using
+     the signing key from {{ include "grit.hookKeysSecretName" . }}.
+   - Override gitops.allowConfigMutations / gitops.hideUnderscoreRepos in values
+     to change the defaults; leaving them unset keeps the chart defaults.
+
 Enroute currently runs as a single node with role=both and a local bucket on
 its PVC. For production, point enroute.bucketUri at an object store and provide
 credentials through enroute.extraEnv or enroute.extraEnvFrom.

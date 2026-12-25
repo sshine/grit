@@ -28,6 +28,7 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap-bootstrap.yaml") . | sha256sum }}
+        checksum/defaults: {{ include (print $.Template.BasePath "/configmap-defaults.yaml") . | sha256sum }}
         {{- if .Values.hookKeys.create }}
         checksum/hook-keys: {{ include (print $.Template.BasePath "/secret-hook-keys.yaml") . | sha256sum }}
         {{- end }}
@@ -84,6 +85,8 @@ spec:
               value: {{ include "grit.enrouteUrl" . | quote }}
             - name: GRIT_BOOTSTRAP
               value: /etc/grit/bootstrap.json
+            - name: GRIT_DEFAULTS
+              value: /etc/grit/defaults/defaults.toml
             - name: GRIT_LOG
               value: {{ .Values.grit.logLevel | quote }}
             {{- with .Values.grit.env }}
@@ -106,6 +109,9 @@ spec:
               mountPath: /var/lib/grit
             - name: config
               mountPath: /etc/grit
+              readOnly: true
+            - name: defaults
+              mountPath: /etc/grit/defaults
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -130,6 +136,10 @@ spec:
                   items:
                     - key: public-key.pem
                       path: hook-public-key.pem
+        - name: defaults
+          configMap:
+            name: {{ include "grit.fullname" . }}-defaults
+            defaultMode: 0440
         - name: tmp
           emptyDir: {}
         {{- with .Values.grit.extraVolumes }}
