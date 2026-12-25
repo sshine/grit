@@ -1066,15 +1066,19 @@ fn main() {}
     assert_eq!(page.status, StatusCode::OK);
     let html = page.text();
     assert!(html.contains("<section id=\"readme\" class=\"readme-box\">"));
-    assert!(html.contains("<div class=\"readme-tab\">README</div>"));
-    assert!(html.contains("<div class=\"markdown-body\">"));
+    assert!(html.contains("data-doc-tab=\"readme\""));
+    assert!(html.contains(">README</button>"));
+    assert!(html.contains("class=\"markdown-body\" role=\"tabpanel\""));
+    assert!(html.contains("id=\"user-content-title\""));
+    assert!(html.contains(
+        "<a class=\"heading-anchor\" href=\"#user-content-title\" aria-label=\"Link to this heading\">#</a>Title</h1>"
+    ));
     assert!(html.contains("<table>"));
     assert!(html.contains("<th>Name</th>"));
     assert!(html.contains("<td>one</td>"));
     assert!(html.contains("<del>old</del>"));
     assert!(html.contains("type=\"checkbox\""));
     assert!(html.contains("disabled=\"\""));
-    assert!(html.contains("<h1>Title</h1>"));
     assert!(html.contains("<em>emphasis</em>"));
     assert!(html.contains("<strong>strong</strong>"));
     assert!(html.contains("<code>inline()</code>"));
@@ -1256,6 +1260,78 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert_eq!(&logo.body[..4], b"\x89PNG");
     let missing_logo = get(&harness.router, "/ui/logo/999.png", None).await?;
     assert_eq!(missing_logo.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_repo_page_renders_plaintext_readme_license_and_contributing_fallbacks() -> Result<()>
+{
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let entry = |path: &str| grit::enroute::TreeEntryView {
+        path: path.to_string(),
+        kind: "blob".to_string(),
+        object_id: "1".repeat(40),
+        file_mode: "regular".to_string(),
+        size: 10,
+    };
+    harness.backend.set_tree_entries(vec![
+        entry("README.txt"),
+        entry("LICENSE"),
+        entry("CONTRIBUTING.rst"),
+    ]);
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    for tab in ["readme", "license", "contributing"] {
+        assert!(
+            html.contains(&format!("data-doc-tab=\"{tab}\"")),
+            "missing {tab} tab"
+        );
+        assert!(html.contains(&format!("id=\"doc-panel-{tab}\"")));
+    }
+    assert!(html.contains(">README</button>"));
+    assert!(html.contains(">LICENSE</button>"));
+    assert!(html.contains(">CONTRIBUTING</button>"));
+    assert_eq!(html.matches("class=\"plaintext-body\"").count(), 3);
+    assert!(html.contains("<pre class=\"readme-plaintext\">hello from grit\n</pre>"));
+    assert!(!html.contains("class=\"markdown-body\""));
+    assert!(html.contains("path=README.txt"));
+    assert!(html.contains("path=LICENSE"));
+    assert!(html.contains("path=CONTRIBUTING.rst"));
+    assert!(html.contains("id=\"doc-raw\""));
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_repo_page_prefers_markdown_primary_docs() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let entry = |path: &str| grit::enroute::TreeEntryView {
+        path: path.to_string(),
+        kind: "blob".to_string(),
+        object_id: "1".repeat(40),
+        file_mode: "regular".to_string(),
+        size: 10,
+    };
+    harness.backend.set_tree_entries(vec![
+        entry("README.md"),
+        entry("README.txt"),
+        entry("LICENSE.md"),
+        entry("LICENSE"),
+        entry("CONTRIBUTING.md"),
+    ]);
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert_eq!(html.matches("class=\"markdown-body\"").count(), 3);
+    assert_eq!(html.matches("class=\"plaintext-body\"").count(), 0);
+    assert!(html.contains("path=README.md"));
+    assert!(html.contains("path=LICENSE.md"));
+    assert!(html.contains("path=CONTRIBUTING.md"));
+    assert!(html.contains("<p>hello from grit</p>"));
     Ok(())
 }
 

@@ -228,6 +228,33 @@
     });
   }
 
+  function initDocTabs() {
+    const tabs = Array.from(document.querySelectorAll("[data-doc-tab]"));
+    if (!tabs.length) {
+      return;
+    }
+    const raw = document.getElementById("doc-raw");
+    tabs.forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        const target = tab.getAttribute("data-doc-target");
+        tabs.forEach(function (other) {
+          const active = other === tab;
+          other.classList.toggle("active", active);
+          other.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        document.querySelectorAll(".readme-box [role='tabpanel']").forEach(function (panel) {
+          panel.hidden = panel.id !== target;
+        });
+        if (raw) {
+          const href = tab.getAttribute("data-doc-raw");
+          if (href) {
+            raw.setAttribute("href", href);
+          }
+        }
+      });
+    });
+  }
+
   function initDropdowns() {
     document.addEventListener("click", function (event) {
       document.querySelectorAll("details.dropdown[open]").forEach(function (details) {
@@ -244,6 +271,7 @@
     initUploadlessCopyButtons();
     initFileFilter();
     initRepoFilter();
+    initDocTabs();
     initDropdowns();
   });
 })();

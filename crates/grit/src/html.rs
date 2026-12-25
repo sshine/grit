@@ -618,7 +618,7 @@ pub async fn repo_page(
         Err(_) => Vec::new(),
     };
     let row_commits = entry_commits(&state, &repo, &target, &entries, commits.first()).await;
-    let readme = readme_section(&state, &org, &repo, &target).await;
+    let docs = docs_section(&state, &org, &repo, &target, &entries).await;
     let main = format!(
         "{}{}",
         file_box_html(
@@ -631,7 +631,7 @@ pub async fn repo_page(
             &row_commits,
             false
         ),
-        readme.unwrap_or_default()
+        docs.unwrap_or_default()
     );
     let sidebar = repo_sidebar_html(
         &state,
@@ -1510,35 +1510,178 @@ fn render_access_error(error: crate::server::ApiError, identity: &Identity) -> R
     )
 }
 
-async fn readme_section(
+struct SpecialDoc {
+    key: &'static str,
+    label: &'static str,
+    primary: &'static str,
+    stem: &'static str,
+}
+
+const SPECIAL_DOCS: [SpecialDoc; 3] = [
+    SpecialDoc {
+        key: "readme",
+        label: "README",
+        primary: "README.md",
+        stem: "README",
+    },
+    SpecialDoc {
+        key: "license",
+        label: "LICENSE",
+        primary: "LICENSE.md",
+        stem: "LICENSE",
+    },
+    SpecialDoc {
+        key: "contributing",
+        label: "CONTRIBUTING",
+        primary: "CONTRIBUTING.md",
+        stem: "CONTRIBUTING",
+    },
+];
+
+struct SelectedDoc {
+    filename: String,
+    kind: DocKind,
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocKind {
+    Markdown,
+    Plaintext,
+}
+
+fn select_doc_candidates(doc: &SpecialDoc, entries: &[TreeEntryView]) -> Vec<(String, DocKind)> {
+    let mut root_files = entries
+        .iter()
+        .filter(|entry| entry.kind == "blob" && !entry.path.contains('/'))
+        .map(|entry| entry.path.clone())
+        .collect::<Vec<_>>();
+    root_files.sort_by_key(|name| name.to_ascii_lowercase());
+    let mut candidates = Vec::new();
+    let primary_lower = doc.primary.to_ascii_lowercase();
+    if let Some(name) = root_files
+        .iter()
+        .find(|name| name.to_ascii_lowercase() == primary_lower)
+    {
+        candidates.push((name.clone(), DocKind::Markdown));
+    }
+    let stem_lower = doc.stem.to_ascii_lowercase();
+    if let Some(name) = root_files
+        .iter()
+        .find(|name| name.to_ascii_lowercase() == stem_lower)
+    {
+        candidates.push((name.clone(), DocKind::Plaintext));
+    }
+    let extension_prefix = format!("{stem_lower}.");
+    for name in &root_files {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(&extension_prefix)
+            && lower.len() > extension_prefix.len()
+            && lower != primary_lower
+        {
+            candidates.push((name.clone(), DocKind::Plaintext));
+        }
+    }
+    candidates
+}
+
+async fn docs_section(
     state: &AppState,
     org: &OrgRecord,
     repo: &RepoRecord,
     target: &RevisionTarget,
+    entries: &[TreeEntryView],
 ) -> Option<String> {
-    let spec = format!("{}:README.md", target.spec());
-    let blob = state
-        .backend
-        .get_blob(&repo.storage_key, &spec)
-        .await
-        .ok()?;
-    if blob.bytes.contains(&0) {
+    let mut docs = Vec::new();
+    for doc in &SPECIAL_DOCS {
+        let mut selected = None;
+        for (filename, kind) in select_doc_candidates(doc, entries) {
+            let spec = format!("{}:{}", target.spec(), filename);
+            let Ok(blob) = state.backend.get_blob(&repo.storage_key, &spec).await else {
+                continue;
+            };
+            if blob.bytes.contains(&0) {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(blob.bytes) else {
+                continue;
+            };
+            selected = Some(SelectedDoc {
+                filename,
+                kind,
+                text,
+            });
+            break;
+        }
+        if let Some(selected) = selected {
+            docs.push((doc, selected));
+        }
+    }
+    if docs.is_empty() {
         return None;
     }
-    let markdown = String::from_utf8(blob.bytes).ok()?;
-    let raw_url = format!(
-        "/api/v1/orgs/{}/repos/{}/blob?ref={}&path=README.md",
-        escape_url(&org.name),
-        escape_url(&repo.name),
-        escape_url(target.spec())
-    );
+    let mut tabs = String::new();
+    let mut panels = String::new();
+    for (index, (doc, selected)) in docs.iter().enumerate() {
+        let active = if index == 0 { " active" } else { "" };
+        let hidden = if index == 0 { "" } else { " hidden" };
+        let raw_url = format!(
+            "/api/v1/orgs/{}/repos/{}/blob?ref={}&path={}",
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            escape_url(target.spec()),
+            escape_url(&selected.filename)
+        );
+        let panel_id = format!("doc-panel-{}", doc.key);
+        tabs.push_str(&format!(
+            "<button type=\"button\" class=\"readme-tab{}\" role=\"tab\" aria-selected=\"{}\" aria-controls=\"{}\" data-doc-tab=\"{}\" data-doc-target=\"{}\" data-doc-raw=\"{}\">{}</button>",
+            active,
+            if index == 0 { "true" } else { "false" },
+            panel_id,
+            doc.key,
+            panel_id,
+            escape(&raw_url),
+            escape(doc.label)
+        ));
+        let body = match selected.kind {
+            DocKind::Markdown => format!(
+                "<div class=\"markdown-body\" role=\"tabpanel\" id=\"{}\"{}>{}</div>",
+                panel_id,
+                hidden,
+                render_markdown(&selected.text)
+            ),
+            DocKind::Plaintext => format!(
+                "<div class=\"plaintext-body\" role=\"tabpanel\" id=\"{}\"{}><pre class=\"readme-plaintext\">{}</pre></div>",
+                panel_id,
+                hidden,
+                escape(&selected.text)
+            ),
+        };
+        panels.push_str(&body);
+    }
+    let first_raw = docs
+        .first()
+        .map(|(_, selected)| {
+            format!(
+                "/api/v1/orgs/{}/repos/{}/blob?ref={}&path={}",
+                escape_url(&org.name),
+                escape_url(&repo.name),
+                escape_url(target.spec()),
+                escape_url(&selected.filename)
+            )
+        })
+        .unwrap_or_default();
+    let section_id = if docs.iter().any(|(doc, _)| doc.key == "readme") {
+        "readme"
+    } else {
+        "project-docs"
+    };
     Some(format!(
-        "<section id=\"readme\" class=\"readme-box\">\
-         <div class=\"readme-header\"><div class=\"readme-tab\">README</div>\
-         <div class=\"readme-actions\"><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>\
-         <div class=\"markdown-body\">{}</div></section>",
-        escape(&raw_url),
-        render_markdown(&markdown)
+        "<section id=\"{section_id}\" class=\"readme-box\">\
+         <div class=\"readme-header\"><div class=\"readme-tabs\" role=\"tablist\">{tabs}</div>\
+         <div class=\"readme-actions\"><a id=\"doc-raw\" class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>\
+         {panels}</section>",
+        escape(&first_raw)
     ))
 }
 
@@ -1551,12 +1694,74 @@ fn render_markdown(markdown: &str) -> String {
     options.extension.tasklist = true;
     options.extension.footnotes = true;
     options.extension.alerts = true;
+    options.extension.header_id_prefix = Some("user-content-".to_string());
+    options.extension.header_id_prefix_in_href = true;
     options.render.gfm_quirks = true;
     // Never emit raw HTML or dangerous link destinations; show source HTML as
     // escaped text instead, matching the previous safe renderer.
     options.render.r#unsafe = false;
     options.render.escape = true;
-    comrak::markdown_to_html(markdown, &options)
+    let rendered = comrak::markdown_to_html(markdown, &options);
+    add_left_heading_anchors(&rendered)
+}
+
+fn add_left_heading_anchors(html: &str) -> String {
+    let mut output = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<h") {
+        let bytes = rest.as_bytes();
+        let Some(level_byte) = bytes.get(start + 2) else {
+            break;
+        };
+        if !(b'1'..=b'6').contains(level_byte) {
+            output.push_str(&rest[..start + 2]);
+            rest = &rest[start + 2..];
+            continue;
+        }
+        let Some(open_end_rel) = rest[start + 3..].find('>') else {
+            break;
+        };
+        let open_end = start + 3 + open_end_rel;
+        let level = level_byte - b'0';
+        let closing = format!("</h{level}>");
+        let Some(close_start) = rest[open_end + 1..]
+            .find(&closing)
+            .map(|i| i + open_end + 1)
+        else {
+            output.push_str(&rest[..open_end + 1]);
+            rest = &rest[open_end + 1..];
+            continue;
+        };
+        let inner = &rest[open_end + 1..close_start];
+        let Some(anchor_start) = inner.rfind("<a href=\"") else {
+            output.push_str(&rest[..close_start + closing.len()]);
+            rest = &rest[close_start + closing.len()..];
+            continue;
+        };
+        let anchor = &inner[anchor_start..];
+        if !anchor.contains("class=\"anchor\"") || !anchor.ends_with("</a>") {
+            output.push_str(&rest[..close_start + closing.len()]);
+            rest = &rest[close_start + closing.len()..];
+            continue;
+        }
+        let href_start = anchor_start + "<a href=\"".len();
+        let Some(href_end) = inner[href_start..].find('"').map(|i| i + href_start) else {
+            output.push_str(&rest[..close_start + closing.len()]);
+            rest = &rest[close_start + closing.len()..];
+            continue;
+        };
+        let href = &inner[href_start..href_end];
+        output.push_str(&rest[..open_end + 1]);
+        output.push_str(&format!(
+            "<a class=\"heading-anchor\" href=\"{}\" aria-label=\"Link to this heading\">#</a>",
+            escape(href)
+        ));
+        output.push_str(&inner[..anchor_start]);
+        output.push_str(&closing);
+        rest = &rest[close_start + closing.len()..];
+    }
+    output.push_str(rest);
+    output
 }
 
 fn normalize_repo_path(path: &str) -> Result<String, String> {
