@@ -1023,6 +1023,14 @@ fn main() {}
 > quoted text
 
 [link](https://example.com/docs)
+
+| Name | Value |
+| ---- | ----: |
+| one  |     1 |
+
+~~old~~ and [x] done
+
+- [x] task
 "#
         .to_vec(),
     );
@@ -1031,6 +1039,12 @@ fn main() {}
     assert_eq!(page.status, StatusCode::OK);
     let html = page.text();
     assert!(html.contains("<section id=\"readme\"><h2>README.md</h2>"));
+    assert!(html.contains("<table>"));
+    assert!(html.contains("<th>Name</th>"));
+    assert!(html.contains("<td>one</td>"));
+    assert!(html.contains("<del>old</del>"));
+    assert!(html.contains("type=\"checkbox\""));
+    assert!(html.contains("disabled=\"\""));
     assert!(html.contains("<h1>Title</h1>"));
     assert!(html.contains("<em>emphasis</em>"));
     assert!(html.contains("<strong>strong</strong>"));

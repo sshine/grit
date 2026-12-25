@@ -746,6 +746,73 @@ impl GitOps {
         Ok(renamed)
     }
 
+    pub async fn delete_org(
+        &self,
+        org: &OrgRecord,
+        identity: &CommitIdentity,
+    ) -> Result<(), GitOpsError> {
+        if org.name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "the reserved `_root` organisation cannot be deleted".to_string(),
+            ));
+        }
+        let repos = self.store.list_repos(org.id)?;
+        if repos.iter().any(|repo| repo.name != CONFIG_REPO) {
+            return Err(GitOpsError::Conflict(
+                "organisation still contains repositories; delete them first".to_string(),
+            ));
+        }
+        let config_repo = repos.into_iter().find(|repo| repo.name == CONFIG_REPO);
+        let names = self
+            .store
+            .list_orgs()?
+            .into_iter()
+            .filter(|candidate| candidate.name != ROOT_ORG)
+            .map(|candidate| candidate.name)
+            .collect::<BTreeSet<_>>();
+        let root_repo = self.ensure_root_config(&names).await?;
+        let root_org = self.ensure_root_org().await?;
+        let (head, mut files) = self.load_files(&root_repo).await?;
+        self.validate_files(&root_org, &files)?;
+        let mut orgs = config_files::parse_orgs_file(
+            files
+                .get(ROOT_ORGS_FILE)
+                .ok_or_else(|| GitOpsError::Config(format!("{ROOT_ORGS_FILE} is required")))?,
+        )
+        .map_err(GitOpsError::Config)?
+        .orgs;
+        orgs.retain(|name| name != &org.name);
+        files.insert(
+            ROOT_ORGS_FILE.to_string(),
+            config_files::render_orgs_file(&orgs).map_err(GitOpsError::Config)?,
+        );
+        let expected = match head.as_deref() {
+            Some(head) => ExpectedOld::Commit(head.to_string()),
+            None => ExpectedOld::Absent,
+        };
+        self.backend
+            .create_commit(
+                &root_repo.storage_key,
+                &root_repo.default_branch,
+                Some(expected),
+                &format!("Delete organisation {}", org.name),
+                identity,
+                vec![FileChange::Put {
+                    path: ROOT_ORGS_FILE.to_string(),
+                    content: files[ROOT_ORGS_FILE].as_bytes().to_vec(),
+                }],
+            )
+            .await?;
+        self.apply_root_files(&files)?;
+        if let Some(config_repo) = config_repo {
+            self.backend
+                .delete_repository(&config_repo.storage_key)
+                .await?;
+        }
+        self.store.delete_org(org.id)?;
+        Ok(())
+    }
+
     pub async fn delete_repo_storage(
         &self,
         org: &OrgRecord,

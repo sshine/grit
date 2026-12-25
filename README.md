@@ -98,6 +98,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /api/v1/openapi.json` | Public OpenAPI 3.1 document for the JSON API |
 | `GET /api/v1/me` | Validated identity claims, or `{"authenticated":false}` |
 | `GET /api/v1/orgs` | Organisations the caller may read |
+| `PATCH/DELETE /api/v1/orgs/{org}` | Rename an organisation or delete an empty one |
 | `GET/POST /api/v1/orgs/{org}/bindings` | List or add organisation bindings |
 | `DELETE /api/v1/orgs/{org}/bindings/{id}` | Delete an organisation binding |
 | `GET/POST /api/v1/orgs/{org}/repos` | List or create repositories |
@@ -150,7 +151,7 @@ The `grit` binary provides server and client commands:
 - `grit token` gets the current access token for scripts and Git.
 - `grit logout` removes stored tokens.
 - `grit git-credential` implements a Git credential helper using the stored OIDC access token as the Basic password. Configure it for the forge host, for example `git config --global credential.https://grit.example.com.helper '!grit git-credential'`. When no valid stored login exists, the helper answers `quit=1` so Git fails immediately instead of opening a desktop askpass window. Grit and Enroute have no SSH transport; Git only uses HTTPS. A desktop askpass window on a Git HTTPS URL is Git prompting for Basic-auth credentials, not an SSH connection.
-- API client commands: `whoami`, `repo`, `bindings`, `refs`, `commits`, `tree`, `blob` and `diff`.
+- API client commands: `whoami`, `org` (including `org rename` and `org delete`), `repo`, `config`, `bindings`, `refs`, `commits`, `tree`, `blob` and `diff`.
 
 Tokens are stored in a protected file with mode `0600`. The location is `$GRIT_TOKEN_STORE` when set, otherwise `$XDG_CONFIG_HOME/grit/tokens.json`, otherwise `$HOME/.config/grit/tokens.json`. This is a minimal protected file store, not an OS keychain yet.
 

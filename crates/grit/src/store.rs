@@ -195,6 +195,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_org(&self, org_id: i64) -> Result<bool, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute("DELETE FROM bindings WHERE org_id = ?1", params![org_id])?;
+        transaction.execute("DELETE FROM repos WHERE org_id = ?1", params![org_id])?;
+        let deleted = transaction.execute("DELETE FROM orgs WHERE id = ?1", params![org_id])?;
+        transaction.commit()?;
+        Ok(deleted > 0)
+    }
+
     pub fn rename_org(&self, org_id: i64, new_name: &str) -> Result<OrgRecord, StoreError> {
         let connection = self.lock()?;
         match connection.execute(

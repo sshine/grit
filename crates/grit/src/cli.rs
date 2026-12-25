@@ -222,6 +222,10 @@ enum OrgCommand {
         #[arg(long)]
         new_name: String,
     },
+    Delete {
+        #[arg(long)]
+        org: String,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -1402,6 +1406,12 @@ async fn run_org(client: &ApiClient, args: OrgArgs) -> Result<()> {
             let body = json!({ "name": new_name });
             client
                 .send(Method::PATCH, &segments, &[], Some(body), false)
+                .await
+        }
+        OrgCommand::Delete { org } => {
+            let segments = vec!["api", "v1", "orgs", org.as_str()];
+            client
+                .send(Method::DELETE, &segments, &[], None, false)
                 .await
         }
     }

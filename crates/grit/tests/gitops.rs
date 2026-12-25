@@ -754,6 +754,73 @@ async fn helm_defaults_apply_and_mutations_gate_can_be_explicitly_enabled() -> R
 }
 
 #[tokio::test]
+async fn delete_org_removes_empty_config_repo_and_updates_root_config() -> Result<()> {
+    let harness = Harness::new()?;
+    let old = harness.store.ensure_org("old")?;
+    add_binding(
+        &harness.store,
+        &old,
+        None,
+        "user:alice",
+        Action::OrgManage,
+        None,
+    )?;
+    harness.state.gitops.ensure_org_config(&old, None).await?;
+    let config_repo = harness
+        .store
+        .find_repo("old", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("old/_config missing"))?;
+
+    let blocked = common::delete(&harness.router, "/api/v1/orgs/old", Some("bob-write")).await?;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN);
+
+    let deleted = common::delete(&harness.router, "/api/v1/orgs/old", Some("alice-owner")).await?;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert!(harness.store.find_org("old")?.is_none());
+    assert!(
+        harness
+            .backend
+            .calls()
+            .deleted
+            .contains(&config_repo.storage_key)
+    );
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+    let root_files = harness.backend.latest_files(&root_repo.storage_key);
+    let root_orgs = std::str::from_utf8(
+        root_files
+            .get("orgs.toml")
+            .ok_or_else(|| anyhow!("orgs.toml missing"))?,
+    )?;
+    assert!(!root_orgs.contains("\"old\""));
+    assert!(root_orgs.contains("\"acme\"") || !root_orgs.contains('"'));
+
+    let non_empty_org = harness.store.ensure_org("busy")?;
+    add_binding(
+        &harness.store,
+        &non_empty_org,
+        None,
+        "user:alice",
+        Action::OrgManage,
+        None,
+    )?;
+    let _ = harness.store.create_repo(
+        &non_empty_org,
+        "widget",
+        "repo-busy-widget",
+        "refs/heads/main",
+        &VisibilityPreset::Private,
+    )?;
+    let conflict =
+        common::delete(&harness.router, "/api/v1/orgs/busy", Some("alice-owner")).await?;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    assert!(harness.store.find_org("busy")?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn initialize_seeds_config_repos_from_bootstrap_once() -> Result<()> {
     let harness = Harness::new()?;
     let bootstrap = BootstrapConfig {

@@ -109,7 +109,8 @@ impl AppState {
             .api_route("/api/v1/orgs", get_with(list_orgs, doc_list_orgs))
             .api_route(
                 "/api/v1/orgs/{org}",
-                aide::axum::routing::patch_with(rename_org, doc_rename_org),
+                aide::axum::routing::patch_with(rename_org, doc_rename_org)
+                    .delete_with(delete_org, doc_delete_org),
             )
             .api_route(
                 "/api/v1/orgs/{org}/bindings",
@@ -1115,6 +1116,27 @@ async fn rename_org(
         .rename_org(&org, &body.name, &identity.commit_identity())
         .await?;
     Ok(Json(updated))
+}
+
+async fn delete_org(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(OrgPath { org: org_name }): Path<OrgPath>,
+) -> Result<StatusCode, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    require_allowed(&state, &identity, &org, None, Action::OrgManage, None)?;
+    require_mutations_enabled(&state, &headers)?;
+    if org.name == ROOT_ORG {
+        return Err(ApiError::forbidden(
+            "the reserved `_root` organisation cannot be deleted",
+        ));
+    }
+    state
+        .gitops
+        .delete_org(&org, &identity.commit_identity())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn find_org(state: &AppState, name: &str) -> Result<OrgRecord, ApiError> {
@@ -2397,6 +2419,24 @@ fn doc_rename_org(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
     op = error::<403>(op, "Caller lacks `org:manage` or a sufficient token scope.");
     op = error::<404>(op, "Organisation not found.");
     op = error::<409>(op, "Target organisation name already exists.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_delete_org(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("deleteOrg")
+        .tag("orgs")
+        .summary("Delete organisation")
+        .description(
+            "Delete an empty organisation and its reserved `_config` repository. \
+             Requires `org:manage`.",
+        );
+    op = required_auth(op);
+    op = response::<204, ()>(op, "Organisation deleted.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `org:manage` or a sufficient token scope.");
+    op = error::<404>(op, "Organisation not found.");
+    op = error::<409>(op, "Organisation still contains repositories.");
     error::<500>(op, "Internal server or storage error.")
 }
 
