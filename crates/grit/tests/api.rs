@@ -1260,6 +1260,50 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
 }
 
 #[tokio::test]
+async fn html_repo_page_collapses_single_child_directory_chains() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let entry = |path: &str, kind: &str| grit::enroute::TreeEntryView {
+        path: path.to_string(),
+        kind: kind.to_string(),
+        object_id: "1".repeat(40),
+        file_mode: "regular".to_string(),
+        size: 10,
+    };
+    harness.backend.set_tree_entries(vec![
+        entry("README.md", "blob"),
+        entry("nix", "tree"),
+        entry("nix/modules", "tree"),
+        entry("nix/modules/default.nix", "blob"),
+        entry("multi", "tree"),
+        entry("multi/a.txt", "blob"),
+        entry("multi/b.txt", "blob"),
+    ]);
+
+    let root = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(root.status, StatusCode::OK);
+    let root_html = root.text();
+    assert!(
+        root_html.contains("href=\"/r/acme/widget?ref=refs/heads/main&amp;path=nix/modules\""),
+        "single-child directory chain should link straight to nix/modules: {root_html}"
+    );
+    assert!(root_html.contains(">nix/modules/</a>"));
+    assert!(!root_html.contains(">nix/</a>"));
+    assert!(root_html.contains(">multi/</a>"));
+    assert!(!root_html.contains("multi/a.txt"));
+
+    let directory = get(
+        &harness.router,
+        "/r/acme/widget?ref=refs/heads/main&path=nix/modules",
+        None,
+    )
+    .await?;
+    assert_eq!(directory.status, StatusCode::OK);
+    assert!(directory.text().contains("data-name=\"default.nix\""));
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_commit_page_shows_message_and_diff() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

@@ -614,7 +614,7 @@ pub async fn repo_page(
         .list_tree(&repo.storage_key, target.spec(), "", Some(1))
         .await
     {
-        Ok(tree) => tree.entries,
+        Ok(tree) => resolve_collapsed_entries(&state, &repo, &target, tree.entries).await,
         Err(_) => Vec::new(),
     };
     let row_commits = entry_commits(&state, &repo, &target, &entries, commits.first()).await;
@@ -1613,6 +1613,57 @@ async fn fetch_commits(
         .unwrap_or_default()
 }
 
+async fn resolve_collapsed_entries(
+    state: &AppState,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    entries: Vec<TreeEntryView>,
+) -> Vec<TreeEntryView> {
+    let mut resolved = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if entry.kind == "tree" {
+            let mut depth = 0;
+            loop {
+                depth += 1;
+                if depth > 64 {
+                    break;
+                }
+                let Ok(tree) = state
+                    .backend
+                    .list_tree(&repo.storage_key, target.spec(), &entry.path, Some(1))
+                    .await
+                else {
+                    break;
+                };
+                let children = tree
+                    .entries
+                    .into_iter()
+                    .filter(|child| !(child.path == entry.path && child.kind == "tree"))
+                    .collect::<Vec<_>>();
+                if children.len() != 1 || children[0].kind != "tree" {
+                    break;
+                }
+                let child = &children[0];
+                let next_path =
+                    if let Some(relative) = child.path.strip_prefix(&format!("{}/", entry.path)) {
+                        format!("{}/{}", entry.path, relative)
+                    } else if child.path.starts_with(&format!("{}/", entry.path)) {
+                        child.path.clone()
+                    } else {
+                        format!("{}/{}", entry.path, child.path.trim_start_matches('/'))
+                    };
+                if next_path == entry.path {
+                    break;
+                }
+                entry.path = next_path;
+                entry.object_id = child.object_id.clone();
+            }
+        }
+        resolved.push(entry);
+    }
+    resolved
+}
+
 async fn entry_commits(
     state: &AppState,
     repo: &RepoRecord,
@@ -1875,7 +1926,11 @@ fn file_box_html(
     let commit_count = if commits.len() >= 10 {
         "Recent commits".to_string()
     } else {
-        format!("{} Commits", commits.len())
+        format!(
+            "{} {}",
+            commits.len(),
+            ref_count_name("Commit", "Commits", commits.len())
+        )
     };
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
     let mut output = format!(
@@ -2046,15 +2101,15 @@ async fn render_path(
                 .await
                 .unwrap_or_default();
             let commits = fetch_commits(state, repo, target, 10, Some(path)).await;
-            let row_commits =
-                entry_commits(state, repo, target, &tree.entries, commits.first()).await;
+            let entries = resolve_collapsed_entries(state, repo, target, tree.entries).await;
+            let row_commits = entry_commits(state, repo, target, &entries, commits.first()).await;
             let mut main = breadcrumb_html(org, repo, target, path, true);
             main.push_str(&file_box_html(
                 org,
                 repo,
                 target,
                 path,
-                &tree.entries,
+                &entries,
                 &commits,
                 &row_commits,
                 true,
