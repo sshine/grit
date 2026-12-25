@@ -759,7 +759,11 @@ async fn find_config_repo_for_route(
     };
     let repo = match state.store.find_repo(&org.name, repo_name)? {
         Some(repo) => repo,
-        None if repo_name == CONFIG_REPO => ensure_org_config_repo(state, &org).await?,
+        None if repo_name == CONFIG_REPO => state
+            .gitops
+            .ensure_org_config(&org, None)
+            .await
+            .map_err(ApiError::from)?,
         None => {
             return Err(ApiError::not_found(format!(
                 "repository `{}/{}` not found",
