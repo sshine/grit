@@ -1,13 +1,17 @@
 {
-  perSystem = { pkgs, ... }:
+  perSystem =
+    { pkgs, ... }:
     let
       grit = pkgs.rustPlatform.buildRustPackage {
         pname = "grit";
-        version = "0.1.6";
+        version = "0.1.7";
         src = ../..;
         cargoLock.lockFile = ../../Cargo.lock;
         nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [ pkgs.aws-lc pkgs.sqlite ];
+        buildInputs = [
+          pkgs.aws-lc
+          pkgs.sqlite
+        ];
         doCheck = true;
         meta = {
           description = "A minimal OIDC-first git forge built on Enroute";
@@ -17,7 +21,7 @@
       };
       grit-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit";
-        tag = "0.1.6";
+        tag = "0.1.7";
         contents = [
           grit
           pkgs.cacert
