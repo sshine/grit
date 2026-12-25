@@ -1150,6 +1150,89 @@ async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<
 }
 
 #[tokio::test]
+async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let author = grit::enroute::IdentityView {
+        name: "Alice".to_string(),
+        email: "alice@example.test".to_string(),
+        timestamp: Some(1_700_000_000),
+        utc_offset_seconds: 0,
+    };
+    let commits = (0..45)
+        .map(|index| grit::enroute::CommitView {
+            id: format!("{:040x}", index + 1),
+            parent_ids: Vec::new(),
+            tree_id: "d".repeat(40),
+            author: author.clone(),
+            committer: author.clone(),
+            summary: format!("Commit {index}"),
+            body: format!("Commit {index}"),
+        })
+        .collect::<Vec<_>>();
+    harness.backend.set_commits(commits);
+
+    let repo_page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(repo_page.status, StatusCode::OK);
+    let repo_html = repo_page.text();
+    assert!(repo_html.contains("/r/acme/widget/commits?ref=refs/heads/main"));
+    assert!(repo_html.contains("Recent commits &rarr;"));
+    assert!(!repo_html.contains("class=\"commit-list\""));
+    assert!(repo_html.contains("class=\"gh-logo-img\""));
+    assert!(repo_html.contains("/ui/logo/32.png"));
+    assert!(repo_html.contains("rel=\"icon\""));
+
+    let page_one = get(
+        &harness.router,
+        "/r/acme/widget/commits?ref=refs/heads/main",
+        None,
+    )
+    .await?;
+    assert_eq!(page_one.status, StatusCode::OK);
+    let page_one_html = page_one.text();
+    assert!(page_one_html.contains("Commits on <code>main</code>"));
+    assert!(page_one_html.contains("Commit 0"));
+    assert!(page_one_html.contains("Commit 19"));
+    assert!(!page_one_html.contains("Commit 20"));
+    assert!(page_one_html.contains("page=2"));
+    assert!(page_one_html.contains("class=\"repo-tab active\" href=\"/r/acme/widget/commits"));
+    assert!(page_one_html.contains("disabled"));
+    assert!(!page_one_html.contains("Go to file"));
+
+    let page_two = get(
+        &harness.router,
+        "/r/acme/widget/commits?ref=refs/heads/main&page=2",
+        None,
+    )
+    .await?;
+    assert_eq!(page_two.status, StatusCode::OK);
+    let page_two_html = page_two.text();
+    assert!(page_two_html.contains("Commit 20"));
+    assert!(page_two_html.contains("Previous"));
+    assert!(page_two_html.contains("page=3"));
+    assert!(!page_two_html.contains("Commit 0<"));
+
+    let page_three = get(
+        &harness.router,
+        "/r/acme/widget/commits?ref=refs/heads/main&page=3",
+        None,
+    )
+    .await?;
+    assert_eq!(page_three.status, StatusCode::OK);
+    let page_three_html = page_three.text();
+    assert!(page_three_html.contains("Commit 44"));
+    assert!(page_three_html.contains("Previous"));
+
+    let logo = get(&harness.router, "/ui/logo/32.png", None).await?;
+    assert_eq!(logo.status, StatusCode::OK);
+    assert_eq!(logo.header("content-type"), Some("image/png"));
+    assert_eq!(&logo.body[..4], b"\x89PNG");
+    let missing_logo = get(&harness.router, "/ui/logo/999.png", None).await?;
+    assert_eq!(missing_logo.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_omits_missing_readme() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
@@ -1193,7 +1276,7 @@ Inline <img src=x onerror=alert(1)> HTML.
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
     assert!(!html.contains("<script>alert"));
-    assert!(!html.contains("<img"));
+    assert!(!html.contains("<img src=x"));
     assert!(!html.contains("href=\"javascript:"));
     assert!(!html.contains("href=\"JaVaScRiPt:"));
     assert!(!html.contains("href=\"data:"));

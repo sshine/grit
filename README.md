@@ -117,8 +117,10 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /` | GitHub-style profile/repositories page of readable repositories |
 | `GET /settings` | Appearance settings page with light/dark/high-contrast themes |
 | `GET /r/{org}/{repo}?ref=&path=` | GitHub-style repository page, directory/file view or `_config` editor |
+| `GET /r/{org}/{repo}/commits?ref=&page=` | Paginated commits page |
 | `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
 | `GET /ui/site.css`, `GET /ui/site.js` | Shared GitHub-like site styles and small interaction helpers |
+| `GET /ui/logo/{16,32,64,128,256,512,1024}.png` | Grit logo resizes with transparent background |
 
 `GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus Git and API commands for that repository. Request bodies for creation and bindings:
 

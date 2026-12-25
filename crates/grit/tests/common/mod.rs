@@ -430,6 +430,11 @@ impl FakeBackend {
         data.tree.entries = entries;
     }
 
+    pub fn set_commits(&self, commits: Vec<CommitView>) {
+        let mut data = self.data.lock().expect("fake backend data lock poisoned");
+        data.commits.commits = commits;
+    }
+
     pub fn commits(&self, key: &str) -> Vec<StoredCommit> {
         self.commits
             .lock()
@@ -545,14 +550,22 @@ impl GitBackend for FakeBackend {
         &self,
         key: &str,
         _revision: &str,
-        _limit: u32,
+        limit: u32,
         _path: Option<&str>,
+        page_token: Option<&str>,
     ) -> Result<CommitsView, BackendError> {
+        let page_size = if limit == 0 { 20 } else { limit as usize };
+        let offset = page_token
+            .and_then(|token| token.parse::<usize>().ok())
+            .unwrap_or(0);
         let commits = self.commits(key);
         if !commits.is_empty() {
+            let total = commits.len();
             let view = commits
                 .into_iter()
                 .rev()
+                .skip(offset)
+                .take(page_size)
                 .map(|commit| CommitView {
                     id: commit.id,
                     parent_ids: commit.parent.into_iter().collect(),
@@ -578,17 +591,38 @@ impl GitBackend for FakeBackend {
                     body: commit.message,
                 })
                 .collect();
+            let next_page_token = if offset + page_size < total {
+                (offset + page_size).to_string()
+            } else {
+                String::new()
+            };
             return Ok(CommitsView {
                 commits: view,
-                next_page_token: String::new(),
+                next_page_token,
             });
         }
-        Ok(self
+        let data = self
             .data
             .lock()
-            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?;
+        let total = data.commits.commits.len();
+        let page = data
             .commits
-            .clone())
+            .commits
+            .iter()
+            .skip(offset)
+            .take(page_size)
+            .cloned()
+            .collect();
+        let next_page_token = if offset + page_size < total {
+            (offset + page_size).to_string()
+        } else {
+            String::new()
+        };
+        Ok(CommitsView {
+            commits: page,
+            next_page_token,
+        })
     }
 
     async fn list_tree(

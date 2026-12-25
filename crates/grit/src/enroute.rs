@@ -147,12 +147,14 @@ pub trait GitBackend: Send + Sync {
     async fn delete_repository(&self, key: &str) -> Result<(), BackendError>;
     async fn set_default_branch(&self, key: &str, branch: &str) -> Result<(), BackendError>;
     async fn list_refs(&self, key: &str) -> Result<RefsView, BackendError>;
+    #[allow(clippy::too_many_arguments)]
     async fn list_commits(
         &self,
         key: &str,
         revision: &str,
         limit: u32,
         path: Option<&str>,
+        page_token: Option<&str>,
     ) -> Result<CommitsView, BackendError>;
     async fn list_tree(
         &self,
@@ -273,6 +275,7 @@ impl GitBackend for EnrouteBackend {
         revision: &str,
         limit: u32,
         path: Option<&str>,
+        page_token: Option<&str>,
     ) -> Result<CommitsView, BackendError> {
         let mut client = self.objects.clone();
         let mut stream = client
@@ -282,7 +285,7 @@ impl GitBackend for EnrouteBackend {
                 }),
                 commit_id: None,
                 limit,
-                page_token: String::new(),
+                page_token: page_token.unwrap_or_default().to_string(),
                 revision: Some(api::Revision {
                     spec: revision.to_string(),
                 }),

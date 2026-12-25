@@ -179,6 +179,11 @@ impl AppState {
             .route("/ui/editor.css", axum::routing::get(crate::html::ui_css))
             .route("/ui/site.css", axum::routing::get(crate::html::ui_site_css))
             .route("/ui/site.js", axum::routing::get(crate::html::ui_site_js))
+            .route("/ui/logo/{name}", axum::routing::get(crate::html::ui_logo))
+            .route(
+                "/r/{org}/{repo}/commits",
+                axum::routing::get(crate::html::commits_page),
+            )
             .route("/", axum::routing::get(crate::html::landing))
             .route("/settings", axum::routing::get(crate::html::settings_page))
             .route("/login", axum::routing::get(crate::html::login))
@@ -2056,6 +2061,8 @@ struct CommitsQuery {
     limit: Option<u32>,
     /// Restrict commits to those touching this path.
     path: Option<String>,
+    /// Opaque page token returned as `next_page_token` by a previous call.
+    after: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2161,6 +2168,7 @@ async fn list_commits(
             target.spec(),
             limit,
             query.path.as_deref(),
+            query.after.as_deref(),
         )
         .await
         .map_err(map_backend_error)?;

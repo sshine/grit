@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::config_files::CONFIG_REPO;
-use crate::enroute::{BackendError, CommitView, RefView, TreeEntryView};
+use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::model::{Action, Identity, OrgRecord, RepoRecord};
 use crate::server::{
     AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read, evaluate_access,
@@ -18,6 +18,13 @@ static UI_WASM: &[u8] = include_bytes!("../assets/app_bg.wasm");
 static UI_CSS: &[u8] = include_bytes!("../assets/editor.css");
 static SITE_CSS: &[u8] = include_bytes!("../assets/site.css");
 static SITE_JS: &[u8] = include_bytes!("../assets/site.js");
+static LOGO_16: &[u8] = include_bytes!("../assets/logo-16.png");
+static LOGO_32: &[u8] = include_bytes!("../assets/logo-32.png");
+static LOGO_64: &[u8] = include_bytes!("../assets/logo-64.png");
+static LOGO_128: &[u8] = include_bytes!("../assets/logo-128.png");
+static LOGO_256: &[u8] = include_bytes!("../assets/logo-256.png");
+static LOGO_512: &[u8] = include_bytes!("../assets/logo-512.png");
+static LOGO_1024: &[u8] = include_bytes!("../assets/logo-1024.png");
 
 pub async fn ui_js() -> Response {
     static_response("application/javascript; charset=utf-8", UI_JS)
@@ -37,6 +44,22 @@ pub async fn ui_site_css() -> Response {
 
 pub async fn ui_site_js() -> Response {
     static_response("application/javascript; charset=utf-8", SITE_JS)
+}
+
+pub async fn ui_logo(Path(name): Path<String>) -> Response {
+    let bytes = match name.as_str() {
+        "16.png" => LOGO_16,
+        "32.png" => LOGO_32,
+        "64.png" => LOGO_64,
+        "128.png" => LOGO_128,
+        "256.png" => LOGO_256,
+        "512.png" => LOGO_512,
+        "1024.png" => LOGO_1024,
+        _ => {
+            return html_response(StatusCode::NOT_FOUND, "not found");
+        }
+    };
+    static_response("image/png", bytes)
 }
 
 fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response {
@@ -617,8 +640,8 @@ pub async fn repo_page(
     );
     let body = format!(
         "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&org, &repo, &target, &visible_refs),
-        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, ""),
+        repo_header_html(&org, &repo, &target, &visible_refs, "code"),
+        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, "", false),
         main,
         sidebar
     );
@@ -627,6 +650,204 @@ pub async fn repo_page(
         StatusCode::OK,
         &document_page(
             &format!("{}/{}", org.name, repo.name),
+            &identity,
+            Some(&context),
+            &body,
+        ),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct CommitsPageQuery {
+    #[serde(rename = "ref")]
+    rev: Option<String>,
+    page: Option<u32>,
+}
+
+pub async fn commits_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+    Query(query): Query<CommitsPageQuery>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page(
+                "Not found",
+                Some(&identity),
+                "<p>Organisation not found.</p>",
+            ),
+        );
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
+        );
+    };
+    if repo.name == CONFIG_REPO {
+        return render_config_page(&state, &identity, &org, &repo);
+    }
+    let target = match resolve_revision(&state, &repo, query.rev.as_deref()).await {
+        Ok(target) => target,
+        Err(error) => {
+            return html_response(
+                error.status,
+                &page(
+                    "Error",
+                    Some(&identity),
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if let Err(error) = authorize_read(&state, &identity, &org, &repo, &target).await {
+        return render_access_error(error, &identity);
+    }
+    let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
+        .await
+        .unwrap_or_default();
+    let page_number = query.page.unwrap_or(1).clamp(1, 1000);
+    let page_size = 20;
+    let mut token: Option<String> = None;
+    let mut view = CommitsView {
+        commits: Vec::new(),
+        next_page_token: String::new(),
+    };
+    for current in 1..=page_number {
+        let fetched = match state
+            .backend
+            .list_commits(
+                &repo.storage_key,
+                target.spec(),
+                page_size,
+                None,
+                token.as_deref(),
+            )
+            .await
+        {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                return html_response(
+                    StatusCode::BAD_GATEWAY,
+                    &page(
+                        "Backend error",
+                        Some(&identity),
+                        &format!("<p>{}</p>", escape(&error.to_string())),
+                    ),
+                );
+            }
+        };
+        if current == page_number {
+            view = fetched;
+            break;
+        }
+        if fetched.next_page_token.is_empty() {
+            break;
+        }
+        token = Some(fetched.next_page_token);
+    }
+    let mut rows = String::new();
+    for commit in &view.commits {
+        let commit_url = format!(
+            "/r/{}/{}?ref={}",
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            escape_url(&commit.id)
+        );
+        let author = commit.author.name.trim();
+        rows.push_str(&format!(
+            "<div class=\"commit-page-row\">\
+             {}\
+             <div class=\"commit-page-main\">\
+             <a class=\"commit-page-title\" href=\"{}\">{}</a>\
+             <div class=\"commit-page-meta\">{} committed {}</div>\
+             </div>\
+             <div class=\"commit-page-side\"><code>{}</code><a href=\"{}\">Browse</a></div>\
+             </div>",
+            avatar_name_html(author, "gh-avatar-sm"),
+            escape(&commit_url),
+            escape(&commit.summary),
+            escape(author),
+            escape(&relative_time(commit.author.timestamp)),
+            escape(commit.id.get(..7).unwrap_or(&commit.id)),
+            escape(&commit_url)
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<div class=\"empty-state\">No commits found for this revision.</div>".to_string();
+    }
+    let previous = if page_number > 1 {
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">&larr; Previous</a>",
+            escape(&commits_page_url(
+                &org,
+                &repo,
+                target.spec(),
+                page_number - 1
+            ))
+        )
+    } else {
+        "<span class=\"btn btn-sm disabled\">&larr; Previous</span>".to_string()
+    };
+    let next = if !view.next_page_token.is_empty() {
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">Next &rarr;</a>",
+            escape(&commits_page_url(
+                &org,
+                &repo,
+                target.spec(),
+                page_number + 1
+            ))
+        )
+    } else {
+        "<span class=\"btn btn-sm disabled\">Next &rarr;</span>".to_string()
+    };
+    let main = format!(
+        "<div class=\"commits-toolbar\"><strong>Commits on <code>{}</code></strong></div>\
+         <div class=\"file-box\">{}</div>\
+         <nav class=\"pagination\" aria-label=\"Pagination\">{}<span class=\"toolbar-meta\">Page {}</span>{}</nav>",
+        escape(&ref_label(target.spec())),
+        rows,
+        previous,
+        page_number,
+        next
+    );
+    let sidebar = repo_sidebar_html(
+        &state,
+        &identity,
+        &org,
+        &repo,
+        &target,
+        &visible_refs,
+        &view.commits,
+    );
+    let body = format!(
+        "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(&org, &repo, &target, &visible_refs, "commits"),
+        repo_toolbar_html(&state, &org, &repo, &target, &visible_refs, "", true),
+        main,
+        sidebar
+    );
+    let context = format!("{} / {}", org.name, repo.name);
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &format!("Commits · {}/{}", org.name, repo.name),
             &identity,
             Some(&context),
             &body,
@@ -909,7 +1130,7 @@ async fn fetch_commits(
 ) -> Vec<CommitView> {
     state
         .backend
-        .list_commits(&repo.storage_key, target.spec(), limit, path)
+        .list_commits(&repo.storage_key, target.spec(), limit, path, None)
         .await
         .map(|commits| commits.commits)
         .unwrap_or_default()
@@ -926,7 +1147,7 @@ async fn entry_commits(
     for entry in entries {
         let commit = state
             .backend
-            .list_commits(&repo.storage_key, target.spec(), 1, Some(&entry.path))
+            .list_commits(&repo.storage_key, target.spec(), 1, Some(&entry.path), None)
             .await
             .ok()
             .and_then(|commits| commits.commits.into_iter().next())
@@ -988,13 +1209,28 @@ fn ref_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, path: &str) -> S
     url
 }
 
+fn commits_page_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, page: u32) -> String {
+    let mut url = format!(
+        "/r/{}/{}/commits?ref={}",
+        escape_url(&org.name),
+        escape_url(&repo.name),
+        escape_url(reference)
+    );
+    if page > 1 {
+        url.push_str(&format!("&page={page}"));
+    }
+    url
+}
+
 fn repo_header_html(
     org: &OrgRecord,
     repo: &RepoRecord,
     target: &RevisionTarget,
     visible_refs: &[RefView],
+    active: &str,
 ) -> String {
     let root_url = repo_path_url(org, repo, target, None);
+    let commits_url = commits_page_url(org, repo, target.spec(), 1);
     let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
     if repo.hidden {
         badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
@@ -1002,26 +1238,33 @@ fn repo_header_html(
     if repo.archived {
         badges.push_str("<span class=\"badge\">Archived</span>");
     }
+    let code_active = if active == "commits" { "" } else { " active" };
+    let commits_active = if active == "commits" { " active" } else { "" };
     format!(
         "<header class=\"repo-header\">\
          <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div></div>\
          <nav class=\"repo-tabs\" aria-label=\"Repository\">\
-         <a class=\"repo-tab active\" href=\"{}\">{} Code</a>\
-         <a class=\"repo-tab\" href=\"#recent-commits\">{} Commits</a>\
-         <a class=\"repo-tab\" href=\"#branches-and-tags\">{} Branches <span class=\"counter\">{}</span></a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
+         <a class=\"repo-tab\" href=\"{}#branches-and-tags\">{} Branches <span class=\"counter\">{}</span></a>\
          </nav></header>",
         icon("repo"),
         escape(&root_url),
         escape(&repo.name),
         badges,
+        code_active,
         escape(&root_url),
         icon("code"),
+        commits_active,
+        escape(&commits_url),
         icon("code"),
+        escape(&root_url),
         icon("branch"),
         visible_refs.len()
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repo_toolbar_html(
     state: &AppState,
     org: &OrgRecord,
@@ -1029,6 +1272,7 @@ fn repo_toolbar_html(
     target: &RevisionTarget,
     visible_refs: &[RefView],
     path: &str,
+    commits_page: bool,
 ) -> String {
     let branch_count = visible_refs
         .iter()
@@ -1046,20 +1290,29 @@ fn repo_toolbar_html(
     );
     let mut ref_links = String::new();
     for reference in visible_refs.iter().take(30) {
+        let url = if commits_page {
+            commits_page_url(org, repo, &reference.name, 1)
+        } else {
+            ref_url(org, repo, &reference.name, path)
+        };
         ref_links.push_str(&format!(
             "<a href=\"{}\"><code>{}</code></a>",
-            escape(&ref_url(org, repo, &reference.name, path)),
+            escape(&url),
             escape(&reference.name)
         ));
     }
+    let file_filter = if commits_page {
+        ""
+    } else {
+        "<label class=\"file-filter\"><input type=\"search\" placeholder=\"Go to file\" aria-label=\"Go to file\" data-file-filter></label>"
+    };
     format!(
         "<div class=\"repo-toolbar\">\
          <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
          <div class=\"dropdown-menu\"><h3>Switch branches and tags</h3>{}</div></details>\
          <span class=\"toolbar-meta\">{} <strong>{}</strong> {} Branches</span>\
          <span class=\"toolbar-meta\">{} <strong>{}</strong> {} Tags</span>\
-         <span class=\"spacer\"></span>\
-         <label class=\"file-filter\"><input type=\"search\" placeholder=\"Go to file\" aria-label=\"Go to file\" data-file-filter></label>\
+         <span class=\"spacer\"></span>{}\
          <details class=\"dropdown\"><summary class=\"btn btn-primary\">{} Code</summary>\
          <div class=\"dropdown-menu right\"><h3>Clone HTTPS</h3>\
          <div class=\"clone-row\"><input id=\"clone-url\" type=\"text\" readonly value=\"{}\">\
@@ -1074,6 +1327,7 @@ fn repo_toolbar_html(
         icon("tag"),
         tag_count,
         tag_count,
+        file_filter,
         icon("code"),
         escape(&clone_url),
         icon("copy")
@@ -1275,21 +1529,10 @@ fn repo_sidebar_html(
         ));
     }
     if !commits.is_empty() {
-        let mut list = String::new();
-        for commit in commits.iter().take(5) {
-            list.push_str(&format!(
-                "<li><a class=\"commit-summary\" href=\"/r/{}/{}?ref={}\">{}</a><small><code>{}</code> &middot; {}</small></li>",
-                escape(&org.name),
-                escape(&repo.name),
-                escape_url(&commit.id),
-                escape(&commit.summary),
-                escape(commit.id.get(..7).unwrap_or(&commit.id)),
-                escape(&relative_time(commit.author.timestamp))
-            ));
-        }
+        let commits_url = commits_page_url(org, repo, target.spec(), 1);
         output.push_str(&format!(
-            "<section class=\"sidebar-card\" id=\"recent-commits\"><h2>Recent commits</h2><ul class=\"commit-list\">{}</ul></section>",
-            list
+            "<section class=\"sidebar-card\"><h2><a href=\"{}\">Recent commits &rarr;</a></h2></section>",
+            escape(&commits_url)
         ));
     }
     output.push_str(&command_section(state, identity, org, repo));
@@ -1331,8 +1574,8 @@ async fn render_path(
                 repo_sidebar_html(state, identity, org, repo, target, &visible_refs, &commits);
             let body = format!(
                 "{}{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-                repo_header_html(org, repo, target, &visible_refs),
-                repo_toolbar_html(state, org, repo, target, &visible_refs, path),
+                repo_header_html(org, repo, target, &visible_refs, "code"),
+                repo_toolbar_html(state, org, repo, target, &visible_refs, path, false),
                 main,
                 sidebar
             );
@@ -1470,8 +1713,8 @@ async fn render_blob(
             };
             let body = format!(
                 "{}{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\"><button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
-                repo_header_html(org, repo, target, &visible_refs),
-                repo_toolbar_html(state, org, repo, target, &visible_refs, path),
+                repo_header_html(org, repo, target, &visible_refs, "code"),
+                repo_toolbar_html(state, org, repo, target, &visible_refs, path, false),
                 breadcrumb_html(org, repo, target, path, false),
                 icon("file"),
                 escape(filename),
@@ -1546,12 +1789,14 @@ fn document_page(title: &str, identity: &Identity, context: Option<&str>, body: 
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{}</title>\
+         <link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/ui/logo/32.png\">\
+         <link rel=\"apple-touch-icon\" href=\"/ui/logo/128.png\">\
          <link rel=\"stylesheet\" href=\"/ui/site.css\">\
          <link rel=\"stylesheet\" href=\"/ui/editor.css\">\
          <script>(function(){{try{{var m=localStorage.getItem('grit-theme-mode')||'single';var t=localStorage.getItem('grit-theme')||'light';if(m==='system'){{t=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}}document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}}})();</script>\
          </head><body>\
          <header class=\"gh-header\"><div class=\"gh-header-inner\">\
-         <a class=\"gh-logo\" href=\"/\" aria-label=\"grit home\">{}</a>\
+         <a class=\"gh-logo\" href=\"/\" aria-label=\"grit home\"><img class=\"gh-logo-img\" src=\"/ui/logo/32.png\" srcset=\"/ui/logo/32.png 1x, /ui/logo/64.png 2x\" width=\"32\" height=\"32\" alt=\"\"></a>\
          <a class=\"gh-brand\" href=\"/\">grit</a>{}\
          <form class=\"gh-search\" action=\"/\" method=\"get\">\
          <input type=\"search\" name=\"q\" placeholder=\"Search repositories\" aria-label=\"Search repositories\">\
@@ -1562,7 +1807,6 @@ fn document_page(title: &str, identity: &Identity, context: Option<&str>, body: 
          <script src=\"/ui/site.js\" defer></script>\
          </body></html>",
         escape(title),
-        icon("logo"),
         context_html,
         account,
         body
@@ -1599,9 +1843,6 @@ fn avatar_name_html(name: &str, class: &str) -> String {
 
 fn icon(name: &str) -> &'static str {
     match name {
-        "logo" => {
-            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"32\" height=\"32\" fill=\"currentColor\"><path d=\"M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.48c-2.23.49-2.7-.95-2.7-.95-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.96 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.08-1.87 3.76-3.65 3.96.29.25.54.73.54 1.47v2.18c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z\"/></svg>"
-        }
         "repo" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5v-1.5h1.75V2H4.5a1 1 0 0 0-1 1v10.5c0 .28.22.5.5.5H7V15.5H4A2.5 2.5 0 0 1 1.5 13V3.5A1 1 0 0 1 2 2.5Z\"/><path d=\"M8 8h5v1.5H8z\"/></svg>"
         }

@@ -198,6 +198,92 @@ pre,
   flex: 0 0 auto;
 }
 
+.gh-logo-img {
+  display: block;
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+}
+
+html[data-theme="dark"] .gh-logo-img,
+html[data-theme="dark_high_contrast"] .gh-logo-img {
+  filter: invert(1);
+}
+
+.sidebar-card h2 a {
+  color: var(--fg);
+}
+
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.pagination .disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.commit-page-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.commit-page-row:last-child {
+  border-bottom: 0;
+}
+
+.commit-page-row:hover {
+  background: var(--bg-muted);
+}
+
+.commit-page-main {
+  min-width: 0;
+}
+
+.commit-page-title {
+  color: var(--fg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.commit-page-meta {
+  margin-top: 3px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.commit-page-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.commit-page-side code {
+  color: var(--fg-muted);
+  background: transparent;
+  padding: 0;
+}
+
+.commits-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0;
+}
+
 .gh-logo:hover {
   color: var(--fg-muted);
   text-decoration: none;
