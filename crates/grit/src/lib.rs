@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod config_files;
 pub mod enroute;
 pub mod hook_sig;
 pub mod html;

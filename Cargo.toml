@@ -30,6 +30,7 @@ sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time"] }
+toml = "1.2"
 tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
