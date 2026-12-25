@@ -222,9 +222,7 @@ pub fn parse_repo_defaults(text: &str) -> Result<RepoDefaultsFile, String> {
 
 pub fn parse_repo_file(path: &str, text: &str) -> Result<RepoFile, String> {
     let value: RepoFile = toml::from_str(text).map_err(|error| format!("parse {path}: {error}"))?;
-    if value.repo == RepoSection::default()
-        && !text.contains("[repo]")
-        && value.bindings.is_empty()
+    if value.repo == RepoSection::default() && !text.contains("[repo]") && value.bindings.is_empty()
     {
         return Err(format!("{path}: missing [repo] settings section"));
     }
@@ -283,7 +281,9 @@ pub fn validate_root_files(files: &BTreeMap<String, String>) -> Result<RootConfi
     for org in &orgs.orgs {
         validate_org_name(org)?;
         if org == ROOT_ORG {
-            return Err(format!("`{ROOT_ORG}` is reserved and cannot be listed in {ROOT_ORGS_FILE}"));
+            return Err(format!(
+                "`{ROOT_ORG}` is reserved and cannot be listed in {ROOT_ORGS_FILE}"
+            ));
         }
     }
     reject_unknown_root_toml(files)?;
@@ -372,7 +372,9 @@ fn validate_repo_defaults(defaults: &RepoDefaultsFile) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_repo_files(files: &BTreeMap<String, String>) -> Result<BTreeMap<String, RepoFile>, String> {
+fn parse_repo_files(
+    files: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, RepoFile>, String> {
     let mut repos = BTreeMap::new();
     for (path, text) in files {
         if let Some(rest) = path.strip_prefix("repos/")
@@ -386,9 +388,7 @@ fn parse_repo_files(files: &BTreeMap<String, String>) -> Result<BTreeMap<String,
             repos.insert(name.to_string(), repo);
             continue;
         }
-        if path.ends_with(".toml")
-            && !matches!(path.as_str(), ORG_FILE | DEFAULTS_FILE)
-        {
+        if path.ends_with(".toml") && !matches!(path.as_str(), ORG_FILE | DEFAULTS_FILE) {
             return Err(format!("unexpected configuration file `{path}`"));
         }
     }
@@ -434,7 +434,9 @@ fn resolve_repo(
     stack: &mut BTreeSet<String>,
 ) -> Result<ResolvedRepo, String> {
     if !stack.insert(name.to_string()) {
-        return Err(format!("repository config inheritance cycle includes `{name}`"));
+        return Err(format!(
+            "repository config inheritance cycle includes `{name}`"
+        ));
     }
     let file = repo_files
         .get(name)
@@ -485,19 +487,25 @@ fn resolve_repo(
             },
         },
     };
-    let default_branch = match &file.repo.default_branch {
-        Some(value) => normalize_branch(value)
-            .map_err(|error| format!("{}: {error}", repo_file_path(name)))?,
-        None => match base_branch {
-            Some(value) => value,
-            None => match &defaults.repo.default_branch {
-                Some(value) => normalize_branch(value)
-                    .map_err(|error| format!("{DEFAULTS_FILE}: {error}"))?,
-                None => "refs/heads/main".to_string(),
+    let default_branch =
+        match &file.repo.default_branch {
+            Some(value) => normalize_branch(value)
+                .map_err(|error| format!("{}: {error}", repo_file_path(name)))?,
+            None => match base_branch {
+                Some(value) => value,
+                None => match &defaults.repo.default_branch {
+                    Some(value) => normalize_branch(value)
+                        .map_err(|error| format!("{DEFAULTS_FILE}: {error}"))?,
+                    None => "refs/heads/main".to_string(),
+                },
             },
-        },
-    };
-    let archived = file.repo.archived.or(base_archived).or(defaults.repo.archived).unwrap_or(false);
+        };
+    let archived = file
+        .repo
+        .archived
+        .or(base_archived)
+        .or(defaults.repo.archived)
+        .unwrap_or(false);
 
     stack.remove(name);
     Ok(ResolvedRepo {

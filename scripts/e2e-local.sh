@@ -86,6 +86,7 @@ api = "127.0.0.1:${ENROUTE_API_PORT}"
 
 [hooks]
 enabled = ["authorize", "visible_refs", "pre_receive", "post_receive"]
+pre_receive_mode = "objects"
 endpoint_url = "http://127.0.0.1:${GRIT_PORT}/api/enroute/hooks"
 signing_key = "\${ENROUTE_HOOK_SIGNING_KEY}"
 

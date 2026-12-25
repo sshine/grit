@@ -3,8 +3,8 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ed25519_dalek::pkcs8::DecodePublicKey as _;
-use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
-use http::HeaderMap;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use http::{HeaderMap, HeaderValue};
 use sha2::{Digest as _, Sha256};
 
 const COVERED: &str = r#"("@method" "@authority" "@path" "content-digest")"#;
@@ -93,6 +93,34 @@ pub enum HookSigError {
     Digest,
     #[error("`{SIGNATURE_HEADER}` does not verify")]
     Mismatch,
+}
+
+/// Sign a covered request with an Ed25519 signing key. The returned headers
+/// contain `content-digest`, `signature-input` and `signature`; the caller
+/// sets the HTTP method/path/authority and body exactly as passed in
+/// `covered`.
+pub fn sign_headers(signing_key: &SigningKey, covered: &Covered<'_>) -> HeaderMap {
+    let digest = content_digest(covered.body);
+    let created = now_unix_secs();
+    let keyid = thumbprint(&signing_key.verifying_key());
+    let params = format!(
+        "(\"@method\" \"@authority\" \"@path\" \"content-digest\");created={created};keyid=\"{keyid}\""
+    );
+    let base = signature_base(covered, &digest, &params);
+    let signature = signing_key.sign(base.as_bytes());
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&digest) {
+        headers.insert(CONTENT_DIGEST_HEADER, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!("sig1={params}")) {
+        headers.insert(SIGNATURE_INPUT_HEADER, value);
+    }
+    if let Ok(value) =
+        HeaderValue::from_str(&format!("sig1=:{}:", STANDARD.encode(signature.to_bytes())))
+    {
+        headers.insert(SIGNATURE_HEADER, value);
+    }
+    headers
 }
 
 pub fn verify(

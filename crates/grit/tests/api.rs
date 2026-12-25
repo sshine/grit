@@ -58,9 +58,13 @@ async fn create_repo_requires_scope_binding_and_valid_token() -> Result<()> {
     assert_ne!(key, "repo-");
 
     let calls = harness.backend.calls();
-    assert_eq!(
-        calls.created,
-        vec![(key.clone(), "refs/heads/main".to_string())]
+    assert!(
+        calls
+            .created
+            .iter()
+            .any(|(created_key, branch)| created_key == &key && branch == "refs/heads/main"),
+        "created calls did not include the new repository: {:?}",
+        calls.created
     );
 
     let fetched = get(&harness.router, "/api/v1/orgs/acme/repos/widget", None).await?;
@@ -287,7 +291,7 @@ async fn changing_visibility_to_private_removes_preset_and_keeps_manual_bindings
     assert!(bindings.iter().any(|binding| {
         binding.subject == "user:bob"
             && binding.action == "contents:read"
-            && binding.origin == "manual"
+            && binding.origin == "config"
     }));
 
     Ok(())
@@ -391,7 +395,7 @@ async fn token_scope_is_a_ceiling_over_owner_bindings() -> Result<()> {
     )
     .await?;
     assert_eq!(allowed_binding.status, StatusCode::CREATED);
-    assert_eq!(allowed_binding.json()?["origin"], "manual");
+    assert_eq!(allowed_binding.json()?["origin"], "config");
 
     let allowed_visibility = put_json(
         &harness.router,
@@ -591,9 +595,15 @@ async fn rename_delete_and_default_branch_update_repo_and_backend() -> Result<()
     let id = created_json["id"]
         .as_i64()
         .ok_or_else(|| anyhow!("id missing"))?;
-    assert_eq!(
-        harness.backend.calls().created,
-        vec![(key.clone(), "refs/heads/main".to_string())]
+    assert!(
+        harness
+            .backend
+            .calls()
+            .created
+            .iter()
+            .any(|(created_key, branch)| created_key == &key && branch == "refs/heads/main"),
+        "created calls did not include the new repository: {:?}",
+        harness.backend.calls().created
     );
 
     let renamed = patch_json(

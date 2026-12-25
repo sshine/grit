@@ -18,6 +18,7 @@ const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/orgs/{org}/repos/{repo}/visibility",
     "/api/v1/orgs/{org}/repos/{repo}/bindings",
     "/api/v1/orgs/{org}/repos/{repo}/bindings/{id}",
+    "/api/v1/orgs/{org}/repos/{repo}/config",
     "/api/v1/orgs/{org}/repos/{repo}/refs",
     "/api/v1/orgs/{org}/repos/{repo}/commits",
     "/api/v1/orgs/{org}/repos/{repo}/tree",
@@ -120,6 +121,8 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
         "DiffView",
         "Action",
         "VisibilityPreset",
+        "ConfigDocView",
+        "ConfigFileView",
     ] {
         ensure!(
             schemas.contains_key(schema),

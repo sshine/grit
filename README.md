@@ -9,7 +9,30 @@ Grit is a minimal OIDC-first Git forge. ZITADEL authenticates humans, services a
 - **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md`), and a private gRPC client to Enroute.
 - **Scopes and bindings** combine by intersection. Token scopes cap what a call may do; policy bindings grant actions to subjects; ref patterns narrow both. Visibility presets expand into ordinary bindings rather than a separate visibility check.
 
-Detailed references: [docs/architecture.md](docs/architecture.md) and [docs/rbac.md](docs/rbac.md).
+Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md](docs/rbac.md) and [docs/config-repos.md](docs/config-repos.md).
+
+## Configuration repositories
+
+Settings are managed GitOps-style through reserved `_config` repositories:
+`_root/_config` holds instance settings, organisation templates and the
+organisation list, and every organisation has its own `org/_config` repository
+containing `org.toml`, `defaults.toml` and one `repos/<name>.toml` per
+repository. The configuration format is Grit-specific TOML (not HCL); see
+[docs/config-repos.md](docs/config-repos.md) for the schema, inheritance and
+permissions. The `_config` repositories in Enroute are the source of truth and
+SQLite is a rebuildable projection; API/CLI mutations create one commit per
+operation and direct Git pushes to `_config` are validated by hooks and applied
+automatically. Repository names starting with `_` are hidden from default
+listings and can be listed with `show_hidden=true` or `--show-hidden`;
+`_root/_config/config.toml` can toggle that default. The Helm chart defaults
+`gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to `true` while
+leaving them commented out in `values.yaml`, and applies a changed value through
+a checksum-named `apply-defaults` Job.
+
+A Leptos web editor is available at `/r/{org}/_config` (and
+`/r/_root/_config`), with read-only/greyed rendering for callers who can read
+but not write, a pinned save bar showing unapplied changes, and a leave-page
+warning for unsaved edits.
 
 ## Out of scope and later iterations
 
@@ -87,9 +110,12 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET .../repos/{repo}/tree?ref=&path=&depth=` | Tree entries; `depth` defaults to 1 |
 | `GET .../repos/{repo}/blob?ref=&path=` | Raw blob bytes (up to 8 MiB) |
 | `GET .../repos/{repo}/diff?commit=` | File changes for a commit |
+| `GET/PUT .../repos/{repo}/config` | Read or commit a `_config` repository document with `base_commit` CAS |
 | `POST /api/enroute/hooks` | Signed protobuf hook calls from Enroute |
+| `POST /internal/defaults` | Signed Helm defaults update from the chart Job |
 | `GET /` | HTML index of readable repositories |
-| `GET /r/{org}/{repo}?ref=&path=` | HTML repository page or blob view |
+| `GET /r/{org}/{repo}?ref=&path=` | HTML repository page, blob view or `_config` editor |
+| `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
 
 `GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus Git and API commands for that repository. Request bodies for creation and bindings:
 
@@ -116,6 +142,10 @@ The `grit` binary provides server and client commands:
   - `GRIT_OIDC_GROUPS_CLAIM` — token claim carrying groups
   - `GRIT_ENROUTE_URL` — private Enroute gRPC endpoint
   - `GRIT_BOOTSTRAP` — optional path to the bootstrap JSON file
+  - `GRIT_DEFAULTS` — optional path to a root `defaults.toml` used to seed `_root/_config/config.toml` when it does not exist yet
+- `grit --allow-config-mutations <command>` explicitly enables configuration mutations for one request when `gitops.allow_mutations` is `false`.
+- `grit config apply-defaults --server <url> --key signing-key.pem --file defaults.toml` sends a signed defaults update to `POST /internal/defaults`; the Helm chart runs this from its apply-defaults Job.
+- `grit repo list --org <org> --show-hidden` includes hidden underscore-prefixed repositories such as `_config`.
 - `grit login` runs OIDC login as a ZITADEL public client using PKCE on loopback port 18090 or `--device` for headless machines. It talks to ZITADEL directly and stores its own access and refresh tokens locally; no token files or helper scripts are distributed between users.
 - `grit token` gets the current access token for scripts and Git.
 - `grit logout` removes stored tokens.
@@ -179,7 +209,7 @@ The Helm chart lives in `charts/grit/` in this repository. It is vendored into `
 
 The chart renders Grit and Enroute, OIDC settings, bootstrap configuration, hook verification keys and persistent volume claims. Enroute's Git listener is exposed behind TLS; its gRPC API stays cluster-private and Grit reaches it over the cluster network. Enroute is 0.x, so its storage and configuration contract may change, and its gRPC listener has no TLS or authentication of its own.
 
-The default chart layout runs a single Enroute node and a single Grit instance with SQLite on a persistent volume.
+The default chart layout runs a single Enroute node and a single Grit instance with SQLite on a persistent volume. The chart renders a `defaults` ConfigMap from the commented-out `gitops` values (`allowConfigMutations` and `hideUnderscoreRepos`, both defaulting to `true`) and a checksum-named post-install/post-upgrade Job that applies changes through `grit config apply-defaults`; unchanged values do not produce a new Job on redeploy.
 
 ## Development and verification
 
@@ -192,13 +222,15 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 - `just run` / `cargo run -- serve` starts the server locally. Configure it with the `GRIT_*` environment variables listed above.
 - `just fmt`, `just lint` and `just check` format, run Clippy and run the format/lint/test sequence.
 - `just helm-lint` / `helm lint charts/grit` checks the chart.
+- The configuration editor frontend lives in the standalone `crates/grit-ui/` Cargo workspace; its committed `dist/` bundle is copied to `crates/grit/assets/` and embedded by the server. Rebuild instructions are in `crates/grit-ui/README.md`.
 - `nix build .#grit-image` builds the OCI image archive with `pkgs.dockerTools`, suitable for loading into rootless Podman and pushing to a registry.
 - Registry publishing uses the zot registry at `cr.shine.town`. Sign in at `https://cr.shine.town` with ZITADEL, create an API key, and store it in the system keyring with `just zot-seed` (`secretspec set ZOT_API_KEY --provider keyring`). `just zot-auth` logs skopeo in using that key, and `just push [tag]` builds the image and pushes `:latest`, the optional version tag, and the short git sha to `cr.shine.town/sshine/grit`. The Kubernetes deployment tracks `:latest` with Keel force + match-tag, so no semantic version tag is required.
 - `just flake-check` / `nix flake check` evaluates the flake.
 
 ## Known limits
 
-- The HTML view is read-only and deliberately crude; the API and CLI are the primary interface.
+- The general HTML view is still deliberately crude; the API and CLI are the primary interface, apart from the Leptos configuration editor for `_config` repositories.
+- There is no external Terraform/OpenTofu provider yet; the GitOps configuration repositories and TOML schema are the built-in interface.
 - There are no issues, pull requests, reviews, releases or wikis.
 - There is no package or container registry, search, webhooks, CI integration, merge queue or rich web UI yet.
 - `visible_refs` hides ref names, not objects. A caller who already knows a hidden object id can still fetch it; use a separate repository when secrecy must cover object ids.

@@ -19,9 +19,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, TokenVerifier};
-use crate::config_files::RootConfigFile;
-use crate::enroute::{BackendError, GitBackend, RefsView, TreeView};
-use crate::gitops::GitOps;
+use crate::config_files::{
+    self, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, ROOT_ORG, RepoFile, RepoSection, RootConfigFile,
+};
+use crate::enroute::{BackendError, CreatedCommit, GitBackend, RefsView, TreeView};
+use crate::gitops::{ConfigDocView, ConfigFileView, GitOps, GitOpsError};
 use crate::hook_sig::{self, HookVerifyingKey};
 use crate::model::{
     Action, AuditEvent, BindingRecord, Identity, OrgRecord, RepoRecord, VisibilityPreset,
@@ -34,6 +36,7 @@ use crate::webauth::WebAuth;
 
 pub const SESSION_COOKIE: &str = "grit_session";
 const HOOK_PATH: &str = "/api/enroute/hooks";
+const ALLOW_MUTATIONS_HEADER: &str = "x-grit-allow-mutations";
 const GIT_CHALLENGE: &str = "Basic realm=\"grit\"";
 const GIT_HELP: &str =
     "Authenticate with ZITADEL: run `grit login`, then configure `grit git-credential`.\n";
@@ -141,6 +144,11 @@ impl AppState {
                 delete_with(delete_repo_binding, doc_delete_repo_binding),
             )
             .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/config",
+                get_with(get_repo_config, doc_get_repo_config)
+                    .put_with(update_repo_config, doc_update_repo_config),
+            )
+            .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/refs",
                 get_with(list_refs, doc_list_refs),
             )
@@ -161,6 +169,13 @@ impl AppState {
                 get_with(get_diff, doc_get_diff),
             )
             .route(HOOK_PATH, axum::routing::post(enroute_hook))
+            .route(
+                "/internal/defaults",
+                axum::routing::post(apply_defaults_endpoint),
+            )
+            .route("/ui/app.js", axum::routing::get(crate::html::ui_js))
+            .route("/ui/app_bg.wasm", axum::routing::get(crate::html::ui_wasm))
+            .route("/ui/editor.css", axum::routing::get(crate::html::ui_css))
             .route("/", axum::routing::get(crate::html::landing))
             .route("/login", axum::routing::get(crate::html::login))
             .route(
@@ -171,6 +186,10 @@ impl AppState {
             .route(
                 "/r/{org}/{repo}",
                 axum::routing::get(crate::html::repo_page),
+            )
+            .route(
+                "/r/{org}/{repo}/config",
+                axum::routing::get(crate::html::config_page),
             );
         let router = app.finish_api_with(&mut api, |api| {
             api.security_scheme(
@@ -367,6 +386,24 @@ impl From<StoreError> for ApiError {
     }
 }
 
+impl From<String> for ApiError {
+    fn from(error: String) -> Self {
+        ApiError::bad_request(error)
+    }
+}
+
+impl From<GitOpsError> for ApiError {
+    fn from(error: GitOpsError) -> Self {
+        match error {
+            GitOpsError::Store(error) => ApiError::from(error),
+            GitOpsError::Backend(error) => map_backend_error(error),
+            GitOpsError::Config(message) => ApiError::bad_request(message),
+            GitOpsError::Conflict(message) => ApiError::conflict(message),
+            GitOpsError::NotFound(message) => ApiError::not_found(message),
+        }
+    }
+}
+
 pub fn extract_token(headers: &HeaderMap) -> Result<Option<String>, String> {
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return Ok(None);
@@ -411,7 +448,13 @@ pub async fn authenticate_optional(
             .verify(&token)
             .await
             .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
-        Ok(None) => Ok(Identity::anonymous()),
+        Ok(None) => match session_token(headers) {
+            Some(token) => match state.verifier.verify(&token).await {
+                Ok(identity) => Ok(identity),
+                Err(_) => Ok(Identity::anonymous()),
+            },
+            None => Ok(Identity::anonymous()),
+        },
         Err(message) => Err(ApiError::unauthorized(message)),
     }
 }
@@ -426,7 +469,14 @@ pub async fn authenticate_required(
             .verify(&token)
             .await
             .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
-        Ok(None) => Err(ApiError::unauthorized("missing bearer token")),
+        Ok(None) => match session_token(headers) {
+            Some(token) => state
+                .verifier
+                .verify(&token)
+                .await
+                .map_err(|error| ApiError::unauthorized(auth_error_message(&error))),
+            None => Err(ApiError::unauthorized("missing bearer token")),
+        },
         Err(message) => Err(ApiError::unauthorized(message)),
     }
 }
@@ -478,6 +528,111 @@ fn auth_error_message(error: &AuthError) -> String {
     }
 }
 
+fn policy_allowed_for(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: Option<&RepoRecord>,
+    action: Action,
+    refname: Option<&str>,
+) -> Result<Result<(), String>, String> {
+    let bindings = match repo {
+        Some(repo) => state
+            .store
+            .list_bindings_for_repo(org.id, repo.id)
+            .map_err(|error| error.to_string())?,
+        None => state
+            .store
+            .list_bindings_for_org(org.id)
+            .map_err(|error| error.to_string())?,
+    };
+    Ok(Policy::evaluate(
+        identity, &bindings, action, &org.name, repo, refname,
+    ))
+}
+
+fn evaluate_access_outcome(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: Option<&RepoRecord>,
+    action: Action,
+    refname: Option<&str>,
+) -> Result<Result<(), String>, String> {
+    let normal = policy_allowed_for(state, identity, org, repo, action, refname)?;
+    if normal.is_ok() {
+        return Ok(normal);
+    }
+    let Some(repo) = repo else {
+        return Ok(normal);
+    };
+    if repo.name != CONFIG_REPO || !matches!(action, Action::ContentsRead | Action::ContentsWrite) {
+        return Ok(normal);
+    }
+    if org.name == ROOT_ORG {
+        for candidate in state.store.list_orgs().map_err(|error| error.to_string())? {
+            let outcome =
+                policy_allowed_for(state, identity, &candidate, None, Action::OrgManage, None)?;
+            if outcome.is_ok() {
+                return Ok(Ok(()));
+            }
+            for candidate_repo in state
+                .store
+                .list_repos(candidate.id)
+                .map_err(|error| error.to_string())?
+            {
+                let outcome = policy_allowed_for(
+                    state,
+                    identity,
+                    &candidate,
+                    Some(&candidate_repo),
+                    Action::RepoManage,
+                    None,
+                )?;
+                if outcome.is_ok() {
+                    return Ok(Ok(()));
+                }
+            }
+        }
+        return Ok(normal);
+    }
+    let org_manage = policy_allowed_for(state, identity, org, None, Action::OrgManage, None)?;
+    if org_manage.is_ok() {
+        return Ok(Ok(()));
+    }
+    for candidate_repo in state
+        .store
+        .list_repos(org.id)
+        .map_err(|error| error.to_string())?
+    {
+        let outcome = policy_allowed_for(
+            state,
+            identity,
+            org,
+            Some(&candidate_repo),
+            Action::RepoManage,
+            None,
+        )?;
+        if outcome.is_ok() {
+            return Ok(Ok(()));
+        }
+    }
+    Ok(normal)
+}
+
+pub fn policy_allows(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: Option<&RepoRecord>,
+    action: Action,
+    refname: Option<&str>,
+) -> Result<bool, ApiError> {
+    let outcome = evaluate_access_outcome(state, identity, org, repo, action, refname)
+        .map_err(ApiError::internal)?;
+    Ok(outcome.is_ok())
+}
+
 pub fn evaluate_access(
     state: &AppState,
     identity: &Identity,
@@ -486,12 +641,8 @@ pub fn evaluate_access(
     action: Action,
     refname: Option<&str>,
 ) -> Result<(), AccessError> {
-    let bindings_result = match repo {
-        Some(repo) => state.store.list_bindings_for_repo(org.id, repo.id),
-        None => state.store.list_bindings_for_org(org.id),
-    };
-    let bindings = bindings_result.map_err(|error| AccessError::Internal(error.to_string()))?;
-    let outcome = Policy::evaluate(identity, &bindings, action, &org.name, repo, refname);
+    let outcome = evaluate_access_outcome(state, identity, org, repo, action, refname)
+        .map_err(AccessError::Internal)?;
     let audit_outcome = outcome.as_ref().map(|_| ()).map_err(String::as_str);
     record_audit(
         state,
@@ -561,6 +712,216 @@ fn require_allowed(
 ) -> Result<(), ApiError> {
     evaluate_access(state, identity, org, repo, action, refname)
         .map_err(|error| map_access_error(error, identity.anonymous))
+}
+
+fn require_mutations_enabled(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if state.gitops.mutations_allowed()? {
+        return Ok(());
+    }
+    if headers
+        .get(ALLOW_MUTATIONS_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "configuration mutations are disabled; set gitops.allow_mutations=true in _root/_config/config.toml or explicitly enable this request",
+    ))
+}
+
+async fn ensure_org_config_repo(state: &AppState, org: &OrgRecord) -> Result<RepoRecord, ApiError> {
+    state
+        .gitops
+        .ensure_org_config(org, None)
+        .await
+        .map_err(ApiError::from)
+}
+
+async fn find_config_repo_for_route(
+    state: &AppState,
+    org_name: &str,
+    repo_name: &str,
+) -> Result<(OrgRecord, RepoRecord), ApiError> {
+    let org = if org_name == ROOT_ORG && state.store.find_org(org_name)?.is_none() {
+        let org = state.gitops.ensure_root_org().await?;
+        let names = state
+            .store
+            .list_orgs()?
+            .into_iter()
+            .filter(|org| org.name != ROOT_ORG)
+            .map(|org| org.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        state.gitops.ensure_root_config(&names).await?;
+        org
+    } else {
+        find_org(state, org_name).await?
+    };
+    let repo = match state.store.find_repo(&org.name, repo_name)? {
+        Some(repo) => repo,
+        None if repo_name == CONFIG_REPO => ensure_org_config_repo(state, &org).await?,
+        None => {
+            return Err(ApiError::not_found(format!(
+                "repository `{}/{}` not found",
+                org.name, repo_name
+            )));
+        }
+    };
+    if repo.name != CONFIG_REPO {
+        return Err(ApiError::bad_request(
+            "only the reserved `_config` repositories expose configuration documents",
+        ));
+    }
+    Ok((org, repo))
+}
+
+async fn load_org_config(
+    state: &AppState,
+    org: &OrgRecord,
+) -> Result<
+    (
+        RepoRecord,
+        Option<String>,
+        std::collections::BTreeMap<String, String>,
+    ),
+    ApiError,
+> {
+    let repo = ensure_org_config_repo(state, org).await?;
+    let (head, files) = state.gitops.load_files(&repo).await?;
+    Ok((repo, head, files))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_org_config(
+    state: &AppState,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    head: Option<&str>,
+    files: &std::collections::BTreeMap<String, String>,
+    allow_delete: bool,
+    message: &str,
+    identity: &Identity,
+) -> Result<CreatedCommit, ApiError> {
+    state
+        .gitops
+        .commit_tree(
+            org,
+            repo,
+            head,
+            files,
+            allow_delete,
+            message,
+            &identity.commit_identity(),
+        )
+        .await
+        .map_err(ApiError::from)
+}
+
+fn identity_manages_org(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+) -> Result<bool, ApiError> {
+    policy_allows(state, identity, org, None, Action::OrgManage, None)
+}
+
+fn identity_manages_repo(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<bool, ApiError> {
+    policy_allows(state, identity, org, Some(repo), Action::RepoManage, None)
+}
+
+fn identity_manages_any_org(state: &AppState, identity: &Identity) -> Result<bool, ApiError> {
+    for org in state.store.list_orgs()? {
+        if identity_manages_org(state, identity, &org)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn config_file_editable(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    config_repo: &RepoRecord,
+    path: &str,
+) -> Result<bool, ApiError> {
+    if org.name == ROOT_ORG {
+        return identity_manages_any_org(state, identity);
+    }
+    if path == ORG_FILE || path == DEFAULTS_FILE {
+        return identity_manages_org(state, identity, org);
+    }
+    if let Some(rest) = path.strip_prefix("repos/")
+        && let Some(name) = rest.strip_suffix(".toml")
+    {
+        if name == CONFIG_REPO {
+            return Ok(identity_manages_org(state, identity, org)?
+                || identity_manages_repo(state, identity, org, config_repo)?);
+        }
+        if let Some(repo) = state.store.find_repo(&org.name, name)? {
+            return Ok(identity_manages_org(state, identity, org)?
+                || identity_manages_repo(state, identity, org, &repo)?);
+        }
+        return identity_manages_org(state, identity, org);
+    }
+    policy_allows(
+        state,
+        identity,
+        org,
+        Some(config_repo),
+        Action::ContentsWrite,
+        None,
+    )
+}
+
+fn config_write_allowed(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    config_repo: &RepoRecord,
+) -> Result<bool, ApiError> {
+    if org.name == ROOT_ORG {
+        return identity_manages_any_org(state, identity);
+    }
+    policy_allows(
+        state,
+        identity,
+        org,
+        Some(config_repo),
+        Action::ContentsWrite,
+        None,
+    )
+}
+
+async fn config_doc(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<ConfigDocView, ApiError> {
+    let (head, files) = state.gitops.load_files(repo).await?;
+    let can_edit = config_write_allowed(state, identity, org, repo)?;
+    let mut views = Vec::new();
+    for (path, content) in files {
+        let editable = can_edit && config_file_editable(state, identity, org, repo, &path)?;
+        views.push(ConfigFileView {
+            path,
+            content,
+            editable,
+        });
+    }
+    Ok(ConfigDocView {
+        org: org.name.clone(),
+        repo: repo.name.clone(),
+        head: head.unwrap_or_default(),
+        can_edit,
+        files: views,
+    })
 }
 
 /// Liveness status.
@@ -643,13 +1004,26 @@ async fn me(
     }))))
 }
 
+#[derive(Deserialize, JsonSchema, Default)]
+pub struct ShowHiddenQuery {
+    /// Include underscore-prefixed hidden repositories and the reserved `_root`
+    /// organisation in listings.
+    #[serde(default, alias = "show-hidden")]
+    pub show_hidden: Option<bool>,
+}
+
 async fn list_orgs(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ShowHiddenQuery>,
 ) -> Result<Json<Vec<OrgRecord>>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
+    let show_hidden = query.show_hidden.unwrap_or(false);
     let mut visible = Vec::new();
     for org in state.store.list_orgs()? {
+        if org.name == ROOT_ORG && !show_hidden {
+            continue;
+        }
         let mut can_read =
             match evaluate_access(&state, &identity, &org, None, Action::OrgRead, None) {
                 Ok(()) => true,
@@ -716,8 +1090,26 @@ async fn rename_org(
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
     require_allowed(&state, &identity, &org, None, Action::OrgManage, None)?;
+    require_mutations_enabled(&state, &headers)?;
     validate_org_name(&body.name)?;
-    let updated = state.store.rename_org(org.id, &body.name)?;
+    if org.name == ROOT_ORG || body.name == ROOT_ORG {
+        return Err(ApiError::bad_request(
+            "the reserved `_root` organisation cannot be renamed or replaced",
+        ));
+    }
+    if state.store.find_org(&body.name)?.is_some() && body.name != org.name {
+        return Err(ApiError::conflict(format!(
+            "organisation `{}` already exists",
+            body.name
+        )));
+    }
+    if state.store.find_repo(&org.name, CONFIG_REPO)?.is_none() {
+        ensure_org_config_repo(&state, &org).await?;
+    }
+    let updated = state
+        .gitops
+        .rename_org(&org, &body.name, &identity.commit_identity())
+        .await?;
     Ok(Json(updated))
 }
 
@@ -826,23 +1218,53 @@ async fn create_repo(
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
     validate_repo_name(&body.name)?;
+    if config_files::is_reserved_repo_name(&body.name) {
+        return Err(ApiError::conflict(format!(
+            "repository name `{}` is reserved",
+            body.name
+        )));
+    }
     require_allowed(&state, &identity, &org, None, Action::RepoCreate, None)?;
+    require_mutations_enabled(&state, &headers)?;
     let default_branch =
         normalize_branch(body.default_branch.as_deref().unwrap_or("refs/heads/main"))?;
     let visibility = body.visibility.unwrap_or(VisibilityPreset::Private);
-    let storage_key = format!("repo-{}", Uuid::new_v4());
-    let repo =
-        state
-            .store
-            .create_repo(&org, &body.name, &storage_key, &default_branch, &visibility)?;
-    if let Err(error) = state
-        .backend
-        .create_repository(&repo.storage_key, &repo.default_branch)
-        .await
-    {
-        let _ = state.store.delete_repo(org.id, repo.id);
-        return Err(map_backend_error(error));
+    if state.store.find_repo(&org.name, &body.name)?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "repository `{}/{}` already exists",
+            org.name, body.name
+        )));
     }
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let repo_file = RepoFile {
+        repo: RepoSection {
+            storage_key: Some(format!("repo-{}", Uuid::new_v4())),
+            extends: None,
+            visibility: Some(visibility.as_str().to_string()),
+            default_branch: Some(default_branch.clone()),
+            archived: Some(false),
+        },
+        bindings: Vec::new(),
+    };
+    files.insert(
+        config_files::repo_file_path(&body.name),
+        config_files::render_repo_file(&repo_file)?,
+    );
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        false,
+        &format!("Create repository {}/{}", org.name, body.name),
+        &identity,
+    )
+    .await?;
+    let repo = state
+        .store
+        .find_repo(&org.name, &body.name)?
+        .ok_or_else(|| ApiError::internal("repository was not projected from configuration"))?;
     Ok((StatusCode::CREATED, Json(repo)))
 }
 
@@ -850,11 +1272,17 @@ async fn list_repos(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(OrgPath { org: org_name }): Path<OrgPath>,
+    Query(query): Query<ShowHiddenQuery>,
 ) -> Result<Json<Vec<RepoRecord>>, ApiError> {
     let identity = authenticate_optional(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
+    let show_hidden = query.show_hidden.unwrap_or(false);
+    let hide_underscores = state.gitops.hide_underscore_repos()?;
     let mut visible = Vec::new();
     for repo in state.store.list_repos(org.id)? {
+        if repo.hidden && hide_underscores && !show_hidden {
+            continue;
+        }
         match evaluate_access(
             &state,
             &identity,
@@ -901,6 +1329,9 @@ struct PatchRepoBody {
     /// New default branch; accepts a short name or `refs/heads/...`.
     #[serde(default)]
     default_branch: Option<String>,
+    /// Whether the repository is archived.
+    #[serde(default)]
+    archived: Option<bool>,
 }
 
 async fn patch_repo(
@@ -923,9 +1354,21 @@ async fn patch_repo(
         Action::RepoManage,
         None,
     )?;
+    require_mutations_enabled(&state, &headers)?;
+    if repo.name == CONFIG_REPO
+        && (body.name.is_some() && body.name.as_deref() != Some(repo.name.as_str())
+            || body.default_branch.is_some())
+    {
+        return Err(ApiError::bad_request(
+            "the reserved `_config` repository cannot be renamed or have its branch changed through the repository API",
+        ));
+    }
     let new_name = match body.name {
         Some(name) => {
             validate_repo_name(&name)?;
+            if config_files::is_reserved_repo_name(&name) && name != repo.name {
+                return Err(ApiError::conflict("repository name `_config` is reserved"));
+            }
             if name != repo.name
                 && let Some(existing) = state.store.find_repo(&org.name, &name)?
                 && existing.id != repo.id
@@ -939,21 +1382,35 @@ async fn patch_repo(
         }
         None => None,
     };
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let old_path = config_files::repo_file_path(&repo.name);
+    let text = files
+        .remove(&old_path)
+        .ok_or_else(|| ApiError::internal(format!("missing configuration for {old_path}")))?;
+    let mut repo_file = config_files::parse_repo_file(&old_path, &text)?;
     if let Some(branch) = body.default_branch {
-        let branch = normalize_branch(&branch)?;
-        state
-            .backend
-            .set_default_branch(&repo.storage_key, &branch)
-            .await
-            .map_err(map_backend_error)?;
-        state.store.set_default_branch(repo.id, &branch)?;
+        repo_file.repo.default_branch = Some(normalize_branch(&branch)?);
     }
-    if let Some(name) = new_name {
-        let _ = state.store.rename_repo(repo.id, &name)?;
+    if let Some(archived) = body.archived {
+        repo_file.repo.archived = Some(archived);
     }
+    let target_name = new_name.unwrap_or_else(|| repo.name.clone());
+    let new_path = config_files::repo_file_path(&target_name);
+    files.insert(new_path, config_files::render_repo_file(&repo_file)?);
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        true,
+        &format!("Update repository {}/{}", org.name, target_name),
+        &identity,
+    )
+    .await?;
     let updated = state
         .store
-        .find_repo_by_id(repo.id)?
+        .find_repo(&org.name, &target_name)?
         .ok_or_else(|| ApiError::not_found("repository disappeared"))?;
     Ok(Json(updated))
 }
@@ -977,12 +1434,26 @@ async fn delete_repo(
         Action::RepoManage,
         None,
     )?;
-    state
-        .backend
-        .delete_repository(&repo.storage_key)
-        .await
-        .map_err(map_backend_error)?;
-    let _ = state.store.delete_repo(org.id, repo.id)?;
+    require_mutations_enabled(&state, &headers)?;
+    if repo.name == CONFIG_REPO {
+        return Err(ApiError::forbidden(
+            "the reserved `_config` repository cannot be deleted",
+        ));
+    }
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    files.remove(&config_files::repo_file_path(&repo.name));
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        true,
+        &format!("Delete repository {}/{}", org.name, repo.name),
+        &identity,
+    )
+    .await?;
+    state.gitops.delete_repo_storage(&org, &repo).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1012,7 +1483,30 @@ async fn set_visibility(
         Action::RepoManage,
         None,
     )?;
-    let updated = state.store.set_visibility(org.id, repo.id, &body.preset)?;
+    require_mutations_enabled(&state, &headers)?;
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let path = config_files::repo_file_path(&repo.name);
+    let text = files
+        .get(&path)
+        .ok_or_else(|| ApiError::internal(format!("missing configuration for {path}")))?;
+    let mut repo_file = config_files::parse_repo_file(&path, text)?;
+    repo_file.repo.visibility = Some(body.preset.as_str().to_string());
+    files.insert(path, config_files::render_repo_file(&repo_file)?);
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        false,
+        &format!("Set visibility of {}/{}", org.name, repo.name),
+        &identity,
+    )
+    .await?;
+    let updated = state
+        .store
+        .find_repo(&org.name, &repo.name)?
+        .ok_or_else(|| ApiError::not_found("repository disappeared"))?;
     Ok(Json(updated))
 }
 
@@ -1052,6 +1546,42 @@ async fn list_repo_bindings(
     Ok(Json(state.store.list_bindings_for_repo(org.id, repo.id)?))
 }
 
+fn binding_spec_from_body(body: &BindingBody) -> Result<config_files::BindingSpec, ApiError> {
+    let spec = config_files::BindingSpec {
+        subject: body.subject.clone(),
+        action: body.action.clone(),
+        ref_pattern: body.ref_pattern.clone(),
+    };
+    let validated = spec.validate().map_err(ApiError::bad_request)?;
+    Ok(config_files::BindingSpec {
+        subject: validated.subject,
+        action: validated.action.as_str().to_string(),
+        ref_pattern: validated.ref_pattern,
+    })
+}
+
+fn find_binding_by_id(
+    state: &AppState,
+    org: &OrgRecord,
+    repo: Option<&RepoRecord>,
+    id: i64,
+) -> Result<BindingRecord, ApiError> {
+    let bindings = match repo {
+        Some(repo) => state.store.list_bindings_for_repo(org.id, repo.id)?,
+        None => state.store.list_bindings_for_org(org.id)?,
+    };
+    bindings
+        .into_iter()
+        .find(|binding| {
+            binding.id == id
+                && match repo {
+                    Some(_) => binding.repo_id.is_some(),
+                    None => binding.repo_id.is_none(),
+                }
+        })
+        .ok_or_else(|| ApiError::not_found("binding not found"))
+}
+
 async fn add_repo_binding(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1072,18 +1602,41 @@ async fn add_repo_binding(
         Action::RepoManage,
         None,
     )?;
-    let action: Action = body
-        .action
-        .parse()
-        .map_err(|message: String| ApiError::bad_request(message))?;
-    let binding = state.store.add_binding(
-        org.id,
-        Some(repo.id),
-        &body.subject,
-        action,
-        body.ref_pattern.as_deref(),
-        "manual",
-    )?;
+    require_mutations_enabled(&state, &headers)?;
+    let spec = binding_spec_from_body(&body)?;
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let path = config_files::repo_file_path(&repo.name);
+    let text = files
+        .get(&path)
+        .ok_or_else(|| ApiError::internal(format!("missing configuration for {path}")))?;
+    let mut repo_file = config_files::parse_repo_file(&path, text)?;
+    if repo_file.bindings.iter().any(|binding| binding == &spec) {
+        return Err(ApiError::conflict("binding already exists"));
+    }
+    repo_file.bindings.push(spec.clone());
+    files.insert(path, config_files::render_repo_file(&repo_file)?);
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        false,
+        &format!("Add binding on {}/{}", org.name, repo.name),
+        &identity,
+    )
+    .await?;
+    let binding = state
+        .store
+        .list_bindings_for_repo(org.id, repo.id)?
+        .into_iter()
+        .find(|binding| {
+            binding.repo_id.is_some()
+                && binding.subject == spec.subject
+                && binding.action == spec.action
+                && binding.ref_pattern == spec.ref_pattern
+        })
+        .ok_or_else(|| ApiError::internal("binding was not projected from configuration"))?;
     Ok((StatusCode::CREATED, Json(binding)))
 }
 
@@ -1107,11 +1660,37 @@ async fn delete_repo_binding(
         Action::RepoManage,
         None,
     )?;
-    if state.store.delete_binding(org.id, Some(repo.id), id)? {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found("binding not found"))
+    require_mutations_enabled(&state, &headers)?;
+    let binding = find_binding_by_id(&state, &org, Some(&repo), id)?;
+    if binding.origin.starts_with("preset:") {
+        return Err(ApiError::conflict(
+            "preset bindings are managed by the repository visibility",
+        ));
     }
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let path = config_files::repo_file_path(&repo.name);
+    let text = files
+        .get(&path)
+        .ok_or_else(|| ApiError::internal(format!("missing configuration for {path}")))?;
+    let mut repo_file = config_files::parse_repo_file(&path, text)?;
+    repo_file.bindings.retain(|spec| {
+        !(spec.subject == binding.subject
+            && spec.action == binding.action
+            && spec.ref_pattern == binding.ref_pattern)
+    });
+    files.insert(path, config_files::render_repo_file(&repo_file)?);
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        false,
+        &format!("Remove binding on {}/{}", org.name, repo.name),
+        &identity,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_org_bindings(
@@ -1134,18 +1713,42 @@ async fn add_org_binding(
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
     require_allowed(&state, &identity, &org, None, Action::OrgManage, None)?;
-    let action: Action = body
-        .action
-        .parse()
-        .map_err(|message: String| ApiError::bad_request(message))?;
-    let binding = state.store.add_binding(
-        org.id,
-        None,
-        &body.subject,
-        action,
-        body.ref_pattern.as_deref(),
-        "manual",
-    )?;
+    require_mutations_enabled(&state, &headers)?;
+    let spec = binding_spec_from_body(&body)?;
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let text = files
+        .get(ORG_FILE)
+        .ok_or_else(|| ApiError::internal("organisation configuration is missing"))?;
+    let mut org_file = config_files::parse_org_file(text)?;
+    if org_file.bindings.iter().any(|binding| binding == &spec) {
+        return Err(ApiError::conflict("binding already exists"));
+    }
+    org_file.bindings.push(spec.clone());
+    files.insert(
+        ORG_FILE.to_string(),
+        config_files::render_org_file(&org_file)?,
+    );
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        false,
+        &format!("Add organisation binding on {}", org.name),
+        &identity,
+    )
+    .await?;
+    let binding = state
+        .store
+        .list_bindings_for_org(org.id)?
+        .into_iter()
+        .find(|binding| {
+            binding.subject == spec.subject
+                && binding.action == spec.action
+                && binding.ref_pattern == spec.ref_pattern
+        })
+        .ok_or_else(|| ApiError::internal("binding was not projected from configuration"))?;
     Ok((StatusCode::CREATED, Json(binding)))
 }
 
@@ -1157,10 +1760,185 @@ async fn delete_org_binding(
     let identity = authenticate_required(&state, &headers).await?;
     let org = find_org(&state, &org_name).await?;
     require_allowed(&state, &identity, &org, None, Action::OrgManage, None)?;
-    if state.store.delete_binding(org.id, None, id)? {
-        Ok(StatusCode::NO_CONTENT)
+    require_mutations_enabled(&state, &headers)?;
+    let binding = find_binding_by_id(&state, &org, None, id)?;
+    let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let text = files
+        .get(ORG_FILE)
+        .ok_or_else(|| ApiError::internal("organisation configuration is missing"))?;
+    let mut org_file = config_files::parse_org_file(text)?;
+    org_file.bindings.retain(|spec| {
+        !(spec.subject == binding.subject
+            && spec.action == binding.action
+            && spec.ref_pattern == binding.ref_pattern)
+    });
+    files.insert(
+        ORG_FILE.to_string(),
+        config_files::render_org_file(&org_file)?,
+    );
+    commit_org_config(
+        &state,
+        &org,
+        &config_repo,
+        head.as_deref(),
+        &files,
+        false,
+        &format!("Remove organisation binding on {}", org.name),
+        &identity,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_repo_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+) -> Result<Json<ConfigDocView>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let (org, repo) = find_config_repo_for_route(&state, &org_name, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    )?;
+    Ok(Json(config_doc(&state, &identity, &org, &repo).await?))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConfigUpdateFile {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConfigUpdateBody {
+    base_commit: String,
+    #[serde(default)]
+    message: Option<String>,
+    files: Vec<ConfigUpdateFile>,
+}
+
+async fn update_repo_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Json(body): Json<ConfigUpdateBody>,
+) -> Result<Json<ConfigDocView>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let (org, repo) = find_config_repo_for_route(&state, &org_name, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsWrite,
+        None,
+    )?;
+    require_mutations_enabled(&state, &headers)?;
+    let (head, mut new_files) = state.gitops.load_files(&repo).await?;
+    for file in &body.files {
+        validate_config_path(&file.path)?;
+        if !config_file_editable(&state, &identity, &org, &repo, &file.path)? {
+            return Err(ApiError::forbidden(format!(
+                "caller may not edit configuration file `{}`",
+                file.path
+            )));
+        }
+        new_files.insert(file.path.clone(), file.content.clone());
+    }
+    let base = if body.base_commit.is_empty() {
+        None
     } else {
-        Err(ApiError::not_found("binding not found"))
+        Some(body.base_commit.as_str())
+    };
+    if let Some(base) = base
+        && head.as_deref() != Some(base)
+    {
+        return Err(ApiError::conflict(
+            "configuration changed since it was loaded",
+        ));
+    }
+    state
+        .gitops
+        .commit_tree(
+            &org,
+            &repo,
+            base,
+            &new_files,
+            false,
+            body.message
+                .as_deref()
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("Update grit configuration"),
+            &identity.commit_identity(),
+        )
+        .await?;
+    Ok(Json(config_doc(&state, &identity, &org, &repo).await?))
+}
+
+fn validate_config_path(path: &str) -> Result<(), ApiError> {
+    let valid = !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    if valid {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(format!(
+            "invalid configuration path `{path}`"
+        )))
+    }
+}
+
+async fn apply_defaults_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let authority = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.hook_authority.clone());
+    let covered = hook_sig::Covered {
+        method: "POST",
+        authority: &authority,
+        path: "/internal/defaults",
+        body: &body,
+    };
+    if let Err(error) = hook_sig::verify(
+        &state.hook_keys,
+        &covered,
+        &headers,
+        hook_sig::now_unix_secs(),
+    ) {
+        tracing::warn!(%error, "rejected unsigned defaults call");
+        return (StatusCode::UNAUTHORIZED, error.to_string()).into_response();
+    }
+    let text = match std::str::from_utf8(&body) {
+        Ok(text) => text,
+        Err(_) => return (StatusCode::BAD_REQUEST, "defaults are not UTF-8").into_response(),
+    };
+    match state
+        .gitops
+        .apply_defaults_file(text, &crate::gitops::helm_identity())
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -1794,6 +2572,49 @@ fn doc_delete_repo_binding(mut op: TransformOperation<'_>) -> TransformOperation
     error::<500>(op, "Internal server or storage error.")
 }
 
+fn doc_get_repo_config(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getRepoConfig")
+        .tag("repositories")
+        .summary("Read configuration repository document")
+        .description("Read the TOML files and edit capability of a reserved `_config` repository.");
+    op = optional_auth(op);
+    op = response::<200, Json<ConfigDocView>>(op, "Configuration document.");
+    op = error::<400>(op, "Repository is not a reserved `_config` repository.");
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(
+        op,
+        "Caller lacks read access to the configuration repository.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_update_repo_config(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("updateRepoConfig")
+        .tag("repositories")
+        .summary("Update configuration repository document")
+        .description(
+            "Commit changed TOML files to a reserved `_config` repository with \
+             optimistically checked `base_commit`. Requires configuration write access.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<ConfigDocView>>(op, "Updated configuration document.");
+    op = error::<400>(op, "Invalid path or configuration TOML.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller may not edit the configuration repository or file.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<409>(
+        op,
+        "Configuration changed since `base_commit` or had no changes.",
+    );
+    error::<500>(op, "Internal server or storage error.")
+}
+
 fn doc_list_refs(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
     op = op
         .id("listRefs")
@@ -1974,10 +2795,10 @@ async fn handle_hook(
             hook::hook_response::Answer::VisibleRefs(handle_visible_refs(state, request)?)
         }
         Some(Call::PreReceive(request)) => {
-            hook::hook_response::Answer::PreReceive(handle_pre_receive(state, request)?)
+            hook::hook_response::Answer::PreReceive(handle_pre_receive(state, request).await?)
         }
         Some(Call::PostReceive(request)) => {
-            hook::hook_response::Answer::PostReceive(handle_post_receive(request))
+            hook::hook_response::Answer::PostReceive(handle_post_receive(state, request).await)
         }
         None => return Err("hook call is missing".to_string()),
     };
@@ -2159,7 +2980,7 @@ fn handle_visible_refs(
     Ok(hook::VisibleRefsResponse { refnames: visible })
 }
 
-fn handle_pre_receive(
+async fn handle_pre_receive(
     state: &AppState,
     request: hook::PreReceiveRequest,
 ) -> Result<hook::PreReceiveResponse, String> {
@@ -2226,6 +3047,37 @@ fn handle_pre_receive(
                 }
             }
         }
+        if refusal.is_none() && repo.name == CONFIG_REPO {
+            let config_check: Result<(), String> = async {
+                if command.refname != repo.default_branch {
+                    return Err(format!(
+                        "configuration repositories only accept pushes to `{}`",
+                        repo.default_branch
+                    ));
+                }
+                let Some(new_id) = command.new_object_id.as_ref() else {
+                    return Err("configuration repository refs cannot be deleted".to_string());
+                };
+                let old_id = command.old_object_id.as_ref().map(|id| id.hex.as_str());
+                let preview = state
+                    .gitops
+                    .preview_push(&org, &repo, old_id, &new_id.hex)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for path in &preview.changed_paths {
+                    let editable = config_file_editable(state, &identity, &org, &repo, path)
+                        .map_err(|error| error.message)?;
+                    if !editable {
+                        return Err(format!("caller may not edit configuration file `{path}`"));
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(reason) = config_check {
+                refusal = Some(reason);
+            }
+        }
         judgements.push(match refusal {
             Some(reason) => hook::RefJudgement {
                 refname: command.refname.clone(),
@@ -2242,8 +3094,36 @@ fn handle_pre_receive(
     Ok(hook::PreReceiveResponse { judgements })
 }
 
-fn handle_post_receive(_request: hook::PostReceiveRequest) -> hook::PostReceiveResponse {
-    hook::PostReceiveResponse {
-        messages: Vec::new(),
+async fn handle_post_receive(
+    state: &AppState,
+    request: hook::PostReceiveRequest,
+) -> hook::PostReceiveResponse {
+    let mut messages = Vec::new();
+    let key = request
+        .repo
+        .as_ref()
+        .map(|repo| repo.key.as_str())
+        .unwrap_or_default();
+    let Some(repo) = find_repo_by_key(state, key).ok().flatten() else {
+        return hook::PostReceiveResponse { messages };
+    };
+    if repo.name != CONFIG_REPO {
+        return hook::PostReceiveResponse { messages };
     }
+    for command in &request.commands {
+        let Some(new_id) = command.new_object_id.as_ref() else {
+            continue;
+        };
+        match state.gitops.apply_config_push(&repo, &new_id.hex).await {
+            Ok(()) => messages.push(format!(
+                "grit: applied configuration from {}",
+                new_id.hex.get(..12).unwrap_or(&new_id.hex)
+            )),
+            Err(error) => {
+                tracing::error!(%error, "failed to apply configuration push");
+                messages.push(format!("grit: failed to apply configuration: {error}"));
+            }
+        }
+    }
+    hook::PostReceiveResponse { messages }
 }

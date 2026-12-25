@@ -186,11 +186,7 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    pub fn set_org_description(
-        &self,
-        org_id: i64,
-        description: &str,
-    ) -> Result<(), StoreError> {
+    pub fn set_org_description(&self, org_id: i64, description: &str) -> Result<(), StoreError> {
         let connection = self.lock()?;
         connection.execute(
             "UPDATE orgs SET description = ?1 WHERE id = ?2",

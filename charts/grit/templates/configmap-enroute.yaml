@@ -21,6 +21,7 @@ data:
 
     [hooks]
     enabled = ["authorize", "visible_refs", "pre_receive", "post_receive"]
+    pre_receive_mode = "objects"
     endpoint_url = {{ include "grit.hookEndpointUrl" . | quote }}
     signing_key = "${ENROUTE_HOOK_SIGNING_KEY}"
 

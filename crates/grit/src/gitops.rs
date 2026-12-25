@@ -8,21 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config_files::{
     self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG,
-    ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE, RepoDefaults, RepoDefaultsFile,
-    RepoFile, RepoSection, RootConfigBundle, RootConfigFile, is_reserved_repo_name,
-    repo_file_path,
+    ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE, RepoDefaults,
+    RepoDefaultsFile, RepoFile, RepoSection, RootConfigBundle, RootConfigFile,
+    is_reserved_repo_name, repo_file_path,
 };
 use crate::enroute::{
     BackendError, CommitIdentity, CreatedCommit, ExpectedOld, FileChange, GitBackend,
 };
-use crate::model::{
-    Action, BindingRecord, OrgRecord, RepoRecord, VisibilityPreset,
-};
+use crate::model::{Action, BindingRecord, OrgRecord, RepoRecord, VisibilityPreset};
 use crate::store::{BootstrapConfig, Store, StoreError};
 
 const ROOT_CONFIG_MESSAGE: &str = "Apply Helm configuration defaults";
@@ -50,14 +49,14 @@ pub struct ConfigPushPreview {
     pub deleted_paths: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigFileView {
     pub path: String,
     pub content: String,
     pub editable: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigDocView {
     pub org: String,
     pub repo: String,
@@ -73,11 +72,7 @@ pub struct GitOps {
 }
 
 impl GitOps {
-    pub fn new(
-        store: Arc<Store>,
-        backend: Arc<dyn GitBackend>,
-        defaults: RootConfigFile,
-    ) -> Self {
+    pub fn new(store: Arc<Store>, backend: Arc<dyn GitBackend>, defaults: RootConfigFile) -> Self {
         Self {
             store,
             backend,
@@ -127,7 +122,9 @@ impl GitOps {
         org_names: &BTreeSet<String>,
     ) -> Result<RepoRecord, GitOpsError> {
         let org = self.ensure_root_org().await?;
-        let repo = self.ensure_config_repo_record(&org, VisibilityPreset::Internal).await?;
+        let repo = self
+            .ensure_config_repo_record(&org, VisibilityPreset::Internal)
+            .await?;
         let (head, files) = self.load_files(&repo).await?;
         if head.is_none() {
             let mut names = org_names.iter().cloned().collect::<Vec<_>>();
@@ -179,7 +176,7 @@ impl GitOps {
                 )
                 .await?;
             self.apply_root_files(&initial)?;
-            let _ = self.store.set_org_description(org.id, "")?;
+            self.store.set_org_description(org.id, "")?;
             return Ok(repo);
         }
         self.apply_root_files(&files)?;
@@ -206,22 +203,18 @@ impl GitOps {
             .await?;
         let (head, _) = self.load_files(&repo).await?;
         if head.is_none() {
+            let names = self
+                .store
+                .list_orgs()?
+                .into_iter()
+                .filter(|org| org.name != ROOT_ORG)
+                .map(|org| org.name)
+                .collect::<BTreeSet<_>>();
+            self.ensure_root_config(&names).await?;
             let root_repo = self.ensure_root_org_repo().await?;
             let (_, root_files) = self.load_files(&root_repo).await?;
-            let root_bundle = if root_files.is_empty() {
-                RootConfigBundle {
-                    orgs: self
-                        .store
-                        .list_orgs()?
-                        .into_iter()
-                        .filter(|org| org.name != ROOT_ORG)
-                        .map(|org| org.name)
-                        .collect(),
-                    ..RootConfigBundle::default()
-                }
-            } else {
-                config_files::validate_root_files(&root_files).map_err(GitOpsError::Config)?
-            };
+            let root_bundle =
+                config_files::validate_root_files(&root_files).map_err(GitOpsError::Config)?;
             let initial = self
                 .build_seed_org_files(org, &root_bundle, bootstrap)
                 .await?;
@@ -265,13 +258,9 @@ impl GitOps {
         }
         let storage_key = format!("repo-{}", Uuid::new_v4());
         let default_branch = "refs/heads/main".to_string();
-        let repo = self.store.create_repo(
-            org,
-            CONFIG_REPO,
-            &storage_key,
-            &default_branch,
-            &visibility,
-        )?;
+        let repo =
+            self.store
+                .create_repo(org, CONFIG_REPO, &storage_key, &default_branch, &visibility)?;
         if let Err(error) = self
             .backend
             .create_repository(&repo.storage_key, &repo.default_branch)
@@ -389,7 +378,8 @@ impl GitOps {
             })?;
             let mut repo_file =
                 config_files::parse_repo_file(&path, existing).map_err(GitOpsError::Config)?;
-            repo_file.bindings = dedup_specs(repo_file.bindings.into_iter().chain(bindings).collect());
+            repo_file.bindings =
+                dedup_specs(repo_file.bindings.into_iter().chain(bindings).collect());
             files.insert(
                 path,
                 config_files::render_repo_file(&repo_file).map_err(GitOpsError::Config)?,
@@ -477,10 +467,7 @@ impl GitOps {
             .filter(|path| !new_files.contains_key(*path))
             .cloned()
             .collect::<Vec<_>>();
-        if deleted_paths
-            .iter()
-            .any(|path| path.ends_with(".toml"))
-        {
+        if deleted_paths.iter().any(|path| path.ends_with(".toml")) {
             return Err(GitOpsError::Config(format!(
                 "removing configuration file `{}` is only allowed through the API",
                 deleted_paths
@@ -532,7 +519,7 @@ impl GitOps {
             ));
         }
         self.validate_files(org, new_files)?;
-        if org.name != ROOT_ORG {
+        if org.name != ROOT_ORG && !allow_delete {
             check_storage_key_stability(&old_files, new_files)?;
         }
         let deleted = old_files
@@ -543,7 +530,11 @@ impl GitOps {
         if !allow_delete && deleted.iter().any(|path| path.ends_with(".toml")) {
             return Err(GitOpsError::Config(format!(
                 "removing configuration file `{}` is only allowed through the API",
-                deleted.iter().find(|path| path.ends_with(".toml")).cloned().unwrap_or_default()
+                deleted
+                    .iter()
+                    .find(|path| path.ends_with(".toml"))
+                    .cloned()
+                    .unwrap_or_default()
             )));
         }
         let mut changes = Vec::new();
@@ -604,7 +595,8 @@ impl GitOps {
         files: &BTreeMap<String, String>,
     ) -> Result<(), GitOpsError> {
         let resolved = config_files::validate_org_files(files).map_err(GitOpsError::Config)?;
-        self.store.set_org_description(org.id, &resolved.description)?;
+        self.store
+            .set_org_description(org.id, &resolved.description)?;
         let org_bindings = resolved
             .org_bindings
             .into_iter()
@@ -632,15 +624,15 @@ impl GitOps {
                         }
                         self.store.rename_repo(repo.id, &name)?;
                     }
-                    let mut repo = self
-                        .store
-                        .find_repo_by_id(repo.id)?
-                        .ok_or_else(|| GitOpsError::NotFound(format!("repository id {}", repo.id)))?;
+                    let mut repo = self.store.find_repo_by_id(repo.id)?.ok_or_else(|| {
+                        GitOpsError::NotFound(format!("repository id {}", repo.id))
+                    })?;
                     if repo.default_branch != wanted.default_branch {
                         self.backend
                             .set_default_branch(&repo.storage_key, &wanted.default_branch)
                             .await?;
-                        self.store.set_default_branch(repo.id, &wanted.default_branch)?;
+                        self.store
+                            .set_default_branch(repo.id, &wanted.default_branch)?;
                         repo.default_branch = wanted.default_branch.clone();
                     }
                     if repo.visibility != wanted.visibility.as_str() {
@@ -698,7 +690,67 @@ impl GitOps {
         Ok(())
     }
 
-    pub async fn delete_repo_storage(&self, org: &OrgRecord, repo: &RepoRecord) -> Result<(), GitOpsError> {
+    pub async fn rename_org(
+        &self,
+        org: &OrgRecord,
+        new_name: &str,
+        identity: &CommitIdentity,
+    ) -> Result<OrgRecord, GitOpsError> {
+        if org.name == ROOT_ORG || new_name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "the reserved `_root` organisation cannot be renamed or replaced".to_string(),
+            ));
+        }
+        let root_org = self.ensure_root_org().await?;
+        let root_repo = self
+            .ensure_config_repo_record(&root_org, VisibilityPreset::Internal)
+            .await?;
+        let (head, mut files) = self.load_files(&root_repo).await?;
+        self.validate_files(&root_org, &files)?;
+        let mut orgs = config_files::parse_orgs_file(
+            files
+                .get(ROOT_ORGS_FILE)
+                .ok_or_else(|| GitOpsError::Config(format!("{ROOT_ORGS_FILE} is required")))?,
+        )
+        .map_err(GitOpsError::Config)?
+        .orgs;
+        if let Some(position) = orgs.iter().position(|name| name == &org.name) {
+            orgs[position] = new_name.to_string();
+        } else {
+            orgs.push(new_name.to_string());
+        }
+        files.insert(
+            ROOT_ORGS_FILE.to_string(),
+            config_files::render_orgs_file(&orgs).map_err(GitOpsError::Config)?,
+        );
+        let expected = match head.as_deref() {
+            Some(head) => ExpectedOld::Commit(head.to_string()),
+            None => ExpectedOld::Absent,
+        };
+        let change = FileChange::Put {
+            path: ROOT_ORGS_FILE.to_string(),
+            content: files[ROOT_ORGS_FILE].as_bytes().to_vec(),
+        };
+        self.backend
+            .create_commit(
+                &root_repo.storage_key,
+                &root_repo.default_branch,
+                Some(expected),
+                &format!("Rename organisation {} to {}", org.name, new_name),
+                identity,
+                vec![change],
+            )
+            .await?;
+        let renamed = self.store.rename_org(org.id, new_name)?;
+        self.apply_root_files(&files)?;
+        Ok(renamed)
+    }
+
+    pub async fn delete_repo_storage(
+        &self,
+        org: &OrgRecord,
+        repo: &RepoRecord,
+    ) -> Result<(), GitOpsError> {
         if repo.name == CONFIG_REPO {
             return Err(GitOpsError::Config(
                 "the reserved `_config` repository cannot be deleted".to_string(),
@@ -722,17 +774,74 @@ impl GitOps {
         if org.name == ROOT_ORG {
             self.apply_root_files(&files)
         } else {
-            self.apply_org_files(&org, &files).await
+            self.apply_org_files(&org, &files).await?;
+            self.record_missing_storage_keys(&org, repo, new_revision, &files)
+                .await
         }
     }
 
-    pub async fn apply_defaults_file(&self, text: &str, identity: &CommitIdentity) -> Result<(), GitOpsError> {
-        let defaults: RootConfigFile =
-            toml::from_str(text).map_err(|error| GitOpsError::Config(format!("parse defaults: {error}")))?;
+    async fn record_missing_storage_keys(
+        &self,
+        org: &OrgRecord,
+        config_repo: &RepoRecord,
+        base_revision: &str,
+        files: &BTreeMap<String, String>,
+    ) -> Result<(), GitOpsError> {
+        let mut updated = files.clone();
+        let mut changed = false;
+        for (path, content) in files {
+            let Some(rest) = path.strip_prefix("repos/") else {
+                continue;
+            };
+            let Some(name) = rest.strip_suffix(".toml") else {
+                continue;
+            };
+            let mut repo_file =
+                config_files::parse_repo_file(path, content).map_err(GitOpsError::Config)?;
+            if repo_file.repo.storage_key.is_some() {
+                continue;
+            }
+            if let Some(repo) = self.store.find_repo(&org.name, name)? {
+                repo_file.repo.storage_key = Some(repo.storage_key);
+                updated.insert(
+                    path.clone(),
+                    config_files::render_repo_file(&repo_file).map_err(GitOpsError::Config)?,
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.commit_tree(
+            org,
+            config_repo,
+            Some(base_revision),
+            &updated,
+            false,
+            "Record storage keys for new repositories",
+            &system_identity(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn apply_defaults_file(
+        &self,
+        text: &str,
+        identity: &CommitIdentity,
+    ) -> Result<(), GitOpsError> {
+        let defaults: RootConfigFile = toml::from_str(text)
+            .map_err(|error| GitOpsError::Config(format!("parse defaults: {error}")))?;
         let org = self.ensure_root_org().await?;
-        let repo = self
-            .ensure_config_repo_record(&org, VisibilityPreset::Internal)
-            .await?;
+        let names = self
+            .store
+            .list_orgs()?
+            .into_iter()
+            .filter(|org| org.name != ROOT_ORG)
+            .map(|org| org.name)
+            .collect::<BTreeSet<_>>();
+        let repo = self.ensure_root_config(&names).await?;
         let (_, files) = self.load_files(&repo).await?;
         let current = config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
         let mut updated = BTreeMap::from([
@@ -866,8 +975,8 @@ fn parse_repo_files_lenient(
         let Some(name) = rest.strip_suffix(".toml") else {
             continue;
         };
-        let value: RepoFile =
-            toml::from_str(content).map_err(|error| GitOpsError::Config(format!("parse {path}: {error}")))?;
+        let value: RepoFile = toml::from_str(content)
+            .map_err(|error| GitOpsError::Config(format!("parse {path}: {error}")))?;
         repos.insert(name.to_string(), value.repo.storage_key);
     }
     Ok(repos)

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::pkcs8::DecodePrivateKey as _;
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -29,11 +31,16 @@ struct Cli {
     /// Base URL of the grit server API.
     #[arg(long, env = "GRIT_SERVER", default_value = DEFAULT_SERVER, global = true)]
     server: String,
+    /// Explicitly allow configuration mutations even when the instance root
+    /// config has `gitops.allow_mutations = false`.
+    #[arg(long, global = true)]
+    allow_config_mutations: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Run the HTTP server.
     Serve(ServeArgs),
@@ -50,6 +57,8 @@ enum Command {
     Whoami,
     /// Manage organisations.
     Org(OrgArgs),
+    /// Manage configuration repositories and their defaults.
+    Config(ConfigArgs),
     /// Manage repositories.
     Repo(RepoArgs),
     /// Manage policy bindings.
@@ -216,6 +225,24 @@ enum OrgCommand {
 }
 
 #[derive(clap::Args, Debug)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    command: ConfigCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCommand {
+    /// Apply Helm-provided defaults to the root `_config` repository using a
+    /// signed internal request.
+    ApplyDefaults {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+#[derive(clap::Args, Debug)]
 struct RepoArgs {
     #[command(subcommand)]
     command: RepoCommand,
@@ -226,6 +253,8 @@ enum RepoCommand {
     List {
         #[arg(long)]
         org: String,
+        #[arg(long)]
+        show_hidden: bool,
     },
     Create {
         #[arg(long)]
@@ -369,7 +398,8 @@ pub async fn run() -> Result<()> {
         Command::Token(args) => run_token(args).await,
         Command::Logout(args) => run_logout(args).await,
         Command::GitCredential(args) => run_git_credential(args).await,
-        command => run_api(&cli.server, command).await,
+        Command::Config(args) => run_config(&cli.server, args).await,
+        command => run_api(&cli.server, cli.allow_config_mutations, command).await,
     }
 }
 
@@ -391,9 +421,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     init_tracing();
     let config = args.into_config()?;
     let bind = config.bind;
-    let bootstrap = config
-        .bootstrap_config()
-        .map_err(|error| anyhow!(error))?;
+    let bootstrap = config.bootstrap_config().map_err(|error| anyhow!(error))?;
     let state = config
         .build_state()
         .map_err(|error| anyhow!("build server state: {error}"))?;
@@ -1202,6 +1230,7 @@ struct ApiClient {
     http: Client,
     base: String,
     token: String,
+    allow_config_mutations: bool,
 }
 
 impl ApiClient {
@@ -1215,6 +1244,9 @@ impl ApiClient {
     ) -> Result<()> {
         let url = api_url(&self.base, segments, query)?;
         let mut request = self.http.request(method, url).bearer_auth(&self.token);
+        if self.allow_config_mutations {
+            request = request.header("X-Grit-Allow-Mutations", "true");
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -1259,13 +1291,14 @@ fn repo_segments<'a>(org: &'a str, repo: &'a str) -> Vec<&'a str> {
     vec!["api", "v1", "orgs", org, "repos", repo]
 }
 
-async fn run_api(server: &str, command: Command) -> Result<()> {
+async fn run_api(server: &str, allow_config_mutations: bool, command: Command) -> Result<()> {
     let http = Client::new();
     let token = valid_access_token(&http, None).await?;
     let client = ApiClient {
         http,
         base: server.to_string(),
         token,
+        allow_config_mutations,
     };
     match command {
         Command::Whoami => {
@@ -1274,6 +1307,7 @@ async fn run_api(server: &str, command: Command) -> Result<()> {
                 .await
         }
         Command::Org(args) => run_org(&client, args).await,
+        Command::Config(_) => unreachable!("config command is handled before API login"),
         Command::Repo(args) => run_repo(&client, args).await,
         Command::Bindings(args) => run_bindings(&client, args).await,
         Command::Refs(args) => {
@@ -1354,11 +1388,57 @@ async fn run_org(client: &ApiClient, args: OrgArgs) -> Result<()> {
     }
 }
 
+async fn run_config(server: &str, args: ConfigArgs) -> Result<()> {
+    match args.command {
+        ConfigCommand::ApplyDefaults { key, file } => {
+            let text = std::fs::read_to_string(&key)
+                .with_context(|| format!("read signing key {}", key.display()))?;
+            let signing_key = SigningKey::from_pkcs8_pem(&text)
+                .with_context(|| format!("parse Ed25519 PKCS8 key {}", key.display()))?;
+            let body = std::fs::read(&file)
+                .with_context(|| format!("read defaults {}", file.display()))?;
+            let url_text = format!("{}/internal/defaults", server.trim_end_matches('/'));
+            let (authority, path) = crate::hook_sig::authority_and_path(&url_text)
+                .map_err(|error| anyhow!("invalid server URL `{server}`: {error}"))?;
+            let covered = crate::hook_sig::Covered {
+                method: "POST",
+                authority: &authority,
+                path: &path,
+                body: &body,
+            };
+            let headers = crate::hook_sig::sign_headers(&signing_key, &covered);
+            let mut request = Client::new()
+                .post(&url_text)
+                .header("Content-Type", "application/toml")
+                .body(body);
+            for (name, value) in headers.iter() {
+                request = request.header(name.as_str(), value.to_str()?);
+            }
+            let response = request
+                .send()
+                .await
+                .with_context(|| format!("send defaults to {url_text}"))?;
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            if !status.is_success() {
+                bail!("apply defaults returned HTTP {status}: {body}");
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {
     match args.command {
-        RepoCommand::List { org } => {
+        RepoCommand::List { org, show_hidden } => {
             let segments = vec!["api", "v1", "orgs", org.as_str(), "repos"];
-            client.send(Method::GET, &segments, &[], None, false).await
+            let mut query = Vec::new();
+            if show_hidden {
+                query.push(("show_hidden", "true".to_string()));
+            }
+            client
+                .send(Method::GET, &segments, &query, None, false)
+                .await
         }
         RepoCommand::Create {
             org,

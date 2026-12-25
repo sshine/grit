@@ -1,0 +1,160 @@
+# Configuration repositories
+
+Grit uses reserved, hidden `_config` repositories in Enroute as the source of
+truth for organisations, repositories, visibility, archive state and RBAC
+bindings. SQLite is a rebuildable projection used by the hot policy and read
+paths. Every API/CLI settings change becomes a commit in the relevant `_config`
+repository, and a Git push to a `_config` repository is validated in
+`pre_receive` and applied in `post_receive`.
+
+## Reserved repositories
+
+- `_root/_config` is the instance configuration repository. Its `orgs.toml`
+  lists organisations, and its files are the templates copied into a new
+  organisation's `_config` repository.
+- Every organisation gets its own `org/_config` repository. `_config` is a
+  reserved repository name and cannot be created through the repository API or
+  renamed/deleted through it.
+- All repository names beginning with `_` are **hidden**. Hidden is orthogonal
+  to `public`, `internal` and `private`: access is still decided by normal RBAC
+  bindings and visibility presets. Hidden repositories are omitted from normal
+  listings and can be included with `show_hidden=true` (API/HTML) or
+  `--show-hidden` (CLI). The instance setting `display.hide_underscore_repos`
+  in `_root/_config/config.toml` defaults to `true`; when set to `false`,
+  underscore repositories are shown by default.
+- `_root` is likewise omitted from the default organisation listing.
+
+## File layout and TOML schema
+
+Root `_root/_config`:
+
+```toml
+# config.toml
+[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+```
+
+```toml
+# org-template.toml — initial org.toml for new organisations
+[org]
+description = ""
+```
+
+```toml
+# repo-defaults.toml — initial defaults.toml for new organisations
+[repo]
+visibility = "internal"
+default_branch = "main"
+```
+
+```toml
+# orgs.toml
+orgs = ["grit", "acme"]
+```
+
+Organisation `org/_config`:
+
+```toml
+# org.toml
+[org]
+description = "Acme"
+
+[[binding]]
+subject = "user:alice"
+action = "org:manage"
+```
+
+```toml
+# defaults.toml — applied to every repository unless the repo overrides it
+[repo]
+visibility = "private"
+default_branch = "main"
+```
+
+```toml
+# repos/<name>.toml — one file per repository
+[repo]
+storage_key = "repo-..."   # stable Enroute key, maintained by Grit
+extends = "base"           # optional: inherit settings and bindings from repos/base.toml
+visibility = "public"
+default_branch = "main"
+archived = false
+
+[[binding]]
+subject = "group:devs"
+action = "contents:read"
+ref_pattern = "refs/heads/main"
+```
+
+Resolution order for repository settings is `repos/<name>.toml` → optional
+`extends` chain (within the same organisation) → `defaults.toml`. Inherited
+bindings are combined and deduplicated. `storage_key` is never inherited and is
+preserved across repository renames; when a repository is first created by a
+config push without one, Grit allocates it and records it in a follow-up
+commit. Removing an entire settings section (for example emptying a repository
+file or removing `[repo]`) is invalid. Deleting a repository is an API
+operation, not a GitOps edit; setting `archived = true` is the GitOps way to
+retire one.
+
+## Permissions
+
+Configuration operations reuse the normal policy engine:
+
+- Reading a `_config` repository is allowed by normal `contents:read` bindings
+  and visibility presets, or by having `org:manage`/`repo:manage` in the
+  organisation (and, for `_root`, `org:manage` on any organisation).
+- Editing `org.toml` and `defaults.toml` requires `org:manage`.
+- Editing `repos/<name>.toml` requires `org:manage` or `repo:manage` on that
+  repository. A repository manager may therefore change their own repository's
+  settings, but not another repository's or the organisation's.
+- Pushing directly to Git uses the same write check in `authorize`; `pre_receive`
+  additionally inspects each changed file against the caller's management
+  rights and rejects invalid TOML, deleted settings files, changed storage keys
+  and non-default-branch config pushes.
+
+The Helm chart's `gitops.allowConfigMutations` default (normally `true`) is
+stored in `_root/_config/config.toml` as `gitops.allow_mutations`. When it is
+`false`, CLI/API settings mutations fail unless explicitly enabled for a request
+(CLI: `grit --allow-config-mutations ...`; API: `X-Grit-Allow-Mutations: true`).
+A direct Git push to `_config` is still allowed if the caller has the relevant
+management rights.
+
+## Seeding, commits and application
+
+- On startup Grit ensures `_root/_config` and one `_config` repository per
+  organisation exist. If a repository has no commits yet, Grit seeds it from
+  the root templates (`org.toml`/`defaults.toml`) and from existing bootstrap
+  organisations, repositories and bindings. Existing `_config` repositories are
+  never overwritten by bootstrap or Helm defaults.
+- Each API/CLI mutation makes exactly one commit with compare-and-swap against
+  the branch head. The commit author/committer comes from the OIDC identity
+  (`name`/`email` claims when present, otherwise the subject and
+  `<subject>@oidc.invalid`). The reconciler then projects the new tree into
+  SQLite and Enroute.
+- Git pushes are validated using the pushed commit's objects (`pre_receive_mode
+  = "objects"` in the Enroute config) and applied by the `post_receive` hook.
+  `post_receive` is best-effort, so the config tree is still the durable desired
+  state; restarting Grit reconstructs the projection from it.
+- The Helm chart renders `gitops.allowConfigMutations` and
+  `gitops.hideUnderscoreRepos` into a `defaults.toml` ConfigMap. A
+  post-install/post-upgrade Job named with a checksum of that ConfigMap runs
+  `grit config apply-defaults --server ... --key ... --file ...`. Leaving the
+  values commented out in `values.yaml` keeps the defaults (`true`/`true`)
+  without producing a new Job on redeploy; changing one produces a new Job that
+  commits the new values into `_root/_config/config.toml`.
+
+## Web editor
+
+`/r/{org}/_config` and `/r/{org}/_config/config` (and the equivalent `_root`
+paths) render a Leptos client-side editor instead of the generic repository
+page. The editor loads the files and `can_edit`/`editable` flags from
+`GET /api/v1/orgs/{org}/repos/{repo}/config` and saves through
+`PUT /api/v1/orgs/{org}/repos/{repo}/config` with `base_commit` compare-and-swap.
+It is editable when the caller may write the selected file, greyed out when
+read-only, and denied by the page's normal access check when the caller cannot
+read the repository at all. The save bar is pinned to the viewport with a count
+of unapplied changes, and leaving with unapplied changes triggers a browser
+warning. The frontend source and rebuild instructions live in `crates/grit-ui/`.

@@ -4,12 +4,42 @@ use axum::response::{IntoResponse, Response};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
 use serde::Deserialize;
 
+use crate::config_files::CONFIG_REPO;
 use crate::enroute::BackendError;
 use crate::model::{Action, Identity, OrgRecord, RepoRecord};
 use crate::server::{
-    AccessError, AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read,
-    evaluate_access, resolve_revision,
+    AccessError, AppState, RevisionTarget, SESSION_COOKIE, ShowHiddenQuery, authenticate_html,
+    authorize_read, evaluate_access, map_access_error, resolve_revision,
 };
+
+static UI_JS: &[u8] = include_bytes!("../assets/app.js");
+static UI_WASM: &[u8] = include_bytes!("../assets/app_bg.wasm");
+static UI_CSS: &[u8] = include_bytes!("../assets/editor.css");
+
+pub async fn ui_js() -> Response {
+    static_response("application/javascript; charset=utf-8", UI_JS)
+}
+
+pub async fn ui_wasm() -> Response {
+    static_response("application/wasm", UI_WASM)
+}
+
+pub async fn ui_css() -> Response {
+    static_response("text/css; charset=utf-8", UI_CSS)
+}
+
+fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
 
 #[derive(Deserialize)]
 pub struct RepoPageQuery {
@@ -18,7 +48,11 @@ pub struct RepoPageQuery {
     path: Option<String>,
 }
 
-pub async fn landing(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn landing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ShowHiddenQuery>,
+) -> Response {
     let identity = match authenticate_html(&state, &headers).await {
         Ok(identity) => identity,
         Err(error) => {
@@ -45,10 +79,21 @@ pub async fn landing(State(state): State<AppState>, headers: HeaderMap) -> Respo
             );
         }
     };
+    let show_hidden = query.show_hidden.unwrap_or(false);
+    let hide_underscores = state.gitops.hide_underscore_repos().unwrap_or(true);
+    let toggle = if show_hidden {
+        "<p><a href=\"/\">Hide hidden repositories</a></p>".to_string()
+    } else {
+        "<p><a href=\"/?show_hidden=true\">Show hidden repositories</a></p>".to_string()
+    };
     let mut body = String::from(
         "<p>A minimal OIDC-first git forge. API lives under <code>/api/v1</code>.</p>",
     );
+    body.push_str(&toggle);
     for org in &orgs {
+        if org.name == crate::config_files::ROOT_ORG && !show_hidden {
+            continue;
+        }
         let repos = match state.store.list_repos(org.id) {
             Ok(repos) => repos,
             Err(error) => {
@@ -64,6 +109,9 @@ pub async fn landing(State(state): State<AppState>, headers: HeaderMap) -> Respo
         };
         let mut items = String::new();
         for repo in repos {
+            if repo.hidden && hide_underscores && !show_hidden {
+                continue;
+            }
             match evaluate_access(
                 &state,
                 &identity,
@@ -241,6 +289,9 @@ pub async fn repo_page(
             &page("Not found", Some(&identity), "<p>Repository not found.</p>"),
         );
     };
+    if repo.name == CONFIG_REPO {
+        return render_config_page(&state, &identity, &org, &repo);
+    }
     let target = match resolve_revision(&state, &repo, query.rev.as_deref()).await {
         Ok(target) => target,
         Err(error) => {
@@ -379,6 +430,137 @@ pub async fn repo_page(
             &body,
         ),
     )
+}
+
+pub async fn config_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let org = match state.store.find_org(&org_name).ok().flatten() {
+        Some(org) => org,
+        None if org_name == crate::config_files::ROOT_ORG => {
+            let Ok(org) = state.gitops.ensure_root_org().await else {
+                return html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &page(
+                        "Server error",
+                        Some(&identity),
+                        "<p>Could not load root organisation.</p>",
+                    ),
+                );
+            };
+            let names = state
+                .store
+                .list_orgs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|org| org.name != crate::config_files::ROOT_ORG)
+                .map(|org| org.name)
+                .collect::<std::collections::BTreeSet<_>>();
+            let _ = state.gitops.ensure_root_config(&names).await;
+            org
+        }
+        None => {
+            return html_response(
+                StatusCode::NOT_FOUND,
+                &page(
+                    "Not found",
+                    Some(&identity),
+                    "<p>Organisation not found.</p>",
+                ),
+            );
+        }
+    };
+    if repo_name != CONFIG_REPO {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            &page(
+                "Not found",
+                Some(&identity),
+                "<p>Not a configuration repository.</p>",
+            ),
+        );
+    }
+    let repo = match state.store.find_repo(&org.name, CONFIG_REPO).ok().flatten() {
+        Some(repo) => repo,
+        None => match state.gitops.ensure_org_config(&org, None).await {
+            Ok(repo) => repo,
+            Err(error) => {
+                return html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &page(
+                        "Server error",
+                        Some(&identity),
+                        &format!("<p>{}</p>", escape(&error.to_string())),
+                    ),
+                );
+            }
+        },
+    };
+    render_config_page(&state, &identity, &org, &repo)
+}
+
+fn render_config_page(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Response {
+    if let Err(error) =
+        evaluate_access(state, identity, org, Some(repo), Action::ContentsRead, None)
+    {
+        let error = map_access_error(error, identity.anonymous);
+        return render_access_error(error, identity);
+    }
+    let body = format!(
+        "<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\"></div>\
+         <script type=\"module\" src=\"/ui/app.js\"></script>",
+        escape(&org.name),
+        escape(&repo.name)
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    let page = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{}/{}</title><link rel=\"stylesheet\" href=\"/ui/editor.css\"></head>\
+         <body>{}{}</body></html>",
+        escape(&org.name),
+        escape(&repo.name),
+        page_nav(identity),
+        body
+    );
+    (StatusCode::OK, headers, page).into_response()
+}
+
+fn page_nav(identity: &Identity) -> String {
+    match identity {
+        identity if !identity.anonymous => format!(
+            "<nav><a href=\"/\">grit</a> &middot; <span>{}</span> &middot; \
+             <a href=\"/logout\">sign out</a></nav>",
+            escape(&identity.subject)
+        ),
+        _ => {
+            "<nav><a href=\"/\">grit</a> &middot; <a href=\"/login\">sign in</a></nav>".to_string()
+        }
+    }
 }
 
 fn command_section(

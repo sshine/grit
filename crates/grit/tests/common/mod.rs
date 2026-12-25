@@ -564,7 +564,12 @@ impl GitBackend for FakeBackend {
                         timestamp: None,
                         utc_offset_seconds: 0,
                     },
-                    summary: commit.message.lines().next().unwrap_or_default().to_string(),
+                    summary: commit
+                        .message
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
                     body: commit.message,
                 })
                 .collect();
@@ -696,14 +701,16 @@ impl GitBackend for FakeBackend {
         let tip = list.last().cloned();
         match expected_old {
             Some(ExpectedOld::Absent) if tip.is_some() => {
-                return Err(BackendError::Rpc("FailedPrecondition: branch exists".to_string()));
+                return Err(BackendError::Rpc(
+                    "FailedPrecondition: branch exists".to_string(),
+                ));
             }
-            Some(ExpectedOld::Commit(expected)) => {
-                if tip.as_ref().map(|commit| commit.id.as_str()) != Some(expected.as_str()) {
-                    return Err(BackendError::Rpc(
-                        "FailedPrecondition: expected old commit mismatch".to_string(),
-                    ));
-                }
+            Some(ExpectedOld::Commit(expected))
+                if tip.as_ref().map(|commit| commit.id.as_str()) != Some(expected.as_str()) =>
+            {
+                return Err(BackendError::Rpc(
+                    "FailedPrecondition: expected old commit mismatch".to_string(),
+                ));
             }
             _ => {}
         }
@@ -728,7 +735,11 @@ impl GitBackend for FakeBackend {
             message
         );
         let digest = Sha256::digest(hash.as_bytes());
-        let id: String = digest.iter().take(20).map(|byte| format!("{byte:02x}")).collect();
+        let id: String = digest
+            .iter()
+            .take(20)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         let parent = tip.map(|commit| commit.id);
         list.push(StoredCommit {
             id: id.clone(),
@@ -771,6 +782,16 @@ impl HookSigner {
     }
 
     pub fn sign_headers(&self, body: &[u8]) -> Result<HeaderMap> {
+        self.sign_headers_for("POST", &self.authority, &self.path, body)
+    }
+
+    pub fn sign_headers_for(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<HeaderMap> {
         let digest = hook_sig::content_digest(body);
         let created = hook_sig::now_unix_secs();
         let params = format!(
@@ -778,8 +799,7 @@ impl HookSigner {
             self.keyid
         );
         let base = format!(
-            "\"@method\": POST\n\"@authority\": {}\n\"@path\": {}\n\"content-digest\": {digest}\n\"@signature-params\": {params}",
-            self.authority, self.path
+            "\"@method\": {method}\n\"@authority\": {authority}\n\"@path\": {path}\n\"content-digest\": {digest}\n\"@signature-params\": {params}"
         );
         let signature = self.signing_key.sign(base.as_bytes());
         let mut headers = HeaderMap::new();
@@ -987,6 +1007,30 @@ pub async fn pre_receive(
     match outcome.response.answer {
         Some(hook::hook_response::Answer::PreReceive(response)) => Ok(response),
         other => bail!("unexpected pre_receive hook answer: {other:?}"),
+    }
+}
+
+pub async fn post_receive(
+    harness: &Harness,
+    key: &str,
+    context: Vec<u8>,
+    commands: Vec<hook::RefCommand>,
+) -> Result<hook::PostReceiveResponse> {
+    let request = hook::HookRequest {
+        call: Some(hook::hook_request::Call::PostReceive(
+            hook::PostReceiveRequest {
+                repo: Some(repo_key(key)),
+                actor: "test-actor".to_string(),
+                commands,
+                context,
+                push_options: Vec::new(),
+            },
+        )),
+    };
+    let outcome = harness.call_hook(&request).await?;
+    match outcome.response.answer {
+        Some(hook::hook_response::Answer::PostReceive(response)) => Ok(response),
+        other => bail!("unexpected post_receive hook answer: {other:?}"),
     }
 }
 
