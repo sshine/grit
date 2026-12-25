@@ -1621,10 +1621,15 @@ button.copy-button:hover {
 
 .theme-card.selected .theme-radio::after {
   content: "";
+  display: block;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--accent);
+}
+
+.settings-sidebar > .btn {
+  align-self: flex-start;
 }
 
 .theme-info span {

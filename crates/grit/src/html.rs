@@ -1004,8 +1004,7 @@ fn repo_header_html(
     }
     format!(
         "<header class=\"repo-header\">\
-         <div class=\"repo-breadcrumb\"><span class=\"repo-icon\">{}</span><a href=\"{}\">{}</a><span class=\"repo-title-sep\">/</span><span class=\"repo-title-name\">{}</span>{}</div>\
-         <div class=\"repo-title-row\"><div class=\"repo-title\">{}</div></div>\
+         <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div></div>\
          <nav class=\"repo-tabs\" aria-label=\"Repository\">\
          <a class=\"repo-tab active\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab\" href=\"#recent-commits\">{} Commits</a>\
@@ -1013,13 +1012,11 @@ fn repo_header_html(
          </nav></header>",
         icon("repo"),
         escape(&root_url),
-        escape(&org.name),
         escape(&repo.name),
         badges,
-        icon("repo"),
         escape(&root_url),
         icon("code"),
-        icon("branch"),
+        icon("code"),
         icon("branch"),
         visible_refs.len()
     )
