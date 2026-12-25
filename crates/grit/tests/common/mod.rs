@@ -425,6 +425,11 @@ impl FakeBackend {
         data.blob_missing = missing;
     }
 
+    pub fn set_tree_entries(&self, entries: Vec<TreeEntryView>) {
+        let mut data = self.data.lock().expect("fake backend data lock poisoned");
+        data.tree.entries = entries;
+    }
+
     pub fn commits(&self, key: &str) -> Vec<StoredCommit> {
         self.commits
             .lock()
@@ -629,12 +634,48 @@ impl GitBackend for FakeBackend {
                 next_page_token: String::new(),
             });
         }
-        Ok(self
+        let tree = self
             .data
             .lock()
             .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
             .tree
-            .clone())
+            .clone();
+        let trimmed = path.trim_matches('/');
+        if !trimmed.is_empty() {
+            if let Some(entry) = tree.entries.iter().find(|entry| entry.path == trimmed) {
+                if entry.kind != "tree" {
+                    return Err(BackendError::Invalid("path is not a directory".to_string()));
+                }
+            } else if !tree
+                .entries
+                .iter()
+                .any(|entry| entry.path.starts_with(&format!("{trimmed}/")))
+            {
+                return Err(BackendError::Invalid("tree not found".to_string()));
+            }
+        }
+        let prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        };
+        let entries = tree
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                let relative = if prefix.is_empty() {
+                    Some(entry.path.as_str())
+                } else {
+                    entry.path.strip_prefix(&prefix)
+                };
+                relative.is_some_and(|relative| !relative.is_empty() && !relative.contains('/'))
+            })
+            .collect();
+        Ok(TreeView {
+            entries,
+            truncated: false,
+            next_page_token: String::new(),
+        })
     }
 
     async fn get_blob(&self, key: &str, revision: &str) -> Result<BlobView, BackendError> {

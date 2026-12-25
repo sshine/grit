@@ -1061,6 +1061,65 @@ fn main() {}
 }
 
 #[tokio::test]
+async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let entry = |path: &str, kind: &str| grit::enroute::TreeEntryView {
+        path: path.to_string(),
+        kind: kind.to_string(),
+        object_id: "1".repeat(40),
+        file_mode: "regular".to_string(),
+        size: 10,
+    };
+    harness.backend.set_tree_entries(vec![
+        entry("README.md", "blob"),
+        entry("scripts", "tree"),
+        entry("scripts/deploy.sh", "blob"),
+    ]);
+
+    let root = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(root.status, StatusCode::OK);
+    let root_html = root.text();
+    assert!(root_html.contains("href=\"/r/acme/widget?ref=refs/heads/main&amp;path=scripts\""));
+    assert!(root_html.contains(">scripts/</a>"));
+    assert!(!root_html.contains("scripts/deploy.sh"));
+
+    let directory = get(
+        &harness.router,
+        "/r/acme/widget?ref=refs/heads/main&path=scripts",
+        None,
+    )
+    .await?;
+    assert_eq!(directory.status, StatusCode::OK);
+    let directory_html = directory.text();
+    assert!(directory_html.contains("<h1>acme/widget/scripts</h1>"));
+    assert!(directory_html.contains("class=\"breadcrumb\""));
+    assert!(
+        directory_html
+            .contains("href=\"/r/acme/widget?ref=refs/heads/main&amp;path=scripts/deploy.sh\"")
+    );
+    assert!(directory_html.contains(">deploy.sh</a>"));
+    assert!(directory_html.contains("parent directory"));
+    assert!(!directory_html.contains("This directory is empty"));
+
+    let blob = get(
+        &harness.router,
+        "/r/acme/widget?ref=refs/heads/main&path=scripts/deploy.sh",
+        None,
+    )
+    .await?;
+    assert_eq!(blob.status, StatusCode::OK);
+    let blob_html = blob.text();
+    assert!(blob_html.contains("<pre>hello from grit"));
+    assert!(blob_html.contains("<strong>deploy.sh</strong>"));
+    assert!(blob_html.contains("parent directory"));
+
+    let invalid = get(&harness.router, "/r/acme/widget?path=../etc", None).await?;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_omits_missing_readme() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

@@ -4,7 +4,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::config_files::CONFIG_REPO;
-use crate::enroute::BackendError;
+use crate::enroute::{BackendError, TreeEntryView};
 use crate::model::{Action, Identity, OrgRecord, RepoRecord};
 use crate::server::{
     AccessError, AppState, RevisionTarget, SESSION_COOKIE, ShowHiddenQuery, authenticate_html,
@@ -308,7 +308,22 @@ pub async fn repo_page(
         return render_access_error(error, &identity);
     }
     if let Some(path) = &query.path {
-        return render_blob(&state, &identity, &repo, path, &target).await;
+        let path = match normalize_repo_path(path) {
+            Ok(path) => path,
+            Err(message) => {
+                return html_response(
+                    StatusCode::BAD_REQUEST,
+                    &page(
+                        "Invalid path",
+                        Some(&identity),
+                        &format!("<p>{}</p>", escape(&message)),
+                    ),
+                );
+            }
+        };
+        if !path.is_empty() {
+            return render_path(&state, &identity, &org, &repo, &path, &target).await;
+        }
     }
     let mut body = format!(
         "<h1>{}/{}</h1><p>default branch: <code>{}</code></p>",
@@ -372,23 +387,7 @@ pub async fn repo_page(
         .await
     {
         Ok(tree) => {
-            body.push_str("<h2>Files</h2><ul>");
-            for entry in tree.entries {
-                let link = format!(
-                    "/r/{}/{}?ref={}&path={}",
-                    escape(&org.name),
-                    escape(&repo.name),
-                    escape_url(target.spec()),
-                    escape_url(&entry.path)
-                );
-                body.push_str(&format!(
-                    "<li><a href=\"{}\">{}</a> <small>({})</small></li>",
-                    escape(&link),
-                    escape(&entry.path),
-                    escape(&entry.kind)
-                ));
-            }
-            body.push_str("</ul>");
+            body.push_str(&tree_listing_html(&org, &repo, &target, "", &tree.entries));
         }
         Err(error) => {
             body.push_str(&format!(
@@ -663,9 +662,196 @@ fn render_markdown(markdown: &str) -> String {
     comrak::markdown_to_html(markdown, &options)
 }
 
+fn normalize_repo_path(path: &str) -> Result<String, String> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let segments = trimmed.split('/').collect::<Vec<_>>();
+    if segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return Err(format!("invalid repository path `{path}`"));
+    }
+    Ok(segments.join("/"))
+}
+
+async fn render_path(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    path: &str,
+    target: &RevisionTarget,
+) -> Response {
+    match state
+        .backend
+        .list_tree(&repo.storage_key, target.spec(), path, Some(1))
+        .await
+    {
+        Ok(tree) => {
+            let title = format!("{}/{} — {}", org.name, repo.name, path);
+            let mut body = format!(
+                "<h1>{}/{}/{}</h1><p>ref: <code>{}</code></p>",
+                escape(&org.name),
+                escape(&repo.name),
+                escape(path),
+                escape(target.spec())
+            );
+            body.push_str(&breadcrumb_html(org, repo, target, path, true));
+            body.push_str(&tree_listing_html(org, repo, target, path, &tree.entries));
+            html_response(StatusCode::OK, &page(&title, Some(identity), &body))
+        }
+        Err(_) => render_blob(state, identity, org, repo, path, target).await,
+    }
+}
+
+fn repo_path_url(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    path: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "/r/{}/{}?ref={}",
+        escape_url(&org.name),
+        escape_url(&repo.name),
+        escape_url(target.spec())
+    );
+    if let Some(path) = path
+        && !path.is_empty()
+    {
+        url.push_str("&path=");
+        url.push_str(&escape_url(path));
+    }
+    url
+}
+
+fn parent_path(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    Some(
+        path.rsplit_once('/')
+            .map(|(parent, _)| parent.to_string())
+            .unwrap_or_default(),
+    )
+}
+
+fn breadcrumb_html(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    path: &str,
+    is_tree: bool,
+) -> String {
+    let mut output = String::from("<nav class=\"breadcrumb\" aria-label=\"Breadcrumb\">");
+    let root_url = repo_path_url(org, repo, target, None);
+    output.push_str(&format!(
+        "<a href=\"{}\">{}/{}</a>",
+        escape(&root_url),
+        escape(&org.name),
+        escape(&repo.name)
+    ));
+    let mut prefix = String::new();
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        output.push_str(" / ");
+        let is_final_file = prefix == path && !is_tree;
+        if is_final_file {
+            output.push_str(&format!("<strong>{}</strong>", escape(segment)));
+        } else {
+            let url = repo_path_url(org, repo, target, Some(&prefix));
+            output.push_str(&format!(
+                "<a href=\"{}\">{}</a>",
+                escape(&url),
+                escape(segment)
+            ));
+        }
+    }
+    output.push_str("</nav>");
+    if let Some(parent) = parent_path(path) {
+        let parent_url = repo_path_url(
+            org,
+            repo,
+            target,
+            if parent.is_empty() {
+                None
+            } else {
+                Some(&parent)
+            },
+        );
+        output.push_str(&format!(
+            "<p class=\"parent\"><a href=\"{}\">&larr; parent directory</a></p>",
+            escape(&parent_url)
+        ));
+    }
+    output
+}
+
+fn tree_listing_html(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    path: &str,
+    entries: &[TreeEntryView],
+) -> String {
+    let mut output = String::new();
+    if !path.is_empty() {
+        output.push_str(&breadcrumb_html(org, repo, target, path, true));
+    }
+    output.push_str("<h2>Files</h2>");
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    let mut items = Vec::new();
+    for entry in entries {
+        if !path.is_empty() && entry.path == path && entry.kind == "tree" {
+            continue;
+        }
+        let relative = if prefix.is_empty() {
+            entry.path.as_str()
+        } else {
+            entry.path.strip_prefix(&prefix).unwrap_or(&entry.path)
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        let link = repo_path_url(org, repo, target, Some(&entry.path));
+        let label = if entry.kind == "tree" {
+            format!("{}/", escape(relative))
+        } else {
+            escape(relative)
+        };
+        items.push(format!(
+            "<li><a href=\"{}\">{}</a> <small>({})</small></li>",
+            escape(&link),
+            label,
+            escape(&entry.kind)
+        ));
+    }
+    if items.is_empty() {
+        output.push_str("<p>This directory is empty.</p>");
+    } else {
+        output.push_str("<ul>");
+        for item in items {
+            output.push_str(&item);
+        }
+        output.push_str("</ul>");
+    }
+    output
+}
+
 async fn render_blob(
     state: &AppState,
     identity: &Identity,
+    org: &OrgRecord,
     repo: &RepoRecord,
     path: &str,
     target: &RevisionTarget,
@@ -674,11 +860,23 @@ async fn render_blob(
     match state.backend.get_blob(&repo.storage_key, &spec).await {
         Ok(blob) => {
             let body = if blob.bytes.contains(&0) {
-                format!("<p>Binary object ({} bytes).</p>", blob.size)
+                format!(
+                    "{}<p>Binary object ({} bytes).</p>",
+                    breadcrumb_html(org, repo, target, path, false),
+                    blob.size
+                )
             } else {
                 match String::from_utf8(blob.bytes) {
-                    Ok(text) => format!("<pre>{}</pre>", escape(&text)),
-                    Err(_) => format!("<p>Binary object ({} bytes).</p>", blob.size),
+                    Ok(text) => format!(
+                        "{}<pre>{}</pre>",
+                        breadcrumb_html(org, repo, target, path, false),
+                        escape(&text)
+                    ),
+                    Err(_) => format!(
+                        "{}<p>Binary object ({} bytes).</p>",
+                        breadcrumb_html(org, repo, target, path, false),
+                        blob.size
+                    ),
                 }
             };
             html_response(
