@@ -118,6 +118,9 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /settings` | Appearance settings page with light/dark/high-contrast themes |
 | `GET /r/{org}/{repo}?ref=&path=` | GitHub-style repository page, directory/file view or `_config` editor |
 | `GET /r/{org}/{repo}/commits?ref=&page=` | Paginated commits page |
+| `GET /r/{org}/{repo}/commit/{commit}` | Commit message and rendered diff page |
+| `GET /r/{org}/{repo}/branches` | Branches overview |
+| `GET /r/{org}/{repo}/tags` | Tags overview |
 | `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
 | `GET /ui/site.css`, `GET /ui/site.js` | Shared GitHub-like site styles and small interaction helpers |
 | `GET /ui/logo/{16,32,64,128,256,512,1024}.png` | Grit logo resizes with transparent background |

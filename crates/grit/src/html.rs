@@ -1134,11 +1134,16 @@ pub async fn commit_page(
     };
     let mut files_html = String::new();
     for change in &diff.changes {
+        let old_path = if change.old_path.is_empty() {
+            change.path.as_str()
+        } else {
+            change.old_path.as_str()
+        };
         let status = if change.old_object_id.is_none() && change.new_object_id.is_some() {
             "added"
         } else if change.old_object_id.is_some() && change.new_object_id.is_none() {
             "deleted"
-        } else if change.old_path != change.path {
+        } else if old_path != change.path {
             "renamed"
         } else if change.old_mode != change.new_mode {
             "mode changed"
@@ -1150,7 +1155,7 @@ pub async fn commit_page(
                 &state,
                 &repo,
                 commit.parent_ids.first().map(String::as_str),
-                &change.old_path,
+                old_path,
             )
             .await
             {
@@ -1174,10 +1179,10 @@ pub async fn commit_page(
             (Some(old), Some(new)) => render_diff(&old, &new),
             _ => "<div class=\"diff-empty\">Binary file changed.</div>".to_string(),
         };
-        let old_path = if change.old_path != change.path {
+        let renamed_from = if old_path != change.path {
             format!(
                 " <span class=\"diff-old-path\">from {}</span>",
-                escape(&change.old_path)
+                escape(old_path)
             )
         } else {
             String::new()
@@ -1190,7 +1195,7 @@ pub async fn commit_page(
             status.replace(' ', "-"),
             escape(status),
             escape(&change.path),
-            old_path,
+            renamed_from,
             body
         ));
     }
