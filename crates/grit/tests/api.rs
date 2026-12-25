@@ -1305,6 +1305,36 @@ async fn html_repo_page_renders_plaintext_readme_license_and_contributing_fallba
 }
 
 #[tokio::test]
+async fn html_repo_page_lists_multiple_license_variants_as_tabs() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let entry = |path: &str| grit::enroute::TreeEntryView {
+        path: path.to_string(),
+        kind: "blob".to_string(),
+        object_id: "1".repeat(40),
+        file_mode: "regular".to_string(),
+        size: 10,
+    };
+    harness.backend.set_tree_entries(vec![
+        entry("README.md"),
+        entry("LICENSE-APACHE"),
+        entry("LICENSE-MIT.md"),
+    ]);
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains(">LICENSE-APACHE</button>"));
+    assert!(html.contains(">LICENSE-MIT</button>"));
+    assert_eq!(html.matches("class=\"plaintext-body\"").count(), 2);
+    assert!(html.contains("path=LICENSE-APACHE"));
+    assert!(html.contains("path=LICENSE-MIT.md"));
+    assert!(html.contains("data-doc-tab=\"license\""));
+    assert!(html.contains("data-doc-tab=\"license-2\""));
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_prefers_markdown_primary_docs() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

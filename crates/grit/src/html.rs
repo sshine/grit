@@ -1585,6 +1585,44 @@ fn select_doc_candidates(doc: &SpecialDoc, entries: &[TreeEntryView]) -> Vec<(St
     candidates
 }
 
+async fn load_doc(
+    state: &AppState,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    filename: String,
+    kind: DocKind,
+) -> Option<SelectedDoc> {
+    let spec = format!("{}:{}", target.spec(), filename);
+    let blob = state
+        .backend
+        .get_blob(&repo.storage_key, &spec)
+        .await
+        .ok()?;
+    if blob.bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8(blob.bytes).ok()?;
+    Some(SelectedDoc {
+        filename,
+        kind,
+        text,
+    })
+}
+
+async fn load_first_doc(
+    state: &AppState,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    candidates: Vec<(String, DocKind)>,
+) -> Option<SelectedDoc> {
+    for (filename, kind) in candidates {
+        if let Some(selected) = load_doc(state, repo, target, filename, kind).await {
+            return Some(selected);
+        }
+    }
+    None
+}
+
 async fn docs_section(
     state: &AppState,
     org: &OrgRecord,
@@ -1592,29 +1630,45 @@ async fn docs_section(
     target: &RevisionTarget,
     entries: &[TreeEntryView],
 ) -> Option<String> {
-    let mut docs = Vec::new();
+    let mut docs: Vec<(String, String, SelectedDoc)> = Vec::new();
     for doc in &SPECIAL_DOCS {
-        let mut selected = None;
-        for (filename, kind) in select_doc_candidates(doc, entries) {
-            let spec = format!("{}:{}", target.spec(), filename);
-            let Ok(blob) = state.backend.get_blob(&repo.storage_key, &spec).await else {
-                continue;
-            };
-            if blob.bytes.contains(&0) {
-                continue;
-            }
-            let Ok(text) = String::from_utf8(blob.bytes) else {
-                continue;
-            };
-            selected = Some(SelectedDoc {
-                filename,
-                kind,
-                text,
-            });
-            break;
+        if let Some(selected) =
+            load_first_doc(state, repo, target, select_doc_candidates(doc, entries)).await
+        {
+            docs.push((doc.key.to_string(), doc.label.to_string(), selected));
         }
-        if let Some(selected) = selected {
-            docs.push((doc, selected));
+        if doc.key == "license" {
+            let mut variants = entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind == "blob"
+                        && !entry.path.contains('/')
+                        && entry.path.to_ascii_uppercase().starts_with("LICENSE-")
+                })
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>();
+            variants.sort_by_key(|name| name.to_ascii_lowercase());
+            for filename in variants {
+                let label = filename
+                    .rsplit_once('.')
+                    .map_or_else(|| filename.clone(), |(stem, _)| stem.to_string())
+                    .to_ascii_uppercase();
+                let Some(selected) =
+                    load_doc(state, repo, target, filename, DocKind::Plaintext).await
+                else {
+                    continue;
+                };
+                let count = docs
+                    .iter()
+                    .filter(|(key, _, _)| key == "license" || key.starts_with("license-"))
+                    .count();
+                let key = if count == 0 {
+                    "license".to_string()
+                } else {
+                    format!("license-{}", count + 1)
+                };
+                docs.push((key, label, selected));
+            }
         }
     }
     if docs.is_empty() {
@@ -1622,7 +1676,7 @@ async fn docs_section(
     }
     let mut tabs = String::new();
     let mut panels = String::new();
-    for (index, (doc, selected)) in docs.iter().enumerate() {
+    for (index, (key, label, selected)) in docs.iter().enumerate() {
         let active = if index == 0 { " active" } else { "" };
         let hidden = if index == 0 { "" } else { " hidden" };
         let raw_url = format!(
@@ -1632,16 +1686,16 @@ async fn docs_section(
             escape_url(target.spec()),
             escape_url(&selected.filename)
         );
-        let panel_id = format!("doc-panel-{}", doc.key);
+        let panel_id = format!("doc-panel-{key}");
         tabs.push_str(&format!(
             "<button type=\"button\" class=\"readme-tab{}\" role=\"tab\" aria-selected=\"{}\" aria-controls=\"{}\" data-doc-tab=\"{}\" data-doc-target=\"{}\" data-doc-raw=\"{}\">{}</button>",
             active,
             if index == 0 { "true" } else { "false" },
             panel_id,
-            doc.key,
+            key,
             panel_id,
             escape(&raw_url),
-            escape(doc.label)
+            escape(label)
         ));
         let body = match selected.kind {
             DocKind::Markdown => format!(
@@ -1661,7 +1715,7 @@ async fn docs_section(
     }
     let first_raw = docs
         .first()
-        .map(|(_, selected)| {
+        .map(|(_, _, selected)| {
             format!(
                 "/api/v1/orgs/{}/repos/{}/blob?ref={}&path={}",
                 escape_url(&org.name),
@@ -1671,7 +1725,7 @@ async fn docs_section(
             )
         })
         .unwrap_or_default();
-    let section_id = if docs.iter().any(|(doc, _)| doc.key == "readme") {
+    let section_id = if docs.iter().any(|(key, _, _)| key == "readme") {
         "readme"
     } else {
         "project-docs"
