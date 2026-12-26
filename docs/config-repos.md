@@ -376,7 +376,11 @@ managed through:
   rules}` and commits the rendered `rules/<repo>.toml` in one GitOps commit.
   An empty `rules` list removes the file. `rule:manage` edits only the rules
   file, not `repos/<repo>.toml`; validation failures return the same rendered
-  progressive diagnostics as `grit config validate`.
+  progressive diagnostics as `grit config validate`. For a repository using
+  `config_from`, `GET` returns the effective inherited rules from the source
+  chain, reports the immediate source in the optional `config_from` field and
+  `can_manage: false`, and `PUT` is rejected with
+  `config::config-from-rules`.
 - `grit rules list --org <org> --repo <repo>` prints the rules document as
   JSON. `grit rules set --org <org> --repo <repo> --file <rules.toml>` (or
   `--file -` for stdin, or `--clear`) validates a local `[[rule]]` file and
@@ -385,4 +389,5 @@ managed through:
 - The server-rendered rules page at `/r/{org}/{repo}/rules`, linked from the
   repository tab bar with a rule counter, with read-only rendering for callers
   without management rights and create/edit/delete forms using `base_commit`
-  CAS.
+  CAS. For a `config_from` child, the page shows the inherited rules read-only
+  with a link to the source repository's Rules page instead of edit forms.
