@@ -389,32 +389,273 @@
     });
   }
 
-  function initBindingRows() {
-    document.querySelectorAll("[data-binding-rows]").forEach(function (container) {
-      const form = container.closest("form") || document;
-      const addButton = form.querySelector("[data-add-binding]");
-      const template = form.querySelector("template[data-binding-row-template]");
-      if (addButton && template) {
-        addButton.addEventListener("click", function () {
-          if (addButton.disabled) {
-            return;
-          }
-          container.appendChild(template.content.cloneNode(true));
-        });
-      }
-      container.addEventListener("click", function (event) {
-        const button = event.target.closest
-          ? event.target.closest("[data-remove-binding]")
-          : null;
-        if (!button || button.disabled) {
+  const STORAGE_BINDING_HUMAN = "grit-binding-human-readable";
+
+  function storedBindingHuman() {
+    try {
+      const raw = localStorage.getItem(STORAGE_BINDING_HUMAN);
+      return raw === "1" || raw === "true";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function saveBindingHuman(value) {
+    try {
+      localStorage.setItem(STORAGE_BINDING_HUMAN, value ? "1" : "0");
+    } catch (_) {}
+  }
+
+  function updateBindingOptionLabels(selects, human) {
+    selects.forEach(function (select) {
+      Array.from(select.options).forEach(function (option) {
+        if (!option.value) {
           return;
         }
-        const row = button.closest("[data-binding-row]");
-        if (row) {
-          row.remove();
+        const label = human
+          ? option.getAttribute("data-human-label") || option.value
+          : option.value;
+        if (option.textContent !== label) {
+          option.textContent = label;
         }
       });
     });
+  }
+
+  function updateBindingSectionLabels(section, human) {
+    updateBindingOptionLabels(
+      Array.from(section.querySelectorAll("[data-add-action]")),
+      human
+    );
+    Array.from(
+      section.querySelectorAll("template[data-new-subject-template]")
+    ).forEach(function (template) {
+      if (template.content) {
+        updateBindingOptionLabels(
+          Array.from(template.content.querySelectorAll("[data-add-action]")),
+          human
+        );
+      }
+    });
+  }
+
+  function syncBindingGroup(group) {
+    const select = group.querySelector("[data-add-action]");
+    if (!select) {
+      return;
+    }
+    const present = {};
+    Array.from(group.querySelectorAll("[data-binding-pill]")).forEach(function (pill) {
+      const action = pill.getAttribute("data-action");
+      if (action) {
+        present[action] = true;
+      }
+    });
+    Array.from(select.options).forEach(function (option) {
+      if (!option.value) {
+        return;
+      }
+      option.disabled = Boolean(present[option.value]);
+    });
+  }
+
+  function initBindingGroups() {
+    const sections = Array.from(document.querySelectorAll("[data-binding-section]"));
+    if (!sections.length) {
+      return;
+    }
+    let human = storedBindingHuman();
+
+    function applyHuman(humanValue) {
+      human = humanValue;
+      sections.forEach(function (section) {
+        const toggle = section.querySelector("[data-binding-human-toggle]");
+        if (toggle) {
+          toggle.checked = human;
+        }
+        section.classList.toggle("show-human-actions", human);
+        updateBindingSectionLabels(section, human);
+      });
+    }
+
+    function addPill(group, select) {
+      const action = select.value;
+      if (!action) {
+        return;
+      }
+      const option = Array.from(select.options).find(function (candidate) {
+        return candidate.value === action;
+      });
+      if (!option) {
+        select.value = "";
+        return;
+      }
+      const pills = group.querySelector("[data-binding-pills]");
+      if (!pills) {
+        return;
+      }
+      const index = group.getAttribute("data-binding-index") || "0";
+      const humanLabel = option.getAttribute("data-human-label") || action;
+      const refScoped = option.getAttribute("data-ref-scoped") === "true";
+
+      const pill = document.createElement("div");
+      pill.className = "binding-pill";
+      pill.setAttribute("data-binding-pill", "");
+      pill.setAttribute("data-action", action);
+      pill.setAttribute("data-ref-scoped", refScoped ? "true" : "false");
+
+      const hidden = document.createElement("input");
+      hidden.type = "hidden";
+      hidden.name = "binding_group." + index + ".action." + action;
+      hidden.value = "1";
+      pill.appendChild(hidden);
+
+      const label = document.createElement("span");
+      label.className = "binding-pill-label";
+      const technical = document.createElement("span");
+      technical.className = "action-technical";
+      technical.textContent = action;
+      const humanSpan = document.createElement("span");
+      humanSpan.className = "action-human";
+      humanSpan.textContent = humanLabel;
+      label.appendChild(technical);
+      label.appendChild(humanSpan);
+      pill.appendChild(label);
+
+      if (refScoped) {
+        const refInput = document.createElement("input");
+        refInput.type = "text";
+        refInput.className = "form-control binding-ref-input";
+        refInput.name = "binding_group." + index + ".ref." + action;
+        refInput.placeholder = "any ref (optional)";
+        refInput.setAttribute("aria-label", "Ref pattern for " + action);
+        pill.appendChild(refInput);
+      }
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "binding-pill-remove";
+      remove.setAttribute("data-remove-pill", "");
+      remove.setAttribute("aria-label", "Remove " + action);
+      remove.textContent = "×";
+      pill.appendChild(remove);
+
+      pills.appendChild(pill);
+      select.value = "";
+      syncBindingGroup(group);
+    }
+
+    function addSubjectGroup(section) {
+      const container = section.querySelector("[data-binding-groups]");
+      const template = section.querySelector(
+        "template[data-new-subject-template]"
+      );
+      if (!container || !template) {
+        return;
+      }
+      let nextIndex = 0;
+      Array.from(container.querySelectorAll("[data-binding-group]")).forEach(function (group) {
+        const index = Number(group.getAttribute("data-binding-index"));
+        if (Number.isFinite(index) && index >= nextIndex) {
+          nextIndex = index + 1;
+        }
+      });
+      const fragment = template.content.cloneNode(true);
+      Array.from(fragment.querySelectorAll("*")).forEach(function (element) {
+        Array.from(element.attributes).forEach(function (attribute) {
+          if (attribute.value.indexOf("__INDEX__") !== -1) {
+            element.setAttribute(
+              attribute.name,
+              attribute.value.split("__INDEX__").join(String(nextIndex))
+            );
+          }
+        });
+      });
+      container.appendChild(fragment);
+      const groups = container.querySelectorAll("[data-binding-group]");
+      const newGroup = groups[groups.length - 1];
+      if (!newGroup) {
+        return;
+      }
+      updateBindingOptionLabels(
+        Array.from(newGroup.querySelectorAll("[data-add-action]")),
+        human
+      );
+      syncBindingGroup(newGroup);
+      const subjectInput =
+        newGroup.querySelector(".binding-subject-input") ||
+        newGroup.querySelector('input[type="text"]');
+      if (subjectInput && !subjectInput.disabled) {
+        subjectInput.focus();
+      }
+    }
+
+    sections.forEach(function (section) {
+      section.addEventListener("change", function (event) {
+        const target = event.target;
+        if (!target || !target.matches) {
+          return;
+        }
+        if (target.matches("[data-binding-human-toggle]")) {
+          saveBindingHuman(target.checked);
+          applyHuman(target.checked);
+          return;
+        }
+        if (target.matches("[data-add-action]")) {
+          if (target.disabled) {
+            return;
+          }
+          const group = target.closest("[data-binding-group]");
+          if (group) {
+            addPill(group, target);
+          }
+        }
+      });
+
+      section.addEventListener("click", function (event) {
+        const target = event.target;
+        if (!target || !target.closest) {
+          return;
+        }
+        const pillRemove = target.closest("[data-remove-pill]");
+        if (pillRemove) {
+          if (pillRemove.disabled) {
+            return;
+          }
+          const pill = pillRemove.closest("[data-binding-pill]");
+          const group = pill ? pill.closest("[data-binding-group]") : null;
+          if (pill && group) {
+            pill.remove();
+            syncBindingGroup(group);
+          }
+          return;
+        }
+        const groupRemove = target.closest("[data-remove-group]");
+        if (groupRemove) {
+          if (groupRemove.disabled) {
+            return;
+          }
+          const group = groupRemove.closest("[data-binding-group]");
+          if (group) {
+            group.remove();
+          }
+          return;
+        }
+        const addGroup = target.closest("[data-add-group]");
+        if (addGroup) {
+          if (addGroup.disabled) {
+            return;
+          }
+          addSubjectGroup(section);
+        }
+      });
+
+      Array.from(section.querySelectorAll("[data-binding-group]")).forEach(
+        syncBindingGroup
+      );
+    });
+
+    applyHuman(human);
   }
 
   function formatTimezoneOffset(minutes) {
@@ -490,7 +731,7 @@
     initReleaseFilter();
     initDocTabs();
     initCharCounters();
-    initBindingRows();
+    initBindingGroups();
     initRelativeTimes();
     initDropdowns();
   });
