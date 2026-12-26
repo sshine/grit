@@ -53,6 +53,12 @@ flake-check:
 helm-lint:
     helm lint charts/grit
 
+# Build the CLI for x86_64-linux and aarch64-linux, the Helm chart and the
+# container image archive, tag the commit, and publish a Grit release.
+[group('release')]
+release:
+    bash scripts/release.sh
+
 # Store the zot API key in the system keyring.
 [group('registry')]
 zot-seed:

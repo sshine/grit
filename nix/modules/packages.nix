@@ -2,23 +2,26 @@
   perSystem =
     { pkgs, ... }:
     let
-      grit = pkgs.rustPlatform.buildRustPackage {
-        pname = "grit";
-        version = "0.1.21";
-        src = ../..;
-        cargoLock.lockFile = ../../Cargo.lock;
-        nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [
-          pkgs.aws-lc
-          pkgs.sqlite
-        ];
-        doCheck = true;
-        meta = {
-          description = "A minimal OIDC-first git forge built on Enroute";
-          license = pkgs.lib.licenses.asl20;
-          mainProgram = "grit";
+      gritFor =
+        buildPkgs:
+        buildPkgs.rustPlatform.buildRustPackage {
+          pname = "grit";
+          version = "0.1.21";
+          src = ../..;
+          cargoLock.lockFile = ../../Cargo.lock;
+          nativeBuildInputs = [ buildPkgs.pkg-config ];
+          buildInputs = [
+            buildPkgs.aws-lc
+            buildPkgs.sqlite
+          ];
+          doCheck = buildPkgs.stdenv.buildPlatform.system == buildPkgs.stdenv.hostPlatform.system;
+          meta = {
+            description = "A minimal OIDC-first git forge built on Enroute";
+            license = buildPkgs.lib.licenses.asl20;
+            mainProgram = "grit";
+          };
         };
-      };
+      grit = gritFor pkgs;
       grit-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit";
         tag = "0.1.21";
@@ -39,8 +42,15 @@
       };
     in
     {
-      packages.grit = grit;
-      packages.grit-image = grit-image;
-      packages.default = grit;
+      packages = {
+        grit = grit;
+        grit-image = grit-image;
+        default = grit;
+      }
+      // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+        # Cross-compiled CLI artifact for releases without running a full
+        # aarch64 build under qemu emulation on the x86_64 release host.
+        grit-aarch64-linux = gritFor pkgs.pkgsCross.aarch64-multiplatform;
+      };
     };
 }
