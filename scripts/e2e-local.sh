@@ -31,6 +31,16 @@ export GIT_ASKPASS="$DIR/askpass-none"
 export SSH_ASKPASS="$DIR/askpass-none"
 export GIT_TERMINAL_PROMPT=0
 
+expect_grit_output() {
+    local pattern="$1"
+    shift
+    local output
+    output="$(GRIT_TOKEN_STORE="$DIR/tokens.json" \
+        GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
+        "$GRIT" "$@")"
+    grep -qF -- "$pattern" <<<"$output"
+}
+
 enroute_pid=""
 oidc_pid=""
 grit_pid=""
@@ -158,10 +168,10 @@ git commit -qm "initial commit"
 git push "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/widget.git" main >/dev/null
 
 echo "==> checking the read API, raw blob and HTML"
-curl -fsS "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/refs" | grep -q 'refs/heads/main'
-curl -fsS "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/tree?ref=main" | grep -q 'README.md'
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/refs" | grep 'refs/heads/main' >/dev/null
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/tree?ref=main" | grep 'README.md' >/dev/null
 [ "$(curl -fsS "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/blob?ref=main&path=README.md")" = "hello grit" ]
-curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget" | grep -q 'README.md'
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget" | grep 'README.md' >/dev/null
 
 echo "==> cloning the public repository anonymously"
 git clone -q "http://127.0.0.1:${GIT_PORT}/acme/widget.git" "$DIR/clone"
@@ -191,25 +201,20 @@ git push "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/widget.git" main >/d
 echo "==> checking the CLI as an API client and Git credential helper"
 "$OIDC" token-store --path "$DIR/tokens.json" \
     --scope "org:read org:manage repo:create repo:manage repo:read repo:write repo:maintain" >/dev/null
-GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" whoami | grep -q '"subject": "alice"'
-GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" repo list --org acme | grep -q '"name": "widget"'
-GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" blob --org acme --repo widget --path README.md | grep -q "second"
+expect_grit_output '"subject": "alice"' whoami
+expect_grit_output '"name": "widget"' repo list --org acme
+expect_grit_output 'second' blob --org acme --repo widget --path README.md
 printf 'protocol=http\nhost=127.0.0.1:%s\n\n' "$GIT_PORT" \
-    | GRIT_TOKEN_STORE="$DIR/tokens.json" "$GRIT" git-credential get | grep -q '^username=oauth2$'
+    | GRIT_TOKEN_STORE="$DIR/tokens.json" "$GRIT" git-credential get | grep '^username=oauth2$' >/dev/null
 printf 'protocol=http\nhost=127.0.0.1:%s\n\n' "$GIT_PORT" \
-    | GRIT_TOKEN_STORE="$DIR/no-session.json" "$GRIT" git-credential get 2>/dev/null | grep -q '^quit=1$'
+    | GRIT_TOKEN_STORE="$DIR/no-session.json" "$GRIT" git-credential get 2>/dev/null | grep '^quit=1$' >/dev/null
 
 echo "==> checking hidden _config repository visibility through the CLI"
-if GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" repo list --org acme | grep -q '"name": "_config"'; then
+if expect_grit_output '"name": "_config"' repo list --org acme; then
     echo "hidden _config repo appeared in default listing" >&2
     exit 1
 fi
-GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" repo list --org acme --show-hidden | grep -q '"name": "_config"'
+expect_grit_output '"name": "_config"' repo list --org acme --show-hidden
 
 echo "==> rejecting unauthenticated and read-only access to creation pages"
 new_anonymous="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${GRIT_PORT}/new")"
@@ -223,7 +228,7 @@ org_reader="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $
 
 echo "==> creating a repository through the /new HTML form"
 curl -fsS -H "Authorization: Bearer $TOKEN" \
-    "http://127.0.0.1:${GRIT_PORT}/new?org=acme" | grep -q 'Create a new repository'
+    "http://127.0.0.1:${GRIT_PORT}/new?org=acme" | grep 'Create a new repository' >/dev/null
 form_repo_meta="$(curl -sS -o "$DIR/form-repo-response.html" -w '%{http_code} %{redirect_url}' \
     -H "Authorization: Bearer $TOKEN" \
     -X POST "http://127.0.0.1:${GRIT_PORT}/new" \
@@ -238,9 +243,9 @@ form_repo_meta="$(curl -sS -o "$DIR/form-repo-response.html" -w '%{http_code} %{
 }
 form_repo_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
     "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/formrepo")"
-echo "$form_repo_json" | grep -qE '"description"[[:space:]]*:[[:space:]]*"Created through the form"'
-echo "$form_repo_json" | grep -qE '"visibility"[[:space:]]*:[[:space:]]*"public"'
-echo "$form_repo_json" | grep -qE '"default_branch"[[:space:]]*:[[:space:]]*"refs/heads/trunk"'
+echo "$form_repo_json" | grep '"description"[[:space:]]*:[[:space:]]*"Created through the form"' >/dev/null
+echo "$form_repo_json" | grep '"visibility"[[:space:]]*:[[:space:]]*"public"' >/dev/null
+echo "$form_repo_json" | grep '"default_branch"[[:space:]]*:[[:space:]]*"refs/heads/trunk"' >/dev/null
 mkdir -p "$DIR/formrepo-work"
 cd "$DIR/formrepo-work"
 git init -q -b trunk
@@ -251,11 +256,11 @@ git add README.md
 git commit -qm "initial commit in form-created repository"
 git push -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/formrepo.git" trunk
 curl -fsS "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/formrepo/tree?ref=refs/heads/trunk" \
-    | grep -q 'README.md'
+    | grep 'README.md' >/dev/null
 
 echo "==> creating an organisation through the /new/org HTML form"
 curl -fsS -H "Authorization: Bearer $TOKEN" \
-    "http://127.0.0.1:${GRIT_PORT}/new/org" | grep -q 'Create a new organization'
+    "http://127.0.0.1:${GRIT_PORT}/new/org" | grep 'Create a new organization' >/dev/null
 org_meta="$(curl -sS -o "$DIR/new-org-response.html" -w '%{http_code} %{redirect_url}' \
     -H "Authorization: Bearer $TOKEN" \
     -X POST "http://127.0.0.1:${GRIT_PORT}/new/org" \
@@ -269,22 +274,21 @@ org_meta="$(curl -sS -o "$DIR/new-org-response.html" -w '%{http_code} %{redirect
 }
 orgs_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
     "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs?show_hidden=true")"
-echo "$orgs_json" | grep -qE '"name"[[:space:]]*:[[:space:]]*"beta"'
+echo "$orgs_json" | grep '"name"[[:space:]]*:[[:space:]]*"beta"' >/dev/null
 root_config_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
     "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/_root/repos/_config/config")"
-echo "$root_config_json" | grep -qE '"path"[[:space:]]*:[[:space:]]*"orgs.toml"'
-echo "$root_config_json" | grep -q 'beta'
+echo "$root_config_json" | grep '"path"[[:space:]]*:[[:space:]]*"orgs.toml"' >/dev/null
+echo "$root_config_json" | grep 'beta' >/dev/null
 beta_config_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
     "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/beta/repos/_config/config")"
-echo "$beta_config_json" | grep -q 'Beta organisation'
-echo "$beta_config_json" | grep -q 'user:alice'
-echo "$beta_config_json" | grep -q 'org:manage'
-echo "$beta_config_json" | grep -q 'repo:create'
-echo "$beta_config_json" | grep -q 'refs/heads/develop'
+echo "$beta_config_json" | grep 'Beta organisation' >/dev/null
+echo "$beta_config_json" | grep 'user:alice' >/dev/null
+echo "$beta_config_json" | grep 'org:manage' >/dev/null
+echo "$beta_config_json" | grep 'repo:create' >/dev/null
+echo "$beta_config_json" | grep 'refs/heads/develop' >/dev/null
 GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
     "$GRIT" repo create --org beta --name first --visibility internal >/dev/null
-GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" repo list --org beta | grep -q '"name": "first"'
+expect_grit_output '"name": "first"' repo list --org beta
 
 echo "==> pushing a config repository change and verifying it applies"
 rm -rf "$DIR/config-clone"
@@ -297,8 +301,7 @@ git config user.email "alice@example.com"
 git add repos/widget.toml
 git commit -qm "Make widget public via config push"
 git push -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/_config.git" main
-GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" repo show --org acme --name widget | grep -q '"visibility": "public"'
+expect_grit_output '"visibility": "public"' repo show --org acme --name widget
 
 echo "==> applying signed Helm defaults"
 cat >"$DIR/defaults.toml" <<'TOML'
@@ -310,7 +313,137 @@ hide_underscore_repos = false
 TOML
 "$GRIT" config apply-defaults --server "http://127.0.0.1:${GRIT_PORT}" \
     --key "$DIR/hook-private.pem" --file "$DIR/defaults.toml"
-GRIT_TOKEN_STORE="$DIR/tokens.json" GRIT_SERVER="http://127.0.0.1:${GRIT_PORT}" \
-    "$GRIT" repo list --org acme | grep -q '"name": "_config"'
+expect_grit_output '"name": "_config"' repo list --org acme
+
+echo "==> checking rules API, validation diagnostics, HTML and CLI"
+rules_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/rules")"
+echo "$rules_json" | grep '"rules"' >/dev/null
+rules_base="$(printf '%s' "$rules_json" | sed -n 's/.*"base_commit":"\([^"]*\)".*/\1/p')"
+[ -n "$rules_base" ] || { echo "rules response missing base_commit" >&2; exit 1; }
+invalid_rules_status="$(curl -sS -o "$DIR/rules-invalid.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -X PUT "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/rules" \
+    -d "{\"base_commit\":\"${rules_base}\",\"rules\":[{\"name\":\"broken\",\"enforcement\":\"active\",\"default_branch\":true}]}")"
+[ "$invalid_rules_status" = "400" ] || {
+    echo "expected 400 for invalid rules update, got $invalid_rules_status" >&2
+    exit 1
+}
+grep -q 'config::missing-rule-restriction' "$DIR/rules-invalid.json"
+grep -q 'rules/widget.toml' "$DIR/rules-invalid.json"
+valid_rules_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -X PUT "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/rules" \
+    -d "{\"base_commit\":\"${rules_base}\",\"message\":\"e2e rules update\",\"rules\":[{\"name\":\"protect-main\",\"enforcement\":\"active\",\"default_branch\":true,\"block_force_push\":true,\"restrict_deletions\":true}]}")"
+echo "$valid_rules_json" | grep '"name":"protect-main"' >/dev/null
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget" | grep 'href="/r/acme/widget/rules"' >/dev/null
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/rules" | grep 'protect-main' >/dev/null
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/rules" | grep 'rules/widget.toml' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/new?org=acme" | grep 'name="template_repo"' >/dev/null
+expect_grit_output '"name": "protect-main"' rules list --org acme --repo widget
+cat >"$DIR/cli-rules.toml" <<'TOML'
+[[rule]]
+name = "cli-rule"
+enforcement = "active"
+default_branch = true
+restrict_updates = true
+TOML
+expect_grit_output '"name": "cli-rule"' \
+    rules set --org acme --repo widget --file "$DIR/cli-rules.toml" \
+    --message "e2e CLI rules update"
+expect_grit_output '"rules": []' rules set --org acme --repo widget --clear
+
+echo "==> creating repository templates with copy and sync configuration and content"
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -X POST "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos" \
+    -d '{"name":"template","description":"Service template","visibility":"internal"}' >/dev/null
+mkdir -p "$DIR/template-work"
+cd "$DIR/template-work"
+git init -q -b main
+git config user.name "Alice"
+git config user.email "alice@example.com"
+printf 'template content\n' >README.md
+git add README.md
+git commit -qm "initial template content"
+git push -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/template.git" main
+rm -rf "$DIR/template-config"
+git clone -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/_config.git" "$DIR/template-config"
+sed -i '/^\[repo\]/a immutable_releases = true' "$DIR/template-config/repos/template.toml"
+cd "$DIR/template-config"
+git config user.name "Alice"
+git config user.email "alice@example.com"
+git add repos/template.toml
+git commit -qm "Make template releases immutable"
+git push -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/_config.git" main
+template_rules_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/template/rules")"
+template_rules_base="$(printf '%s' "$template_rules_json" \
+    | sed -n 's/.*"base_commit":"\([^"]*\)".*/\1/p')"
+[ -n "$template_rules_base" ] || { echo "template rules missing base_commit" >&2; exit 1; }
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -X PUT "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/template/rules" \
+    -d "{\"base_commit\":\"${template_rules_base}\",\"message\":\"Add template rule\",\"rules\":[{\"name\":\"protect-main\",\"enforcement\":\"active\",\"default_branch\":true,\"block_force_push\":true,\"restrict_deletions\":true}]}" \
+    | grep '"name":"protect-main"' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -X POST "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos" \
+    -d '{"name":"from-template-copy","template":{"repo":"template","config":"copy","content":true}}' \
+    >"$DIR/from-template-copy.json"
+grep -qE '"immutable_releases"[[:space:]]*:[[:space:]]*true' "$DIR/from-template-copy.json"
+grep -q '"name":"protect-main"' "$DIR/from-template-copy.json"
+[ "$(curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/from-template-copy/blob?ref=main&path=README.md")" = "template content" ]
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -X POST "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos" \
+    -d '{"name":"from-template-sync","template":{"repo":"template","config":"sync","content":true}}' \
+    >"$DIR/from-template-sync.json"
+grep -qE '"immutable_releases"[[:space:]]*:[[:space:]]*true' "$DIR/from-template-sync.json"
+grep -q '"name":"protect-main"' "$DIR/from-template-sync.json"
+[ "$(curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/from-template-sync/blob?ref=main&path=README.md")" = "template content" ]
+rm -rf "$DIR/feature-config"
+git clone -q "http://oauth2:${TOKEN}@127.0.0.1:${GIT_PORT}/acme/_config.git" "$DIR/feature-config"
+grep -q 'immutable_releases = true' "$DIR/feature-config/repos/from-template-copy.toml"
+if grep -q 'config_from' "$DIR/feature-config/repos/from-template-copy.toml"; then
+    echo "copied template config unexpectedly uses config_from" >&2
+    exit 1
+fi
+[ -f "$DIR/feature-config/rules/from-template-copy.toml" ]
+grep -q 'config_from = "template"' "$DIR/feature-config/repos/from-template-sync.toml"
+grep -q 'storage_key = ' "$DIR/feature-config/repos/from-template-sync.toml"
+if grep -qE '^(description|visibility|immutable_releases|\[\[binding\]\])' "$DIR/feature-config/repos/from-template-sync.toml"; then
+    echo "synced template config unexpectedly overrides inherited fields" >&2
+    exit 1
+fi
+if [ -f "$DIR/feature-config/rules/from-template-sync.toml" ]; then
+    echo "synced template unexpectedly has its own rules file" >&2
+    exit 1
+fi
+
+echo "==> validating local configuration copies with grit config validate"
+valid_validate_output="$("$GRIT" config validate "$DIR/feature-config")"
+grep -q 'Configuration is valid (org)' <<<"$valid_validate_output"
+rm -rf "$DIR/validate-invalid"
+cp -R "$DIR/feature-config" "$DIR/validate-invalid"
+cat >"$DIR/validate-invalid/rules/from-template-sync.toml" <<'TOML'
+[[rule]]
+name = "invalid-on-sync"
+enforcement = "active"
+default_branch = true
+TOML
+sed -i 's/immutable_releases = true/immutable_releases = "yes"/' \
+    "$DIR/validate-invalid/repos/from-template-copy.toml"
+if "$GRIT" config validate "$DIR/validate-invalid" >"$DIR/validate.out" 2>"$DIR/validate.err"; then
+    echo "invalid local configuration unexpectedly validated" >&2
+    exit 1
+fi
+grep -q 'Configuration validation failed (org)' "$DIR/validate.err"
+grep -q 'error\[config::config-from-rules\]' "$DIR/validate.err"
+grep -q 'error\[config::missing-rule-restriction\]' "$DIR/validate.err"
+grep -q 'error\[config::wrong-type\]' "$DIR/validate.err"
+grep -q 'rules/from-template-sync.toml' "$DIR/validate.err"
 
 echo "local end-to-end check passed"
