@@ -1,8 +1,8 @@
 # Configuration repositories
 
 Grit uses reserved, hidden `_config` repositories in Enroute as the source of
-truth for organisations, repositories, visibility, archive state and RBAC
-bindings. SQLite is a rebuildable projection used by the hot policy and read
+truth for organisations, repositories, visibility, archive state, RBAC bindings
+and rules. SQLite is a rebuildable projection used by the hot policy and read
 paths. Every API/CLI settings change becomes a commit in the relevant `_config`
 repository, and a Git push to a `_config` repository is validated in
 `pre_receive` and applied in `post_receive`.
@@ -73,6 +73,7 @@ description = ""
 [repo]
 visibility = "internal"
 default_branch = "main"
+# archived = false
 # immutable_releases = false
 ```
 
@@ -98,6 +99,7 @@ action = "org:manage"
 [repo]
 visibility = "private"
 default_branch = "main"
+# archived = false
 # immutable_releases = false
 ```
 
@@ -118,6 +120,48 @@ subject = "group:devs"
 action = "contents:read"
 ref_pattern = "refs/heads/main"
 ```
+
+```toml
+# rules/<name>.toml — optional per-repository rules; one [[rule]] table per rule
+[[rule]]
+name = "protect-main"
+enforcement = "active"        # active or disabled; defaults to disabled when omitted
+default_branch = true         # target this repository's default branch
+branch_patterns = ["release/*"]
+tag_patterns = ["v*"]
+exclude = ["refs/heads/release/next"]
+block_force_push = true
+restrict_creations = false
+restrict_updates = false
+restrict_deletions = true
+branch_name_patterns = ["^main$", "^release/[0-9]+$"]
+
+[rule.commit_metadata]
+author_email = ["^.+@example\\.com$"]
+committer_email = ["^.+@example\\.com$"]
+author_name = ["^Simon Shine$"]
+committer_name = ["^Simon Shine$"]
+message_subject = ["^(feat|fix): .+"]
+message_body = ["^.+$"]
+```
+
+Rules files are named `rules/<name>.toml` for an existing repository and must
+contain at least one `[[rule]]` entry; delete the file (or use the rules API/CLI
+clear operation) to remove rules. Each rule needs a unique name of 1 to 100
+characters, `enforcement` `active` or `disabled` (defaults to `disabled` when
+omitted), at least one target (`default_branch`, `branch_patterns` or
+`tag_patterns`) and at least one restriction (`block_force_push`,
+`restrict_creations`, `restrict_updates`, `restrict_deletions`,
+`branch_name_patterns` or `[rule.commit_metadata]`). `branch_patterns` and
+`tag_patterns` are short globs written without the `refs/heads/` or
+`refs/tags/` prefix; `exclude` uses full ref globs starting with `refs/`.
+`branch_name_patterns` and `[rule.commit_metadata]` are full-match Rust regex
+allowlists that require a branch target and only apply to active rules. The
+branch-name allowlist constrains newly created branch names and must accept the
+repository's default branch when the active rule targets it.
+`[rule.commit_metadata]` fields are `author_email`, `committer_email`,
+`author_name`, `committer_name`, `message_subject` and `message_body`, checked
+against commits introduced by branch pushes.
 
 Resolution order for repository settings is `repos/<name>.toml` → optional
 `extends` chain (within the same organisation) → `defaults.toml`. Inherited
@@ -143,9 +187,10 @@ copy:
 - **Live configuration sync (`sync`)**: writes only
   `config_from = "<template>"` plus the new repository's own `storage_key` into
   `repos/<name>.toml`. A repository file with `config_from` may not declare any
-  other `[repo]` fields (`description`, `extends`, `visibility`,
-  `default_branch`, `archived`, `immutable_releases`), `[[binding]]` entries, or
-  its own `rules/<name>.toml`; Grit validates these conflicts. The child
+  other settings fields (`description`, `extends`, `visibility`,
+  `default_branch`, `archived`, `immutable_releases`) besides its own
+  `storage_key`, `[[binding]]` entries, or its own `rules/<name>.toml`; Grit
+  validates these conflicts. The child
   resolves the template's resolved settings, bindings, rules and immutable
   release setting, so template changes reconcile onto the child. Self
   references, cycles and unknown/dangling sources are rejected, and a repository
@@ -171,31 +216,48 @@ be a root `_config` checkout, an organisation `_config` checkout, or specific
 TOML files. The kind is auto-detected from the files; pass `--kind root` or
 `--kind org` to override it. `--format json` emits the structured report.
 
-Validation runs in four progressive stages and reports all independent errors
-it can find, with file/line/column locations, source snippets and caret spans:
+Validation runs in four progressive stages and accumulates diagnostics across
+the stages where the input can be parsed, with file/line/column locations,
+source snippets and caret spans:
 
-1. **Layout**: required files, unexpected `.toml` files and invalid
-   organisation or repository names.
+1. **Layout**: required files (four root files; `org.toml`, `defaults.toml` and
+   `repos/_config.toml` for an organisation), unexpected `.toml` files, invalid
+   paths, invalid `repos/` and `rules/` paths, and invalid organisation or
+   repository names.
 2. **TOML syntax**: parser diagnostics with source context.
 3. **Schema**: missing sections/fields, wrong types and unknown fields with a
    nearest-field suggestion.
 4. **Semantics**: actions, subjects, ref patterns, duplicate bindings, branch
    normalisation, repository inheritance cycles and unknown `extends` targets,
-   `config_from` cycles/targets/conflicts, visibility presets, storage keys,
-   reserved names and defaults.
+   `config_from` cycles/targets/conflicts, rule file validation (names,
+   targets, restrictions, enforcement, globs, regexes, duplicate rule names,
+   default-branch allowlist mismatches and unknown rule repositories),
+   visibility presets, storage keys, reserved names, duplicate organisations
+   and defaults.
 
 Each diagnostic has a stable namespaced code such as `config::syntax`,
-`config::unknown-field`, `config::unknown-action`, `config::duplicate-binding`
-or `config::template-cycle`. The human report exits nonzero when any error is
-present; the exact same rendered report is used by `pre_receive` and API
-configuration write rejections on the server.
+`config::unknown-field`, `config::unknown-action`, `config::duplicate-binding`,
+`config::invalid-enforcement` or `config::template-cycle`. `--format json`
+writes a pretty-printed report to stdout on success or failure and exits
+nonzero when any error is present. The report contains `kind` (`root` or
+`org`), `files_checked` and `diagnostics`; each diagnostic has `stage`
+(`layout`, `syntax`, `schema` or `semantic`), `severity` (`error` or
+`warning`), `code`, `message`, optional `location` (`file`, `line`, `column`,
+`end_line`, `end_column`), optional source `context`, `help` and `related`
+locations. In human mode, valid output goes to stdout, failures go to stderr,
+and the command exits nonzero on any error. The exact same rendered human
+report is used by `pre_receive` and API configuration write rejections on the
+server.
+
+## Release immutability
 
 Setting `immutable_releases = true` in a repository file (or in `defaults.toml`,
-or through an `extends` base) locks every published release in that
-repository. While enabled, published releases cannot upload or delete assets,
-change their tag, move back to draft, or be deleted, and Git pushes cannot
-update or delete the matching `refs/tags/<tag>` ref even with `ref:force` or
-`ref:delete`. Draft releases remain mutable. There is no bypass action;
+through an `extends` base, or from a `config_from` source) locks every
+published release in that repository. While enabled, published releases cannot
+upload or delete assets, change their tag, move back to draft, or be deleted,
+and Git pushes cannot update or delete the matching `refs/tags/<tag>` ref even
+with `ref:force` or `ref:delete`. Title, notes and prerelease state remain
+editable, and draft releases remain mutable. There is no bypass action;
 disable the setting to make published releases mutable again.
 
 ## Permissions
@@ -203,9 +265,12 @@ disable the setting to make published releases mutable again.
 Configuration operations reuse the normal policy engine:
 
 - Reading a `_config` repository is allowed by normal `contents:read` bindings
-  and visibility presets, or by having `org:manage`/`repo:manage` in the
-  organisation (and, for `_root`, `org:manage` on any organisation).
-- Editing `org.toml` and `defaults.toml` requires `org:manage`.
+  and visibility presets, by `org:manage` on the organisation, or by
+  `repo:manage` on any repository in the organisation; for `_root/_config`,
+  management rights on any organisation or repository in any organisation
+  suffice.
+- Editing `org.toml` and `defaults.toml` requires `org:manage`; editing files
+  in `_root/_config` requires `org:manage` on at least one organisation.
 - Editing `repos/<name>.toml` requires `org:manage` or `repo:manage` on that
   repository. A repository manager may therefore change their own repository's
   settings, but not another repository's or the organisation's.
@@ -214,8 +279,10 @@ Configuration operations reuse the normal policy engine:
   edits to `repos/<name>.toml`.
 - Pushing directly to Git uses the same write check in `authorize`; `pre_receive`
   additionally inspects each changed file against the caller's management
-  rights and rejects invalid TOML, deleted settings files, changed storage keys
-  and non-default-branch config pushes.
+  rights and rejects invalid configuration with the same progressive
+  validation report, deleted configuration files, changed storage keys,
+  removed or renamed `config_from` sources and non-default-branch config
+  pushes.
 
 The Helm chart's `gitops.allowConfigMutations` default (normally `true`) is
 stored in `_root/_config/config.toml` as `gitops.allow_mutations`. When it is
@@ -226,9 +293,11 @@ management rights.
 
 ## Seeding, commits and application
 
-- On startup Grit ensures `_root/_config` and one `_config` repository per
-  organisation exist. If a repository has no commits yet, Grit seeds it from
-  the root templates (`org.toml`/`defaults.toml`) and from existing bootstrap
+- On startup Grit ensures `_root/_config` (seeded from built-in defaults or
+  `GRIT_DEFAULTS` when absent) and one `_config` repository per organisation
+  exist. If an organisation's `_config` repository has no commits yet, Grit
+  seeds it from the root templates (`org-template.toml` into `org.toml` and
+  `repo-defaults.toml` into `defaults.toml`) and from existing bootstrap
   organisations, repositories and bindings. Existing `_config` repositories are
   never overwritten by bootstrap or Helm defaults.
 - Each API/CLI mutation makes exactly one commit with compare-and-swap against
@@ -258,11 +327,12 @@ management rights.
   replaces the header name for commit attribution. If Loki is unreachable or no
   event appears before the wait expires, the commit falls back to `helm`.
 
-## Web editor
+## Web editor and settings wizard
 
 `_config` repositories use the same repository header and tabs as regular
-repositories, with an extra **Edit** tab after branches and tags. Callers who
-may modify configuration land in the Leptos client-side editor at
+repositories, with extra **Edit** and **Settings** tabs after the regular
+repository tabs (Code, Commits, Releases, Branches, Tags and Rules). Callers
+who may modify configuration land in the Leptos client-side editor at
 `/r/{org}/_config`; callers without edit rights land in the regular repository
 view instead. `?view=repo` explicitly opens the regular repository view and
 `?view=edit` opens the editor (read-only when the caller cannot modify it).
@@ -278,21 +348,41 @@ the save bar is pinned to the viewport with a count of unapplied changes, and
 leaving with unapplied changes triggers a browser warning. The frontend source
 and rebuild instructions live in `crates/grit-ui/`.
 
+The Settings tab opens the server-rendered graphical wizard at
+`/r/{org}/_config?view=settings` (and `/r/_root/_config?view=settings`); an
+organisation's overview also links to its settings for callers allowed to
+manage it. The organisation form edits the organisation description and
+organisation `[[binding]]` entries in `org.toml`, plus the default repository
+visibility and default branch in `defaults.toml`, preserving other defaults
+fields such as `archived` and `immutable_releases`; saving requires
+`org:manage` on the organisation. The instance form edits the `[site]` title,
+subtitle and description, `gitops.allow_mutations`,
+`display.hide_underscore_repos` and `display.hide_unauthorized_pages` in
+`config.toml`, preserving `schema_version` and the other root files; saving
+requires `org:manage` on at least one organisation. Both forms use `base_commit`
+compare-and-swap, are disabled with a read-only banner for callers who can read
+but not manage, and require configuration mutations to be enabled.
+
 ## Rules management
 
 Repository rules are configured through `rules/<repo>.toml` and enforced by
 `pre_receive`. In addition to editing the TOML in `_config`, rules can be
 managed through:
 
-- `GET /api/v1/orgs/{org}/repos/{repo}/rules` (readable with repository
-  `contents:read` or `rule:manage`) returns `org`, `repo`, `base_commit`/`head`,
+- `GET /api/v1/orgs/{org}/repos/{repo}/rules` (readable with `contents:read`
+  on the repository, `rule:manage` on the repository or its `_config`
+  repository, or `org:manage`) returns `org`, `repo`, `base_commit`/`head`,
   `can_manage` and the `rules` list. `PUT` accepts `{base_commit, message?,
   rules}` and commits the rendered `rules/<repo>.toml` in one GitOps commit.
   An empty `rules` list removes the file. `rule:manage` edits only the rules
   file, not `repos/<repo>.toml`; validation failures return the same rendered
   progressive diagnostics as `grit config validate`.
-- `grit rules list --org <org> --repo <repo>` and `grit rules set --org <org>
-  --repo <repo> --file <rules.toml>` (or `--clear`).
+- `grit rules list --org <org> --repo <repo>` prints the rules document as
+  JSON. `grit rules set --org <org> --repo <repo> --file <rules.toml>` (or
+  `--file -` for stdin, or `--clear`) validates a local `[[rule]]` file and
+  commits it with `base_commit` CAS; an empty file or `rule = []` also removes
+  the rules file, and `--message` sets the configuration commit message.
 - The server-rendered rules page at `/r/{org}/{repo}/rules`, linked from the
-  repository tab bar, with read-only rendering for callers without
-  `rule:manage` and create/edit/delete forms using `base_commit` CAS.
+  repository tab bar with a rule counter, with read-only rendering for callers
+  without management rights and create/edit/delete forms using `base_commit`
+  CAS.

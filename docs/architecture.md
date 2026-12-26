@@ -10,18 +10,24 @@ The Enroute protocol definitions are vendored under `proto/enroute/` with `proto
 
 ## Storage split
 
-Enroute stores each repository under an opaque key. Grit creates that key as `repo-<uuid>` when it creates the repository and stores the same value in the `repos.storage_key` column. Repository names, organisation names and visibility live only in Grit's SQLite database. Renaming a repository changes its `org/repo` path in Grit while the Enroute key remains unchanged. Deleting a repository deletes the Enroute repository and its Grit row.
+Enroute stores each repository under an opaque key. Grit creates that key as `repo-<uuid>` when it creates the repository and stores the same value in the `repos.storage_key` column. The GitOps configuration tree in the hidden `_config` repositories is the durable source of truth for repository names, organisation names, settings such as visibility and bindings, and rules; Grit projects it into SQLite, and `repos.storage_key` keeps the Enroute key stable across renames. Renaming a repository changes its `org/repo` path in Grit while the Enroute key remains unchanged. Deleting a repository deletes the Enroute repository, its Grit row and its repository configuration.
 
 SQLite tables in Grit:
 
 - `orgs` — organisation id and unique name.
-- `repos` — organisation, name, unique `storage_key`, visibility preset, default branch.
+- `repos` — organisation, name, unique `storage_key`, description, visibility preset, default branch, archived flag, `immutable_releases` setting and JSON rules projection.
 - `bindings` — organisation id, optional repository id, subject, action, optional ref pattern, origin (`manual`, `bootstrap` or `preset:<name>`). Organisation rows have a null repository id and are inherited by every repository in the organisation.
 - `releases` — release id, repository id, tag name, title, body, draft/prerelease flags, resolved target commit, author subject/name and timestamps.
 - `release_assets` — release id, name, label, content type, size, SHA-256, internal storage file name, download count and timestamps. Asset bytes live in an `assets/` directory beside the SQLite database (`GRIT_DATABASE` parent) and are streamed on upload/download; deleting a repository, release or asset removes its files.
 - `audit_events` — issuer, subject, client id, scopes, `jti`, delegator, resource, action, refname, decision and reason.
 
 Enroute stores Git objects and refs. Grit requests `RepositoryService` create/delete/set-default-branch, `RefService` list refs, and `ObjectService` list commits, list tree, get object and diff commit. Blob reads are capped at 8 MiB.
+
+## Configuration, rules and templates
+
+Every organisation and the synthetic `_root` organisation have a reserved hidden `_config` repository that is the GitOps source of truth for settings, bindings, repository definitions and rules; SQLite is a rebuildable projection. API, CLI and web mutations commit one tree per operation with `base_commit` compare-and-swap. Direct pushes are validated in `pre_receive` by the progressive configuration validator (layout, TOML syntax, schema and semantics), with per-file edit-right checks, and applied in `post_receive` by reconciling the tree into SQLite and Enroute.
+
+Repository settings resolve `repos/<name>.toml` through an `extends` chain to `defaults.toml`; `config_from` instead tracks another repository's resolved settings, bindings, rules and `immutable_releases` setting live. Creating a repository from a template supports snapshot configuration plus rules (`copy`), live configuration via `config_from` (`sync`), or no configuration (`none`), with optional content copy of the template's default-branch tree into one initial commit and no history. Rules live in `rules/<name>.toml`, are projected into `repos.rules_json`, and active rules are evaluated in `pre_receive` for matching refs: force-push, creation/update/deletion restrictions, branch-name allowlists on new branches and commit-metadata allowlists on introduced commits. Published release immutability is a repository setting (`immutable_releases`): when enabled, published release mutations and matching tag ref updates or deletions are refused, including in `pre_receive`.
 
 ## Authentication
 
@@ -78,8 +84,8 @@ Grit requires a signature input covering exactly `("@method" "@authority" "@path
 
 - **`authorize`** runs once per Git request. Grit extracts and validates the credential from the request headers (anonymous when absent), reads `Access` (`read` or `write`), strips a leading `/` and trailing `.git` from `repo_path`, and splits it into `org/repo`. Unknown orgs, repositories or unspecified access return `DENIAL_NOT_FOUND`. Anonymous write returns `DENIAL_UNAUTHORIZED` with a `WWW-Authenticate: Basic realm="grit"` challenge and help text. Read checks `contents:read`; write checks `contents:write` at the repository level with no ref yet. On success Grit returns the Enroute `RepoKey` (`repo-<uuid>`), the actor string and a serialized `Identity` as the hook `context`.
 - **`visible_refs`** receives the serialized context from `authorize`, the repository key, `Access` and the candidate ref names. It checks `contents:read` or `contents:write` for each ref name and returns only the visible subset. This filters advertised ref names, not objects.
-- **`pre_receive`** receives each ref command with the original context. Grit refuses all commands when the token has expired since `authorize` (clients refresh and retry). Per command: a delete (no new object id) needs `ref:delete`; a force update (`force` true) needs both `contents:write` and `ref:force`; any other create or update needs `contents:write`. Every command gets an allow or refuse judgement with a reason.
-- **`post_receive`** accepts the completed push commands and returns no messages. It cannot refuse a push that has already finished.
+- **`pre_receive`** receives each ref command with the original context. Grit refuses all commands when the token has expired since `authorize` (clients refresh and retry). Per command: a delete (no new object id) needs `ref:delete`; a force update (`force` true) needs both `contents:write` and `ref:force`; any other create or update needs `contents:write`. After authorization, Grit also refuses updates or deletions of a published release's tag ref when the repository has `immutable_releases`, enforces matching active rules, and validates `_config` changes with the progressive configuration validator and per-file edit-right checks. Every command gets an allow or refuse judgement with a reason.
+- **`post_receive`** accepts the completed push commands, applies `_config` repository pushes into SQLite and Enroute, and returns informational messages. It cannot refuse a push that has already finished.
 
 Enroute's default branch and ref storage remain in Enroute; Grit does not hold Git objects. A push is admitted only after both the request-level `authorize` check and the per-ref `pre_receive` check pass.
 

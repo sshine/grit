@@ -1,11 +1,13 @@
 # Rule wishlist
 
-Grit's rules feature (`rule` entities with `targets`, managed with
-`rule:manage`) is deliberately small at first. This wishlist records deferred
-rule kinds and requirements, with implementation notes from the Enroute
-investigation. Terminology follows [`domain-model.md`](domain-model.md): each
-named object is a **rule**, it applies to refs via **targets**, and the action
-to manage rules is `rule:manage`.
+Grit's rules feature (`rule` entities with targets and restrictions, managed
+with `rule:manage`) currently covers force-push protection, creation, update
+and deletion restrictions, branch-name regex allowlists and commit-metadata
+regex allowlists. This wishlist records deferred rule kinds and requirements,
+with implementation notes from the Enroute investigation. Terminology follows
+[`domain-model.md`](domain-model.md): each named object is a **rule**, it
+applies to refs via **targets**, and the action to manage rules is
+`rule:manage`.
 
 ## Require linear history
 
@@ -40,10 +42,12 @@ Reject pushes containing commits without a verified signature.
   exposed commit objects) plus a model for accepted keys/signers and whether
   verification failures are diagnostics or rejects.
 
-## Out of current feature set
+## Deferred rule kinds depending on out-of-scope features
 
 These GitHub-like requirements depend on features Grit does not currently have.
-They remain future rule candidates once the underlying features exist:
+They remain future rule candidates once the underlying features exist; Enroute
+currently exposes git refs, objects and commits only, so none of the underlying
+review, deployment, CI, scan or coverage data exists in Grit or Enroute yet:
 
 - **Pull request before merging** — needs pull requests (not a Grit feature;
   currently out of scope).
@@ -53,13 +57,19 @@ They remain future rule candidates once the underlying features exist:
 - **Status checks** — needs CI integrations/commit status APIs.
 - **Code scanning**, **code quality** and **minimum coverage** — need scan/CI
   results and coverage data attached to commits.
-- **Merge queue** — see above.
 
 ## Deliberately deferred policy features
 
 - **Bypass lists** — deliberately not implemented now. Any future bypass must be
   explicit policy data (subjects, actions and ref patterns) rather than an
-  implicit admin/owner exception, consistent with the RBAC model.
+  implicit admin/owner exception, consistent with the RBAC model. Enroute's
+  `pre_receive` has no bypass path: Grit evaluates rules after authorization, so
+  a bypass could be checked in Grit without Enroute changes. `UpdateRefs`
+  bypasses `pre_receive`, so queue operations must apply bypass semantics
+  themselves.
 - **Configurable branch protection** — broader per-branch protection settings
   are future work; start with small, composable rule kinds and targets rather
-  than a large protection schema.
+  than a large protection schema. Existing rules already evaluate per-ref
+  commands in `pre_receive` with `pre_receive_mode = objects` and inspect
+  introduced commits through `ListCommits`, so more composable checks need no
+  Enroute extension; checks needing new repository data would.

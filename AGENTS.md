@@ -6,7 +6,7 @@ Read and follow [`docs/domain-model.md`](docs/domain-model.md) when writing
 code, API/UI labels, commit messages or docs. Use its canonical terms: actions
 (not capabilities) for permission strings, scopes for token scopes, bindings
 for subject + action + optional ref pattern, role presets, visibility presets,
-and rules (not rulesets/ref rules/ref guards) with targets.
+and rules (not rulesets/ref rules/ref guards) with targets and restrictions.
 
 If a session uses a casual word that maps to an established term (for example
 "capability", "ruleset", "PR" or "asset" for a non-release file), casually point

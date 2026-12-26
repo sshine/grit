@@ -55,12 +55,13 @@ Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md
 Settings are managed GitOps-style through reserved `_config` repositories:
 
 - `_root/_config` holds instance settings, organisation templates and the organisation list
-- every organisation has its own `org/_config` repository containing `org.toml`, `defaults.toml` and one `repos/<name>.toml` per repository.
+- every organisation has its own `org/_config` repository containing `org.toml`, `defaults.toml`, one `repos/<name>.toml` per repository and optional `rules/<name>.toml` files.
 
 The configuration format is Grit-specific TOML. See [docs/config-repos.md](docs/config-repos.md) for
-the schema, inheritance and permissions. The `_config` repositories in Enroute are the source of
-truth and SQLite is a rebuildable projection; API/CLI mutations create one commit per operation and
-direct git pushes to `_config` are validated by hooks and applied automatically.
+the schema, templates, local validation, inheritance, rules and permissions. The `_config`
+repositories in Enroute are the source of truth and SQLite is a rebuildable projection; API/CLI
+mutations create one commit per operation and direct git pushes to `_config` are validated by hooks
+and applied automatically.
 
 Repository names starting with `_` are hidden from default listings and can be listed with
 `show_hidden=true` or `--show-hidden`; `_root/_config/config.toml` can toggle that default. The Helm
@@ -91,7 +92,8 @@ Full Changelog links to the date-grouped commits view for that tag. Maintainers 
 or `org:manage` also see PVC storage usage on release pages. Setting `immutable_releases = true` in
 a repository's configuration (`repos/<name>.toml` or `defaults.toml`) locks published releases
 against asset uploads/deletions, tag changes, deletion and moving back to draft, and rejects Git
-updates or deletions of the matching tag ref. Draft releases remain mutable.
+updates or deletions of the matching tag ref. Title, notes and prerelease state remain editable,
+and draft releases remain mutable.
 
 ## Out of scope and later iterations
 
@@ -163,6 +165,9 @@ flowchart LR
     scope_repo_create["repo:create"]
     scope_org_read["org:read"]
     scope_org_manage["org:manage"]
+    scope_org_named_read["org:{name}:read"]
+    scope_org_named_manage["org:{name}:manage"]
+    scope_action["explicit action scope<br/>one named action"]
     scope_repo_specific["repo:{org}/{repo}:{scope}[@{pattern}]"]
   end
 
@@ -224,6 +229,8 @@ flowchart LR
   scope_repo_create --> repo_create
   scope_org_read --> org_read
   scope_org_manage --> org_manage
+  scope_org_named_read --> org_read
+  scope_org_named_manage --> org_manage
 
   scope_repo_specific --> repo_manage
   scope_repo_specific --> contents_read
@@ -233,9 +240,21 @@ flowchart LR
   scope_repo_specific --> release_read
   scope_repo_specific --> release_write
   scope_repo_specific --> rule_manage
+
+  scope_action --> org_read
+  scope_action --> org_manage
+  scope_action --> repo_create
+  scope_action --> repo_manage
+  scope_action --> contents_read
+  scope_action --> contents_write
+  scope_action --> ref_force
+  scope_action --> ref_delete
+  scope_action --> release_read
+  scope_action --> release_write
+  scope_action --> rule_manage
 ```
 
-An explicit action scope such as `rule:manage` is also accepted as a global or repository-specific scope. See [docs/domain-model.md](docs/domain-model.md) for the vocabulary and [docs/rbac.md](docs/rbac.md) for the complete rules.
+An explicit action scope such as `rule:manage` is also accepted as a global or repository-specific scope; `org:<name>:read` and `org:<name>:manage` are the organisation-specific scopes. See [docs/domain-model.md](docs/domain-model.md) for the vocabulary and [docs/rbac.md](docs/rbac.md) for the complete rules.
 
 - **Bindings** attach an action to a subject, optionally scoped to one repository and optionally to a ref pattern. Organisation bindings (`repo: null`) apply to every repository in the organisation; repository listings return both scopes.
 - **Subject grammar:** `anonymous`, `authenticated`, `user:<sub>` (or `sub:<sub>`), `group:<name>`, `org:<name>`, `role:<name>`, `client:<id>`. Subjects match claims in the validated token.
@@ -310,7 +329,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /r/{org}/{repo}/tags` | Tags overview |
 | `GET /r/{org}/{repo}/releases` | Releases page with sections, right-hand TOC, search and storage usage |
 | `GET /r/{org}/{repo}/releases/{tag}` | Dedicated release page with the same release section |
-| `GET/POST /r/{org}/{repo}/rules` | Server-rendered rule list and create/edit/delete forms with `base_commit` CAS |
+| `GET/POST /r/{org}/{repo}/rules` | Repository Rules tab: rule list and create/edit/delete forms with `base_commit` CAS |
 | `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
 | `GET /ui/site.css`, `GET /ui/site.js` | Shared GitHub-like site styles and small interaction helpers |
 | `GET /ui/logo/{16,32,64,128,256,512,1024}.png` | Grit logo resizes with transparent background |
@@ -318,11 +337,11 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 `GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus git and API commands for that repository. Request bodies for creation and bindings:
 
 - Create organisation: `{"name":"beta","description":"","visibility":"internal","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; requires `org:manage` on an existing organisation).
-- Create repository: `{"name":"widget","description":"","visibility":"private","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; descriptions are limited to 350 characters; default branch defaults to `main` and is stored as `refs/heads/main`). Optional template selection: `"template":{"repo":"source","config":"copy","content":false}` where `config` is `copy` (default snapshot), `sync` (write `config_from`) or `none`, and `content` copies the template's default-branch tree into one initial commit. When `config` is `copy` or `sync`, omit `description`, `visibility` and `default_branch` because the template supplies configuration; requires `contents:read` on the template.
+- Create repository: `{"name":"widget","description":"","visibility":"private","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; descriptions are limited to 350 characters; default branch defaults to `main` and is stored as `refs/heads/main`). Optional template selection: `"template":{"repo":"source","config":"copy","content":false}` where `config` is `copy` (default snapshot), `sync` (write `config_from`) or `none`, and `content` copies the template's default-branch tree into one initial commit. When `config` is `copy` or `sync`, omit `description`, `visibility` and `default_branch` because the template supplies configuration; requires `repo:create` on the organisation and `contents:read` on the template.
 - Patch repository: `{"name":"new-name","description":"","default_branch":"main","archived":false}` (all optional; descriptions are limited to 350 characters).
 - Visibility: `{"preset":"public"}` where preset is `public`, `internal` or `private`.
 - Binding: `{"subject":"user:<sub>","action":"contents:write","ref_pattern":"refs/heads/feature/*"}` (`ref_pattern` optional).
-- Rules update: `{"base_commit":"<head>","message":"optional","rules":[{...}]}`; `rules` entries follow the `RuleSpec` schema, and an empty list removes `rules/<repo>.toml`.
+- Rules update: `{"base_commit":"<head>","message":"optional","rules":[{...}]}`; `rules` entries follow the `RuleSpec` schema (see [docs/config-repos.md](docs/config-repos.md#file-layout-and-toml-schema)), and an empty list removes `rules/<repo>.toml`.
 - Creation returns `201`; deletion returns `204`; errors are `{"error":"..."}` with `400`, `401`, `403`, `404`, `409`, `413`, `500` or `502` as appropriate.
 
 ## CLI summary
@@ -346,6 +365,7 @@ The `grit` binary provides server and client commands:
   - `GRIT_ASSET_MAX_BYTES` — maximum size of a single release asset upload in bytes (default 256 MiB; Helm value `grit.releaseAssetMaxBytes`)
 - `grit --allow-config-mutations <command>` explicitly enables configuration mutations for one request when `gitops.allow_mutations` is `false`.
 - `grit config apply-defaults --server <url> --key signing-key.pem --file defaults.toml` sends a signed defaults update to `POST /internal/defaults`; the Helm chart runs this from its apply-defaults Job. With `--audit-loki-url <loki>` (or `GRIT_AUDIT_LOKI_URL`), it first queries the exported `job="kubernetes-audit"` logs for the authenticated deployer of `--audit-deployment` in `--audit-namespace` and sends that identity as signed commit attribution headers; otherwise it falls back to `helm`.
+- `grit config validate [PATH]` validates a local root or organisation `_config` checkout through four progressive stages (layout, TOML syntax, schema and semantics) with file/line/column diagnostics; `--kind root|org` overrides auto-detection and `--format json` emits the structured report. See [docs/config-repos.md](docs/config-repos.md#local-validation).
 - `grit repo list --org <org> --show-hidden` includes hidden underscore-prefixed repositories such as `_config`.
 - `grit rules list --org <org> --repo <repo>` prints the repository's rules document as JSON. `grit rules set --org <org> --repo <repo> --file <rules.toml>` validates a local `[[rule]]` file and commits it with `base_commit` CAS; an empty file (`rule = []`) or `--clear` removes the rules file. `--message` sets the configuration commit message.
 - `grit login` runs OIDC login as a ZITADEL public client using PKCE on loopback port 18090 or `--device` for headless machines. It talks to ZITADEL directly and stores its own access and refresh tokens locally; no token files or helper scripts are distributed between users.

@@ -16,7 +16,7 @@ Grit has one permission vocabulary: actions. Role presets and visibility presets
 | `ref:delete` | repository/ref | Delete a ref |
 | `release:read` | repository/ref | Read releases, release assets and release pages |
 | `release:write` | repository/ref | Create, edit or delete releases and upload/delete assets |
-| `rule:manage` | repository | Create, edit, delete and target rules |
+| `rule:manage` | repository | Create, edit, delete and replace rules, including their targets |
 
 There is no admin role or implicit ordering between actions. A binding for `repo:manage` does not grant `contents:read`; grant each action or preset you intend.
 
@@ -31,7 +31,7 @@ Presets are named bundles for writing bindings. The API and bootstrap store indi
 | `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write`, `rule:manage` |
 | `owner` | all eleven actions |
 
-`writer` does not include `ref:force`, `ref:delete`, `repo:manage`, `rule:manage` or `ref` management. Force-pushing needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`. Deleting a release's Git tag with `cleanup_tag=true` additionally needs `ref:delete`. `rule:manage` is in `maintainer` and `owner`.
+`writer` does not include `ref:force`, `ref:delete`, `repo:manage` or `rule:manage`. Force-pushing needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`. Deleting a release's Git tag with `cleanup_tag=true` additionally needs `ref:delete`. `rule:manage` is in `maintainer` and `owner`.
 
 ## Bindings
 
@@ -139,10 +139,10 @@ When adding or modifying a role preset:
 The release actions are a worked example: reader gained `release:read`;
 writer, maintainer, and owner gained `release:read` and `release:write`;
 visibility presets gained `release:read`; and `2026-12-release-actions-*`
-migrations upgrade existing persisted bundles. The `rule:manage` action is
-being added to `maintainer` and `owner`; a `RolePresetMigration` entry upgrades
-existing persisted bundles that exactly match the old maintainer/owner action
-sets.
+migrations upgrade existing persisted bundles. The `rule:manage` action was
+added to `maintainer` and `owner`; the `2026-12-rules-maintainer` and
+`2026-12-rules-owner` migrations upgrade existing persisted bundles that
+exactly match the previous maintainer/owner action sets.
 
 ## Token scope grammar
 
