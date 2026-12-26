@@ -2152,6 +2152,317 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
 }
 
 #[tokio::test]
+async fn org_settings_immutable_releases_round_trip() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "existing", "visibility": "private" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let existing_repo = harness
+        .store
+        .find_repo("acme", "existing")?
+        .ok_or_else(|| anyhow!("existing repo missing"))?;
+    assert!(!existing_repo.immutable_releases);
+
+    let unchecked_editor = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\">";
+    let checked_editor = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\" checked>";
+    let unchecked_reader = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\" disabled>";
+
+    let page = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("Default release immutability"));
+    assert!(html.contains(
+        "When enabled, published releases and their tags become immutable; drafts remain mutable."
+    ));
+    assert!(
+        html.contains(unchecked_editor),
+        "checkbox should default unchecked"
+    );
+
+    let read_only = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(read_only.status, StatusCode::OK);
+    assert!(read_only.text().contains(unchecked_reader));
+
+    let commits_before = harness.backend.commits(&config_repo.storage_key).len();
+    let (head, _) = harness.state.gitops.load_files(&config_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("config head missing"))?;
+    let invalid_binding = form_body(&[
+        ("base_commit", &head),
+        ("description", "Acme immutable"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+        ("immutable_releases", "false"),
+        ("immutable_releases", "true"),
+        ("binding_subject", "not-a-subject"),
+        ("binding_action", "org:manage"),
+    ]);
+    let invalid = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &invalid_binding,
+    )
+    .await?;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    let invalid_html = invalid.text();
+    assert!(invalid_html.contains("invalid binding subject"));
+    assert!(
+        invalid_html.contains(checked_editor),
+        "validation error should preserve submitted checkbox state"
+    );
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before
+    );
+
+    let valid = form_body(&[
+        ("base_commit", &head),
+        ("description", "Acme immutable"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+        ("immutable_releases", "false"),
+        ("immutable_releases", "true"),
+    ]);
+    let saved = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &valid,
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    assert_eq!(
+        saved.header("location"),
+        Some("/r/acme/_config?view=settings")
+    );
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before + 1
+    );
+    let files = harness.backend.latest_files(&config_repo.storage_key);
+    let defaults_text = std::str::from_utf8(
+        files
+            .get("defaults.toml")
+            .ok_or_else(|| anyhow!("defaults.toml missing"))?,
+    )?;
+    assert!(
+        defaults_text.contains("immutable_releases = true"),
+        "{defaults_text}"
+    );
+    let defaults =
+        config_files::parse_repo_defaults(defaults_text).map_err(|error| anyhow!(error))?;
+    assert_eq!(defaults.repo.immutable_releases, Some(true));
+    assert_eq!(
+        harness
+            .store
+            .find_org("acme")?
+            .ok_or_else(|| anyhow!("acme missing"))?
+            .description,
+        "Acme immutable"
+    );
+    assert!(
+        harness
+            .store
+            .find_repo("acme", "existing")?
+            .ok_or_else(|| anyhow!("existing repo missing"))?
+            .immutable_releases
+    );
+    let fresh = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "fresh", "visibility": "private" }),
+    )
+    .await?;
+    assert_eq!(fresh.status, StatusCode::CREATED);
+    assert!(
+        harness
+            .store
+            .find_repo("acme", "fresh")?
+            .ok_or_else(|| anyhow!("fresh repo missing"))?
+            .immutable_releases
+    );
+    let checked_page = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(checked_page.status, StatusCode::OK);
+    assert!(
+        checked_page.text().contains(checked_editor),
+        "checkbox should reflect immutable_releases = true"
+    );
+
+    let (head, _) = harness.state.gitops.load_files(&config_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("config head missing"))?;
+    let unchecked = form_body(&[
+        ("base_commit", &head),
+        ("description", "Acme mutable"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+        ("immutable_releases", "false"),
+    ]);
+    let commits_before_uncheck = harness.backend.commits(&config_repo.storage_key).len();
+    let unsaved = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &unchecked,
+    )
+    .await?;
+    assert_eq!(unsaved.status, StatusCode::FOUND);
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before_uncheck + 1
+    );
+    let files = harness.backend.latest_files(&config_repo.storage_key);
+    let defaults_text = std::str::from_utf8(
+        files
+            .get("defaults.toml")
+            .ok_or_else(|| anyhow!("defaults.toml missing"))?,
+    )?;
+    assert!(
+        defaults_text.contains("immutable_releases = false"),
+        "{defaults_text}"
+    );
+    let defaults =
+        config_files::parse_repo_defaults(defaults_text).map_err(|error| anyhow!(error))?;
+    assert_eq!(defaults.repo.immutable_releases, Some(false));
+    assert!(
+        !harness
+            .store
+            .find_repo("acme", "existing")?
+            .ok_or_else(|| anyhow!("existing repo missing"))?
+            .immutable_releases
+    );
+    assert!(
+        !harness
+            .store
+            .find_repo("acme", "fresh")?
+            .ok_or_else(|| anyhow!("fresh repo missing"))?
+            .immutable_releases
+    );
+    let unchecked_page = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(unchecked_page.status, StatusCode::OK);
+    assert!(unchecked_page.text().contains(unchecked_editor));
+    Ok(())
+}
+
+#[tokio::test]
+async fn org_settings_immutable_releases_respects_cas_rbac_and_mutation_gate() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "existing", "visibility": "private" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let commits_before = harness.backend.commits(&config_repo.storage_key).len();
+    let checked_editor = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\" checked>";
+
+    let stale = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", "0000000000000000000000000000000000000000"),
+            ("description", "Acme"),
+            ("visibility", "private"),
+            ("default_branch", "main"),
+            ("immutable_releases", "false"),
+            ("immutable_releases", "true"),
+        ]),
+    )
+    .await?;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert!(
+        stale
+            .text()
+            .contains("configuration changed since it was loaded")
+    );
+    assert!(stale.text().contains(checked_editor));
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before
+    );
+
+    let (head, _) = harness.state.gitops.load_files(&config_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("config head missing"))?;
+    let valid = form_body(&[
+        ("base_commit", &head),
+        ("description", "Acme"),
+        ("visibility", "private"),
+        ("default_branch", "main"),
+        ("immutable_releases", "false"),
+        ("immutable_releases", "true"),
+    ]);
+    let forbidden = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-read"),
+        &valid,
+    )
+    .await?;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before
+    );
+
+    harness.store.set_setting_bool("allow_mutations", false)?;
+    let blocked = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &valid,
+    )
+    .await?;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN);
+    assert!(
+        blocked
+            .text()
+            .contains("configuration mutations are disabled")
+    );
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before
+    );
+    harness.store.set_setting_bool("allow_mutations", true)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()> {
     let (harness, _org) = seeded_harness().await?;
     harness.state.gitops.initialize(None).await?;

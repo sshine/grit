@@ -1321,6 +1321,7 @@ impl GitOps {
         description: &str,
         visibility: VisibilityPreset,
         default_branch: &str,
+        immutable_releases: bool,
         bindings: &[BindingSpec],
         identity: &CommitIdentity,
     ) -> Result<CreatedCommit, GitOpsError> {
@@ -1358,6 +1359,7 @@ impl GitOps {
             config_files::parse_repo_defaults(defaults_text).map_err(GitOpsError::Config)?;
         defaults.repo.visibility = Some(visibility.as_str().to_string());
         defaults.repo.default_branch = Some(default_branch);
+        defaults.repo.immutable_releases = Some(immutable_releases);
         files.insert(
             DEFAULTS_FILE.to_string(),
             config_files::render_repo_defaults(&defaults).map_err(GitOpsError::Config)?,

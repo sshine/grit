@@ -3015,6 +3015,7 @@ enum SettingsFormValues {
         description: String,
         visibility: String,
         default_branch: String,
+        immutable_releases: bool,
         bindings: Vec<BindingRowValues>,
         base_commit: String,
     },
@@ -3086,6 +3087,7 @@ async fn load_settings_values(
                 .visibility
                 .unwrap_or_else(|| "internal".to_string()),
             default_branch,
+            immutable_releases: defaults.repo.immutable_releases.unwrap_or(false),
             bindings,
             base_commit: head,
         })
@@ -3155,6 +3157,7 @@ async fn render_config_settings_page(
             description,
             visibility,
             default_branch,
+            immutable_releases,
             bindings,
             base_commit,
         } => render_org_settings_form(
@@ -3162,6 +3165,7 @@ async fn render_config_settings_page(
             description,
             visibility,
             default_branch,
+            *immutable_releases,
             bindings,
             base_commit,
             can_edit,
@@ -3250,11 +3254,13 @@ fn render_org_settings_form(
     description: &str,
     visibility: &str,
     default_branch: &str,
+    immutable_releases: bool,
     bindings: &[BindingRowValues],
     base_commit: &str,
     can_edit: bool,
 ) -> String {
     let disabled = if can_edit { "" } else { " disabled" };
+    let immutable_releases_checked = if immutable_releases { " checked" } else { "" };
     let mut binding_rows = String::new();
     for row in bindings {
         binding_rows.push_str(&binding_row_html(row, disabled));
@@ -3291,6 +3297,10 @@ fn render_org_settings_form(
 <input class="form-control" id="org-default-branch" name="default_branch" type="text" value="{default_branch}"{disabled}>
 <span class="field-hint">Saved as a full ref under <code>refs/heads/</code>.</span>
 </div>
+<div class="form-field">
+<label class="checkbox-field" for="org-immutable-releases"><input type="hidden" name="immutable_releases" value="false"><input id="org-immutable-releases" type="checkbox" name="immutable_releases" value="true"{immutable_releases_checked}{disabled}><span>Default release immutability</span></label>
+<span class="field-hint">When enabled, published releases and their tags become immutable; drafts remain mutable.</span>
+</div>
 </section>
 <section class="creation-card settings-card">
 <h2>Organisation RBAC bindings</h2>
@@ -3310,6 +3320,7 @@ fn render_org_settings_form(
         visibility_options = visibility_options_html(visibility),
         visibility_descriptions = visibility_descriptions_html(),
         default_branch = escape(default_branch),
+        immutable_releases_checked = immutable_releases_checked,
         binding_rows = binding_rows,
         template_row = template_row,
         add_icon = icon("plus"),
@@ -3555,24 +3566,31 @@ pub async fn repo_settings_post(
             ],
         )
         .unwrap_or_default(),
+        immutable_releases: form_bool_alias(
+            &pairs,
+            &["immutable_releases", "repo_immutable_releases"],
+        ),
         bindings: binding_rows,
         base_commit: base_commit.clone(),
     };
-    let (description, visibility_value, default_branch, binding_rows) = match &values {
-        SettingsFormValues::Org {
-            description,
-            visibility,
-            default_branch,
-            bindings,
-            ..
-        } => (
-            description.clone(),
-            visibility.clone(),
-            default_branch.clone(),
-            bindings.clone(),
-        ),
-        SettingsFormValues::Root { .. } => unreachable!(),
-    };
+    let (description, visibility_value, default_branch, immutable_releases, binding_rows) =
+        match &values {
+            SettingsFormValues::Org {
+                description,
+                visibility,
+                default_branch,
+                immutable_releases,
+                bindings,
+                ..
+            } => (
+                description.clone(),
+                visibility.clone(),
+                default_branch.clone(),
+                *immutable_releases,
+                bindings.clone(),
+            ),
+            SettingsFormValues::Root { .. } => unreachable!(),
+        };
     let visibility = match visibility_value.parse::<VisibilityPreset>() {
         Ok(visibility) => visibility,
         Err(error) => {
@@ -3637,6 +3655,7 @@ pub async fn repo_settings_post(
             &description,
             visibility,
             &default_branch,
+            immutable_releases,
             &specs,
             &identity.commit_identity(),
         )
