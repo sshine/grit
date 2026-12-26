@@ -68,8 +68,9 @@ chart defaults `gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to
 leaving them commented out in `values.yaml`, and applies a changed value through a checksum-named
 `apply-defaults` Job.
 
-A web editor and a graphical wizard are available for callers who can read but not write, a pinned
-save bar showing unapplied changes, and a leave-page warning for unsaved edits.
+A web editor and a graphical wizard are available at `/r/{org}/_config` (and `/r/_root/_config`),
+with read-only/greyed rendering for callers who can read but not write, a pinned save bar showing
+unapplied changes, and a leave-page warning for unsaved edits.
 
 ## Releases
 
