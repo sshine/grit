@@ -47,7 +47,10 @@ fn root_config_missing_settings_fields(files: &BTreeMap<String, String>) -> bool
     let missing_display = value
         .get("display")
         .and_then(toml::Value::as_table)
-        .is_none_or(|display| !display.contains_key("hide_unauthorized_pages"));
+        .is_none_or(|display| {
+            !display.contains_key("hide_unauthorized_pages")
+                || !display.contains_key("repo_sidebar")
+        });
     missing_site || missing_display
 }
 
@@ -123,6 +126,15 @@ impl GitOps {
 
     pub fn hide_unauthorized_pages(&self) -> Result<bool, GitOpsError> {
         Ok(self.store.setting_bool("hide_unauthorized_pages", true)?)
+    }
+
+    pub fn repo_sidebar(&self) -> Result<Vec<config_files::RepoSidebarComponent>, GitOpsError> {
+        let default = config_files::default_repo_sidebar();
+        let raw = self.store.setting_string("repo_sidebar", "")?;
+        if raw.trim().is_empty() {
+            return Ok(default);
+        }
+        Ok(serde_json::from_str(&raw).unwrap_or(default))
     }
 
     pub fn site_settings(&self) -> Result<config_files::SiteSettings, GitOpsError> {
@@ -885,6 +897,10 @@ impl GitOps {
             "hide_unauthorized_pages",
             bundle.config.display.hide_unauthorized_pages,
         )?;
+        let repo_sidebar = serde_json::to_string(&bundle.config.display.repo_sidebar)
+            .map_err(|error| GitOpsError::Config(format!("serialize repo_sidebar: {error}")))?;
+        self.store
+            .set_setting_string("repo_sidebar", &repo_sidebar)?;
         self.store
             .set_setting_string("site_title", &bundle.config.site.title)?;
         self.store
@@ -1390,6 +1406,8 @@ impl GitOps {
         let current = config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
         let mut config = config;
         config.schema_version = current.config.schema_version;
+        // The settings wizard does not edit the sidebar order; preserve it.
+        config.display.repo_sidebar = current.config.display.repo_sidebar;
         files.insert(
             ROOT_CONFIG_FILE.to_string(),
             config_files::render_root_config(&config).map_err(GitOpsError::Config)?,
@@ -1498,6 +1516,13 @@ impl GitOps {
         if !hide_unauthorized_explicit {
             defaults.display.hide_unauthorized_pages =
                 current.config.display.hide_unauthorized_pages;
+        }
+        let repo_sidebar_explicit = defaults_value
+            .get("display")
+            .and_then(|display| display.get("repo_sidebar"))
+            .is_some();
+        if !repo_sidebar_explicit {
+            defaults.display.repo_sidebar = current.config.display.repo_sidebar.clone();
         }
         let mut updated = BTreeMap::from([
             (

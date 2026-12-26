@@ -50,6 +50,11 @@ prefer the canonical term below and treat the other word as a bug.
   cached per repository commit in SQLite (`repo_languages`). It describes the
   distribution of tracked code, not test **coverage**; "coverage" in Grit means
   test coverage results.
+- **repository sidebar component** — One of the configurable right-hand bar
+  cards on repository pages: `about`, `contributors`, `releases`, `languages`
+  or `command_line`. `_root/_config/config.toml` lists the visible components
+  and their order in `display.repo_sidebar`; omitting a component hides it, and
+  the list may be empty.
 - **config repository (`_config`)** — The reserved, hidden repository
   `org/_config` that is the GitOps source of truth for an organisation's
   settings, bindings, rules and repository definitions (`org.toml`,

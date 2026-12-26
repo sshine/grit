@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::config_files::{
     self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE,
-    RootConfigFile, SiteSettings,
+    RepoSidebarComponent, RootConfigFile, SiteSettings,
 };
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::gitops::GitOpsError;
@@ -3480,6 +3480,7 @@ pub async fn repo_settings_post(
                 display: config_files::DisplaySettings {
                     hide_underscore_repos: *hide_underscore_repos,
                     hide_unauthorized_pages: *hide_unauthorized_pages,
+                    repo_sidebar: config_files::default_repo_sidebar(),
                 },
                 site: config_files::SiteSettings {
                     title: site_title.clone(),
@@ -5557,15 +5558,7 @@ fn language_color(name: &str) -> &'static str {
     }
 }
 
-async fn repo_sidebar_html(
-    state: &AppState,
-    identity: &Identity,
-    org: &OrgRecord,
-    repo: &RepoRecord,
-    target: &RevisionTarget,
-    _visible_refs: &[RefView],
-    commits: &[CommitView],
-) -> String {
+fn repo_about_card_html(org: &OrgRecord, repo: &RepoRecord) -> String {
     let description = if !repo.description.trim().is_empty() {
         escape(repo.description.trim())
     } else if !org.description.trim().is_empty() {
@@ -5590,20 +5583,35 @@ async fn repo_sidebar_html(
     if repo.archived {
         meta.push_str("<li><strong>Archived</strong></li>");
     }
-    let mut output = format!(
+    format!(
         "<section class=\"sidebar-card\"><h2>About</h2><p class=\"about-text\">{}</p><ul class=\"sidebar-meta-list\">{}</ul></section>",
         description, meta
-    );
-    if let Ok(revision_commits) = state
+    )
+}
+
+async fn repo_languages_card_html(
+    state: &AppState,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+) -> Option<String> {
+    let revision_commits = state
         .backend
         .list_commits(&repo.storage_key, target.spec(), 1, None, None)
         .await
-        && let Some(commit) = revision_commits.commits.first()
-        && let Ok(languages) = crate::languages::repository_languages(state, repo, &commit.id).await
-        && let Some(card) = language_distribution_html(&languages)
-    {
-        output.push_str(&card);
-    }
+        .ok()?;
+    let commit = revision_commits.commits.first()?;
+    let languages = crate::languages::repository_languages(state, repo, &commit.id)
+        .await
+        .ok()?;
+    language_distribution_html(&languages)
+}
+
+fn repo_releases_card_html(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> String {
     let releases = state
         .store
         .list_releases(repo.id)
@@ -5708,7 +5716,10 @@ async fn repo_sidebar_html(
         release_card.push_str("<p class=\"about-text\">No releases yet.</p>");
     }
     release_card.push_str("</section>");
-    output.push_str(&release_card);
+    release_card
+}
+
+fn repo_contributors_card_html(commits: &[CommitView]) -> Option<String> {
     let mut contributors = Vec::new();
     for commit in commits {
         let name = commit.author.name.trim();
@@ -5716,21 +5727,63 @@ async fn repo_sidebar_html(
             contributors.push(name.to_string());
         }
     }
-    if !contributors.is_empty() {
-        let mut list = String::new();
-        for name in contributors {
-            list.push_str(&format!(
-                "<li class=\"contributor\">{}<span>{}</span></li>",
-                avatar_name_html(&name, "gh-avatar-md"),
-                escape(&name)
-            ));
-        }
-        output.push_str(&format!(
-            "<section class=\"sidebar-card\"><h2>Contributors</h2><ul class=\"contributor-list\">{}</ul></section>",
-            list
+    if contributors.is_empty() {
+        return None;
+    }
+    let mut list = String::new();
+    for name in contributors {
+        list.push_str(&format!(
+            "<li class=\"contributor\">{}<span>{}</span></li>",
+            avatar_name_html(&name, "gh-avatar-md"),
+            escape(&name)
         ));
     }
-    output.push_str(&command_section(state, identity, org, repo));
+    Some(format!(
+        "<section class=\"sidebar-card\"><h2>Contributors</h2><ul class=\"contributor-list\">{}</ul></section>",
+        list
+    ))
+}
+
+async fn repo_sidebar_html(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    _visible_refs: &[RefView],
+    commits: &[CommitView],
+) -> String {
+    let components = state
+        .gitops
+        .repo_sidebar()
+        .unwrap_or_else(|_| config_files::default_repo_sidebar());
+    let mut seen = Vec::new();
+    let mut output = String::new();
+    for component in components {
+        if seen.contains(&component) {
+            continue;
+        }
+        seen.push(component);
+        match component {
+            RepoSidebarComponent::About => output.push_str(&repo_about_card_html(org, repo)),
+            RepoSidebarComponent::Contributors => {
+                if let Some(card) = repo_contributors_card_html(commits) {
+                    output.push_str(&card);
+                }
+            }
+            RepoSidebarComponent::Releases => {
+                output.push_str(&repo_releases_card_html(state, identity, org, repo));
+            }
+            RepoSidebarComponent::Languages => {
+                if let Some(card) = repo_languages_card_html(state, repo, target).await {
+                    output.push_str(&card);
+                }
+            }
+            RepoSidebarComponent::CommandLine => {
+                output.push_str(&command_section(state, identity, org, repo));
+            }
+        }
+    }
     output
 }
 

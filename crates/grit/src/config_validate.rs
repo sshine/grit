@@ -17,8 +17,8 @@ use toml::de::{DeTable, DeValue};
 use crate::config_files::{
     BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE, OrgFile,
     OrgsFile, ROOT_CONFIG_FILE, ROOT_ORG, ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE,
-    ROOT_REPO_DEFAULTS_FILE, RepoDefaultsFile, RepoFile, normalize_branch, repo_file_path,
-    validate_org_name, validate_repo_description, validate_repo_name,
+    ROOT_REPO_DEFAULTS_FILE, RepoDefaultsFile, RepoFile, RepoSidebarComponent, normalize_branch,
+    repo_file_path, validate_org_name, validate_repo_description, validate_repo_name,
 };
 use crate::model::{Action, SubjectRef, VisibilityPreset};
 use crate::rules::{
@@ -519,6 +519,22 @@ fn root_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnosti
             }
             _ => {}
         }
+    }
+
+    if metas.contains_key(ROOT_CONFIG_FILE)
+        && let Some(source) = files.get(ROOT_CONFIG_FILE)
+        && let Ok(document) = DeTable::parse(source)
+        && let Some(display) = document
+            .get_ref()
+            .get("display")
+            .and_then(|entry| entry.get_ref().as_table())
+    {
+        let mut check = SemanticCheck {
+            file: ROOT_CONFIG_FILE,
+            source,
+            diagnostics,
+        };
+        validate_repo_sidebar(&mut check, display);
     }
 
     if let Some(org_template) = &org_template {
@@ -1231,7 +1247,11 @@ fn schema_check_root_config(
     if let Some(display) = table_field(&mut check, table, "display", true, "root", true) {
         check.unknown_fields(
             display,
-            &["hide_underscore_repos", "hide_unauthorized_pages"],
+            &[
+                "hide_underscore_repos",
+                "hide_unauthorized_pages",
+                "repo_sidebar",
+            ],
             Some("display"),
         );
         let _ = bool_field(
@@ -1250,6 +1270,7 @@ fn schema_check_root_config(
             "display",
             None,
         );
+        let _ = string_array_field(&mut check, display, "repo_sidebar", false, "display");
     }
     if let Some(site) = table_field(&mut check, table, "site", false, "root", true) {
         check.unknown_fields(site, &["title", "subtitle", "description"], Some("site"));
@@ -2607,6 +2628,67 @@ fn is_valid_storage_key(storage_key: &str) -> bool {
     validate_storage_key(storage_key).is_ok()
 }
 
+fn validate_repo_sidebar(check: &mut SemanticCheck<'_>, display: &DeTable<'_>) {
+    let Some(entry) = display.get("repo_sidebar") else {
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        return;
+    };
+    let allowed = RepoSidebarComponent::ALL
+        .iter()
+        .map(|component| component.as_str())
+        .collect::<Vec<_>>();
+    let mut seen: BTreeMap<RepoSidebarComponent, Range<usize>> = BTreeMap::new();
+    for (index, item) in array.iter().enumerate() {
+        let Some(raw) = item.get_ref().as_str() else {
+            continue;
+        };
+        let range = item.span();
+        match raw.parse::<RepoSidebarComponent>() {
+            Ok(component) => {
+                if let Some(first_range) = seen.get(&component) {
+                    let mut diagnostic = diagnostic_at(
+                        Stage::Semantic,
+                        "config::duplicate-sidebar-component",
+                        format!(
+                            "right-hand bar component `{raw}` is listed more than once in `display.repo_sidebar`"
+                        ),
+                        check.file,
+                        check.source,
+                        Some(range),
+                    );
+                    diagnostic.help = Some(
+                        "list each right-hand bar component at most once; omit a component to hide it"
+                            .to_string(),
+                    );
+                    diagnostic.related.push(RelatedLocation {
+                        location: location_at(check.file, check.source, Some(first_range.clone())),
+                        message: format!("`{raw}` first appears here"),
+                    });
+                    check.diagnostics.push(diagnostic);
+                } else {
+                    seen.insert(component, range);
+                }
+            }
+            Err(_) => {
+                let help = match nearest(raw, &allowed) {
+                    Some(suggestion) => format!("did you mean `{suggestion}`?"),
+                    None => format!("use one of: {}", allowed.join(", ")),
+                };
+                check.push(
+                    "config::invalid-sidebar-component",
+                    format!(
+                        "`display.repo_sidebar[{index}]` has unknown right-hand bar component `{raw}`"
+                    ),
+                    Some(range),
+                    Some(help),
+                );
+            }
+        }
+    }
+}
+
 fn validate_orgs(check: &mut SemanticCheck<'_>, orgs: &[String], meta: &FileMeta) {
     let mut seen: BTreeMap<String, Option<Range<usize>>> = BTreeMap::new();
     for (index, org) in orgs.iter().enumerate() {
@@ -2886,6 +2968,91 @@ title = "grit"
             detect_kind(&files(&[("config.toml", "[gitops]\n")])),
             ConfigKind::Root
         );
+    }
+
+    #[test]
+    fn root_repo_sidebar_order_is_validated() {
+        let mut custom = root_files();
+        custom.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_sidebar = ["command_line", "about", "languages"]
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &custom);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let mut hidden = root_files();
+        hidden.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\nrepo_sidebar = []\n"
+                .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &hidden);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let mut invalid = root_files();
+        invalid.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_sidebar = ["about", "relases", "about"]
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &invalid);
+        let unknown = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::invalid-sidebar-component")
+            .expect("unknown sidebar component");
+        assert_eq!(unknown.stage, Stage::Semantic);
+        assert!(unknown.message.contains("relases"));
+        assert!(
+            unknown
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("releases"))
+        );
+        assert!(unknown.location.is_some());
+        assert!(unknown.context.is_some());
+        let duplicate = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::duplicate-sidebar-component")
+            .expect("duplicate sidebar component");
+        assert_eq!(duplicate.stage, Stage::Semantic);
+        assert!(duplicate.message.contains("about"));
+        assert!(!duplicate.related.is_empty());
+        assert!(duplicate.context.is_some());
+
+        let mut wrong_type = root_files();
+        wrong_type.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_sidebar = "about"
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &wrong_type);
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "config::wrong-type"
+                && diagnostic.stage == Stage::Schema
+                && diagnostic.message.contains("repo_sidebar")
+        }));
+        assert!(!report.is_valid());
     }
 
     #[test]

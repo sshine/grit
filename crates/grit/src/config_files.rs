@@ -83,12 +83,92 @@ pub struct GitopsSettings {
     pub allow_mutations: bool,
 }
 
+/// A component in the right-hand repository sidebar.
+///
+/// The `[display] repo_sidebar` list in `_root/_config/config.toml` selects
+/// which components render and in what order. Omitting a component hides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoSidebarComponent {
+    About,
+    Contributors,
+    Releases,
+    Languages,
+    CommandLine,
+}
+
+impl RepoSidebarComponent {
+    pub const ALL: [Self; 5] = [
+        Self::About,
+        Self::Contributors,
+        Self::Releases,
+        Self::Languages,
+        Self::CommandLine,
+    ];
+
+    pub const DEFAULT_ORDER: [Self; 5] = [
+        Self::About,
+        Self::Contributors,
+        Self::Releases,
+        Self::Languages,
+        Self::CommandLine,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::About => "about",
+            Self::Contributors => "contributors",
+            Self::Releases => "releases",
+            Self::Languages => "languages",
+            Self::CommandLine => "command_line",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::About => "About",
+            Self::Contributors => "Contributors",
+            Self::Releases => "Releases",
+            Self::Languages => "Languages",
+            Self::CommandLine => "Command line",
+        }
+    }
+}
+
+impl FromStr for RepoSidebarComponent {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "about" => Ok(Self::About),
+            "contributors" => Ok(Self::Contributors),
+            "releases" => Ok(Self::Releases),
+            "languages" => Ok(Self::Languages),
+            "command_line" => Ok(Self::CommandLine),
+            other => Err(format!(
+                "unknown right-hand bar component `{other}`; allowed values: {}",
+                Self::ALL
+                    .iter()
+                    .map(|component| component.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+}
+
+pub fn default_repo_sidebar() -> Vec<RepoSidebarComponent> {
+    RepoSidebarComponent::DEFAULT_ORDER.to_vec()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisplaySettings {
     pub hide_underscore_repos: bool,
     #[serde(default = "default_true")]
     pub hide_unauthorized_pages: bool,
+    #[serde(default = "default_repo_sidebar")]
+    pub repo_sidebar: Vec<RepoSidebarComponent>,
 }
 
 fn default_true() -> bool {
@@ -105,6 +185,7 @@ impl Default for RootConfigFile {
             display: DisplaySettings {
                 hide_underscore_repos: true,
                 hide_unauthorized_pages: true,
+                repo_sidebar: default_repo_sidebar(),
             },
             site: SiteSettings::default(),
         }
@@ -1054,10 +1135,59 @@ immutable_releases = true
         assert_eq!(parsed.schema_version, 0);
         assert_eq!(parsed.site, SiteSettings::default());
         assert!(parsed.display.hide_unauthorized_pages);
+        assert_eq!(
+            parsed.display.repo_sidebar,
+            RepoSidebarComponent::DEFAULT_ORDER.to_vec()
+        );
         let rendered = render_root_config(&parsed).expect("render root config");
         assert!(rendered.contains("[site]"));
         assert!(rendered.contains("title = \"grit\""));
         assert!(rendered.contains("hide_unauthorized_pages = true"));
+        assert!(rendered.contains("repo_sidebar"));
+    }
+
+    #[test]
+    fn parses_and_renders_repo_sidebar_order() {
+        let parsed = parse_root_config(
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_sidebar = ["command_line", "about", "languages"]
+"#,
+        )
+        .expect("custom sidebar order");
+        assert_eq!(
+            parsed.display.repo_sidebar,
+            vec![
+                RepoSidebarComponent::CommandLine,
+                RepoSidebarComponent::About,
+                RepoSidebarComponent::Languages,
+            ]
+        );
+        let rendered = render_root_config(&parsed).expect("render root config");
+        let reparsed = parse_root_config(&rendered).expect("reparse root config");
+        assert_eq!(reparsed.display.repo_sidebar, parsed.display.repo_sidebar);
+
+        let hidden = parse_root_config(
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\nrepo_sidebar = []\n",
+        )
+        .expect("empty sidebar order");
+        assert!(hidden.display.repo_sidebar.is_empty());
+        assert_eq!(
+            RepoSidebarComponent::DEFAULT_ORDER
+                .iter()
+                .map(|component| component.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "about",
+                "contributors",
+                "releases",
+                "languages",
+                "command_line"
+            ]
+        );
     }
 
     #[test]
@@ -1087,6 +1217,10 @@ immutable_releases = true
         let parsed = validate_root_files(&files).expect("valid root config");
         assert_eq!(parsed.orgs, vec!["acme", "grit"]);
         assert!(parsed.config.display.hide_underscore_repos);
+        assert_eq!(
+            parsed.config.display.repo_sidebar,
+            RepoSidebarComponent::DEFAULT_ORDER.to_vec()
+        );
         assert_eq!(parsed.config.site, SiteSettings::default());
         assert_eq!(
             parsed.repo_defaults.repo.visibility.as_deref(),

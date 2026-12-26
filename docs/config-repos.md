@@ -38,6 +38,7 @@ allow_mutations = true
 [display]
 hide_underscore_repos = true
 hide_unauthorized_pages = true
+repo_sidebar = ["about", "contributors", "releases", "languages", "command_line"]
 
 [site]
 title = "grit"
@@ -53,8 +54,17 @@ The `[site]` values configure the header brand and the anonymous landing page
 profile (title, subtitle and description). Missing `[site]` sections in older
 root configs fall back to these defaults and are added to the root
 `config.toml` on startup. The Helm defaults Job only manages `[gitops]` and
-`display.hide_underscore_repos`; it preserves an edited `[site]` section and
-`display.hide_unauthorized_pages`.
+`display.hide_underscore_repos`; it preserves edited `[site]`, root settings
+wizard fields, `display.hide_unauthorized_pages` and `display.repo_sidebar`.
+
+`display.repo_sidebar` selects the right-hand bar components shown on
+repository pages and their order. The components are `about`, `contributors`,
+`releases`, `languages` and `command_line`; the default order is
+`["about", "contributors", "releases", "languages", "command_line"]`. Omitting a
+component hides it, and an empty list hides every component. Unknown or
+duplicate component names are configuration validation errors. A component
+whose data is empty (for example `languages` before any code is detected or
+`contributors` with no commit authors) is still omitted naturally.
 
 When `display.hide_unauthorized_pages` is `true` (the default), HTML pages the
 caller is not allowed to read return `404 Not found`, matching GitHub's

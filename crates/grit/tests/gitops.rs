@@ -6,10 +6,13 @@ use anyhow::{Result, anyhow, ensure};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::{
-    Harness, TEST_ISSUER, add_binding, authorize_context, form_body, get, grant_org_repo_admin,
-    identity, post_form, post_json, post_receive, pre_receive, put_json, ref_command,
+    Harness, StoredCommit, TEST_ISSUER, add_binding, authorize_context, form_body, get,
+    grant_org_repo_admin, identity, post_form, post_json, post_receive, pre_receive, put_json,
+    ref_command,
 };
-use grit::config_files::{self, CONFIG_REPO, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG, repo_file_path};
+use grit::config_files::{
+    self, CONFIG_REPO, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG, RepoSidebarComponent, repo_file_path,
+};
 use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, FileMode, GitBackend};
 use grit::model::{Action, VisibilityPreset};
 use grit::profile::ProfileClaims;
@@ -23,6 +26,51 @@ fn bindings_for(org: &grit::model::OrgRecord, store: &grit::store::Store) -> Res
         .into_iter()
         .map(|binding| format!("{}:{}", binding.subject, binding.action))
         .collect())
+}
+
+fn sidebar_fragment(html: &str) -> &str {
+    let marker = "<aside class=\"repo-sidebar\">";
+    let start = html.find(marker).expect("repo sidebar missing") + marker.len();
+    let end = html[start..]
+        .find("</aside>")
+        .expect("repo sidebar end missing")
+        + start;
+    &html[start..end]
+}
+
+async fn set_root_sidebar_order(harness: &Harness, order: Vec<RepoSidebarComponent>) -> Result<()> {
+    let doc = get(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(doc.status, StatusCode::OK);
+    let doc_json = doc.json()?;
+    let config_file = doc_json["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|file| file["path"] == ROOT_CONFIG_FILE))
+        .ok_or_else(|| anyhow!("root config.toml missing"))?;
+    let mut root_config = config_files::parse_root_config(
+        config_file["content"]
+            .as_str()
+            .ok_or_else(|| anyhow!("root config content missing"))?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    root_config.display.repo_sidebar = order;
+    let updated = config_files::render_root_config(&root_config).map_err(|error| anyhow!(error))?;
+    let put = put_json(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": doc_json["head"],
+            "files": [{ "path": ROOT_CONFIG_FILE, "content": updated }]
+        }),
+    )
+    .await?;
+    assert_eq!(put.status, StatusCode::OK);
+    Ok(())
 }
 
 async fn raw_request(
@@ -873,6 +921,168 @@ async fn root_config_site_branding_drives_landing_page() -> Result<()> {
     assert!(latest.contains("title = \"Gritty Forge\""));
     assert!(latest.contains("subtitle = \"Git home\""));
     assert!(latest.contains("description = \"A custom configured forge description.\""));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repo_sidebar_order_comes_from_root_config_and_preserves_settings() -> Result<()> {
+    let (harness, org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+    let repo = harness.store.create_repo(
+        &org,
+        "widget",
+        "repo-acme-widget",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    let commit_id = "a".repeat(40);
+    let mut files = BTreeMap::new();
+    files.insert("README.md".to_string(), b"# Widget\n".to_vec());
+    files.insert(
+        "src/main.rs".to_string(),
+        b"fn main() {\n    println!(\"hi\");\n}\n".to_vec(),
+    );
+    harness.backend.set_repo_commits(
+        &repo.storage_key,
+        vec![StoredCommit {
+            id: commit_id.clone(),
+            parent: None,
+            message: "Initial commit".to_string(),
+            author: CommitIdentity {
+                name: "Alice".to_string(),
+                email: "alice@example.test".to_string(),
+            },
+            files,
+            modes: BTreeMap::new(),
+        }],
+    );
+    harness.store.create_release(
+        repo.id,
+        "v1.0.0",
+        "First release",
+        "",
+        false,
+        false,
+        &commit_id,
+        "alice",
+        "Alice",
+        1_700_000_000,
+    )?;
+
+    assert_eq!(
+        harness.state.gitops.repo_sidebar()?,
+        RepoSidebarComponent::DEFAULT_ORDER.to_vec()
+    );
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    let sidebar = sidebar_fragment(&html);
+    let default_headings = [
+        "<h2>About</h2>",
+        "<h2>Contributors</h2>",
+        "<a href=\"/r/acme/widget/releases\">Releases</a>",
+        "<h2>Languages</h2>",
+        "<h2>Command line</h2>",
+    ];
+    let default_positions = default_headings
+        .iter()
+        .map(|heading| {
+            sidebar
+                .find(heading)
+                .unwrap_or_else(|| panic!("missing default sidebar heading {heading}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        default_positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "default sidebar order incorrect: {sidebar}"
+    );
+
+    let custom = vec![
+        RepoSidebarComponent::CommandLine,
+        RepoSidebarComponent::Languages,
+        RepoSidebarComponent::About,
+    ];
+    set_root_sidebar_order(&harness, custom.clone()).await?;
+    assert_eq!(harness.state.gitops.repo_sidebar()?, custom);
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    let html = page.text();
+    let sidebar = sidebar_fragment(&html);
+    let command_line = sidebar.find("<h2>Command line</h2>").expect("command line");
+    let languages = sidebar.find("<h2>Languages</h2>").expect("languages");
+    let about = sidebar.find("<h2>About</h2>").expect("about");
+    assert!(command_line < languages && languages < about, "{sidebar}");
+    assert!(!sidebar.contains("<h2>Contributors</h2>"), "{sidebar}");
+    assert!(!sidebar.contains(">Releases</a>"), "{sidebar}");
+
+    // The root settings wizard does not own the sidebar list and must preserve it.
+    let doc = get(
+        &harness.router,
+        "/api/v1/orgs/_root/repos/_config/config",
+        Some("alice-owner"),
+    )
+    .await?;
+    let doc_json = doc.json()?;
+    let head = doc_json["head"]
+        .as_str()
+        .ok_or_else(|| anyhow!("root head missing"))?
+        .to_string();
+    let saved = post_form(
+        &harness.router,
+        "/r/_root/_config?view=settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &head),
+            ("site_title", "grit"),
+            ("site_subtitle", "git forge"),
+            ("site_description", "A minimal OIDC-first Git forge built on Enroute. Sign in to see private repositories."),
+            ("allow_mutations", "true"),
+            ("hide_underscore_repos", "true"),
+            ("hide_unauthorized_pages", "true"),
+        ]),
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    assert_eq!(harness.state.gitops.repo_sidebar()?, custom);
+
+    // Helm defaults that omit repo_sidebar must preserve the root _config list.
+    let defaults = b"[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n";
+    let mut headers =
+        harness
+            .signer
+            .sign_headers_for("POST", "grit.test", "/internal/defaults", defaults)?;
+    headers.insert(header::HOST, "grit.test".parse()?);
+    headers.insert(header::CONTENT_TYPE, "application/toml".parse()?);
+    let (status, body) = raw_request(
+        &harness,
+        Method::POST,
+        "/internal/defaults",
+        headers,
+        defaults.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(harness.state.gitops.repo_sidebar()?, custom);
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+    let latest = harness.backend.latest_files(&root_repo.storage_key);
+    let config = config_files::parse_root_config(std::str::from_utf8(
+        latest
+            .get(ROOT_CONFIG_FILE)
+            .ok_or_else(|| anyhow!("root config.toml missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(config.display.repo_sidebar, custom);
+
+    // An empty list hides every right-hand bar component.
+    set_root_sidebar_order(&harness, Vec::new()).await?;
+    assert!(harness.state.gitops.repo_sidebar()?.is_empty());
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(sidebar_fragment(&html).trim().is_empty());
+
     Ok(())
 }
 

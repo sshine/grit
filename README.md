@@ -64,10 +64,12 @@ mutations create one commit per operation and direct git pushes to `_config` are
 and applied automatically.
 
 Repository names starting with `_` are hidden from default listings and can be listed with
-`show_hidden=true` or `--show-hidden`; `_root/_config/config.toml` can toggle that default. The Helm
-chart defaults `gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to `true` while
-leaving them commented out in `values.yaml`, and applies a changed value through a checksum-named
-`apply-defaults` Job.
+`show_hidden=true` or `--show-hidden`; `_root/_config/config.toml` can toggle that default and choose
+which right-hand repository sidebar components appear and in what order through `display.repo_sidebar`
+(default: `about`, `contributors`, `releases`, `languages`, `command_line`; omission hides a
+component). The Helm chart defaults `gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to
+`true` while leaving them commented out in `values.yaml`, and applies a changed value through a
+checksum-named `apply-defaults` Job.
 
 A web editor and a graphical wizard are available at `/r/{org}/_config` (and `/r/_root/_config`),
 with read-only/greyed rendering for callers who can read but not write, a pinned save bar showing
