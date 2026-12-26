@@ -1096,6 +1096,10 @@ button.copy-button:hover {
 }
 
 @media (max-width: 900px) {
+  .repo-tabs-row {
+    padding-bottom: 4px;
+  }
+
   .repo-tabs-row .repo-tabs {
     flex-basis: 100%;
   }
