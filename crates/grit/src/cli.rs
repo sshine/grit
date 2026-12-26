@@ -266,6 +266,17 @@ enum ConfigCommand {
         key: PathBuf,
         #[arg(long)]
         file: PathBuf,
+        /// Query this Loki gateway for the Kubernetes audit event of the
+        /// authenticated user who applied the Grit Deployment, and attribute
+        /// the defaults commit to that identity.
+        #[arg(long, env = "GRIT_AUDIT_LOKI_URL")]
+        audit_loki_url: Option<String>,
+        #[arg(long, env = "GRIT_AUDIT_NAMESPACE", default_value = "grit")]
+        audit_namespace: String,
+        #[arg(long, env = "GRIT_AUDIT_DEPLOYMENT", default_value = "grit")]
+        audit_deployment: String,
+        #[arg(long, env = "GRIT_AUDIT_WAIT_SECONDS", default_value_t = 30)]
+        audit_wait_seconds: u64,
     },
 }
 
@@ -1699,13 +1710,46 @@ async fn run_org(client: &ApiClient, args: OrgArgs) -> Result<()> {
 
 async fn run_config(server: &str, args: ConfigArgs) -> Result<()> {
     match args.command {
-        ConfigCommand::ApplyDefaults { key, file } => {
+        ConfigCommand::ApplyDefaults {
+            key,
+            file,
+            audit_loki_url,
+            audit_namespace,
+            audit_deployment,
+            audit_wait_seconds,
+        } => {
             let text = std::fs::read_to_string(&key)
                 .with_context(|| format!("read signing key {}", key.display()))?;
             let signing_key = SigningKey::from_pkcs8_pem(&text)
                 .with_context(|| format!("parse Ed25519 PKCS8 key {}", key.display()))?;
             let body = std::fs::read(&file)
                 .with_context(|| format!("read defaults {}", file.display()))?;
+            let deployer = match audit_loki_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+            {
+                Some(loki_url) => {
+                    let identity = crate::deployer::resolve_deployer_from_loki(
+                        loki_url,
+                        &audit_namespace,
+                        &audit_deployment,
+                        Duration::from_secs(audit_wait_seconds),
+                    )
+                    .await;
+                    match &identity {
+                        Some(identity) => eprintln!(
+                            "attributing Helm defaults commit to {} <{}> from Kubernetes audit logs",
+                            identity.name, identity.email
+                        ),
+                        None => eprintln!(
+                            "warning: no Kubernetes audit-log deployer identity found for {audit_namespace}/{audit_deployment}; falling back to helm"
+                        ),
+                    }
+                    identity
+                }
+                None => None,
+            };
             let url_text = format!("{}/internal/defaults", server.trim_end_matches('/'));
             let (authority, path) = crate::hook_sig::authority_and_path(&url_text)
                 .map_err(|error| anyhow!("invalid server URL `{server}`: {error}"))?;
@@ -1722,6 +1766,14 @@ async fn run_config(server: &str, args: ConfigArgs) -> Result<()> {
                 .body(body);
             for (name, value) in headers.iter() {
                 request = request.header(name.as_str(), value.to_str()?);
+            }
+            if let Some(identity) = &deployer {
+                request = request
+                    .header(crate::deployer::DEPLOYER_NAME_HEADER, identity.name.clone())
+                    .header(
+                        crate::deployer::DEPLOYER_EMAIL_HEADER,
+                        identity.email.clone(),
+                    );
             }
             let response = request
                 .send()

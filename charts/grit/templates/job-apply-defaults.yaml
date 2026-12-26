@@ -1,7 +1,8 @@
+{{- $jobHash := printf "%s|%s|%v|%s|%v|%v" (include (print $.Template.BasePath "/configmap-defaults.yaml") .) .Chart.AppVersion .Values.auditIdentity.enabled .Values.auditIdentity.lokiUrl .Values.auditIdentity.waitSeconds .Values.grit.service.port -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "grit.fullname" . }}-apply-defaults-{{ include (print $.Template.BasePath "/configmap-defaults.yaml") . | sha256sum | trunc 10 }}-{{ .Values.grit.service.port }}
+  name: {{ include "grit.fullname" . }}-apply-defaults-{{ $jobHash | sha256sum | trunc 10 }}-{{ .Values.grit.service.port }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "grit.labels" . | nindent 4 }}
@@ -46,6 +47,16 @@ spec:
             - /etc/grit/hook-keys/signing-key.pem
             - --file
             - /etc/grit/defaults/defaults.toml
+            {{- if .Values.auditIdentity.enabled }}
+            - --audit-loki-url
+            - {{ required "auditIdentity.lokiUrl is required when auditIdentity.enabled" .Values.auditIdentity.lokiUrl | quote }}
+            - --audit-namespace
+            - {{ .Release.Namespace | quote }}
+            - --audit-deployment
+            - {{ include "grit.fullname" . | quote }}
+            - --audit-wait-seconds
+            - {{ .Values.auditIdentity.waitSeconds | int | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.grit.resources | nindent 12 }}
           securityContext:

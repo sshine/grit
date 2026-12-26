@@ -1154,6 +1154,41 @@ async fn helm_defaults_apply_and_mutations_gate_can_be_explicitly_enabled() -> R
 }
 
 #[tokio::test]
+async fn helm_defaults_commit_uses_audit_deployer_headers() -> Result<()> {
+    let harness = Harness::new()?;
+    let defaults =
+        b"[gitops]\nallow_mutations = false\n\n[display]\nhide_underscore_repos = false\n";
+    let mut headers =
+        harness
+            .signer
+            .sign_headers_for("POST", "grit.test", "/internal/defaults", defaults)?;
+    headers.insert(header::HOST, "grit.test".parse()?);
+    headers.insert(header::CONTENT_TYPE, "application/toml".parse()?);
+    headers.insert("x-grit-deployer-name", "simon@simonshine.dk".parse()?);
+    headers.insert("x-grit-deployer-email", "simon@simonshine.dk".parse()?);
+    let (status, body) = raw_request(
+        &harness,
+        Method::POST,
+        "/internal/defaults",
+        headers,
+        defaults.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+    let commits = harness.backend.commits(&root_repo.storage_key);
+    let last = commits
+        .last()
+        .ok_or_else(|| anyhow!("root commit missing"))?;
+    assert_eq!(last.author.name, "simon@simonshine.dk");
+    assert_eq!(last.author.email, "simon@simonshine.dk");
+    Ok(())
+}
+
+#[tokio::test]
 async fn delete_org_removes_empty_config_repo_and_updates_root_config() -> Result<()> {
     let harness = Harness::new()?;
     let old = harness.store.ensure_org("old")?;

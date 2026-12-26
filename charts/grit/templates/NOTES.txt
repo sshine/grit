@@ -38,7 +38,9 @@ Grit is deployed as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
      as defaults.toml and mounted at /etc/grit/defaults.
    - The post-install/post-upgrade Job {{ include "grit.fullname" . }}-apply-defaults-*
      runs `grit config apply-defaults` against the root _config repository using
-     the signing key from {{ include "grit.hookKeysSecretName" . }}.
+     the signing key from {{ include "grit.hookKeysSecretName" . }}. When
+     auditIdentity.enabled is set, its commit is attributed to the deployer from
+     Kubernetes API audit logs in Loki.
    - Override gitops.allowConfigMutations / gitops.hideUnderscoreRepos in values
      to change the defaults; leaving them unset keeps the chart defaults.
 

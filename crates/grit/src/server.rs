@@ -2251,13 +2251,30 @@ async fn apply_defaults_endpoint(
         Ok(text) => text,
         Err(_) => return (StatusCode::BAD_REQUEST, "defaults are not UTF-8").into_response(),
     };
-    match state
-        .gitops
-        .apply_defaults_file(text, &crate::gitops::helm_identity())
-        .await
-    {
+    let identity = defaults_commit_identity(&headers);
+    match state.gitops.apply_defaults_file(text, &identity).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+fn defaults_commit_identity(headers: &HeaderMap) -> crate::enroute::CommitIdentity {
+    let name = headers
+        .get(crate::deployer::DEPLOYER_NAME_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let email = headers
+        .get(crate::deployer::DEPLOYER_EMAIL_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (name, email) {
+        (Some(name), Some(email)) => crate::enroute::CommitIdentity {
+            name: name.to_string(),
+            email: email.to_string(),
+        },
+        _ => crate::gitops::helm_identity(),
     }
 }
 

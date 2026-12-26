@@ -197,7 +197,7 @@ The `grit` binary provides server and client commands:
   - `GRIT_DEFAULTS` — optional path to a root `defaults.toml` used to seed `_root/_config/config.toml` when it does not exist yet
   - `GRIT_ASSET_MAX_BYTES` — maximum size of a single release asset upload in bytes (default 256 MiB; Helm value `grit.releaseAssetMaxBytes`)
 - `grit --allow-config-mutations <command>` explicitly enables configuration mutations for one request when `gitops.allow_mutations` is `false`.
-- `grit config apply-defaults --server <url> --key signing-key.pem --file defaults.toml` sends a signed defaults update to `POST /internal/defaults`; the Helm chart runs this from its apply-defaults Job.
+- `grit config apply-defaults --server <url> --key signing-key.pem --file defaults.toml` sends a signed defaults update to `POST /internal/defaults`; the Helm chart runs this from its apply-defaults Job. With `--audit-loki-url <loki>` (or `GRIT_AUDIT_LOKI_URL`), it first queries the exported `job="kubernetes-audit"` logs for the authenticated deployer of `--audit-deployment` in `--audit-namespace` and sends that identity as signed commit attribution headers; otherwise it falls back to `helm`.
 - `grit repo list --org <org> --show-hidden` includes hidden underscore-prefixed repositories such as `_config`.
 - `grit login` runs OIDC login as a ZITADEL public client using PKCE on loopback port 18090 or `--device` for headless machines. It talks to ZITADEL directly and stores its own access and refresh tokens locally; no token files or helper scripts are distributed between users.
 - `grit token` gets the current access token for scripts and git.
@@ -262,7 +262,7 @@ The Helm chart lives in `charts/grit/` in this repository. It is vendored into `
 
 The chart renders Grit and Enroute, OIDC settings, bootstrap configuration, hook verification keys and persistent volume claims. Enroute's git listener is exposed behind TLS; its gRPC API stays cluster-private and Grit reaches it over the cluster network. Enroute is 0.x, so its storage and configuration contract may change, and its gRPC listener has no TLS or authentication of its own.
 
-The default chart layout runs a single Enroute node and a single Grit instance with SQLite on a persistent volume. The chart renders a `defaults` ConfigMap from the commented-out `gitops` values (`allowConfigMutations` and `hideUnderscoreRepos`, both defaulting to `true`) and a checksum-named post-install/post-upgrade Job that applies changes through `grit config apply-defaults`; unchanged values do not produce a new Job on redeploy.
+The default chart layout runs a single Enroute node and a single Grit instance with SQLite on a persistent volume. The chart renders a `defaults` ConfigMap from the commented-out `gitops` values (`allowConfigMutations` and `hideUnderscoreRepos`, both defaulting to `true`) and a checksum-named post-install/post-upgrade Job that applies changes through `grit config apply-defaults`; unchanged values do not produce a new Job on redeploy. Setting `auditIdentity.enabled` and `auditIdentity.lokiUrl` attributes the defaults commit to the authenticated user found in the exported Kubernetes API audit logs, falling back to `helm`.
 
 ## Development and verification
 

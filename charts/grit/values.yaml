@@ -66,6 +66,16 @@ hookKeys:
 #   allowConfigMutations: true
 #   hideUnderscoreRepos: true
 
+# Attribute the apply-defaults commit to the authenticated user who applied
+# this Deployment, read from Kubernetes API audit logs exported to Loki.
+# Disabled, or when no recent matching event is found, falls back to `helm`.
+auditIdentity:
+  enabled: false
+  # Base URL of the Loki gateway, e.g. http://loki-gateway.monitoring.svc.cluster.local:80
+  lokiUrl: ""
+  # Seconds the apply-defaults Job waits for the apply event to reach Loki.
+  waitSeconds: 45
+
 grit:
   image:
     repository: git.shine.town/sshine/grit
