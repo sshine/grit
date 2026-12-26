@@ -371,6 +371,7 @@ mod tests {
             default_branch: "refs/heads/main".to_string(),
             hidden: false,
             archived: false,
+            immutable_releases: false,
         }
     }
 

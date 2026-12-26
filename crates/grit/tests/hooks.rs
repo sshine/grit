@@ -652,3 +652,96 @@ async fn visible_refs_filters_by_binding_ref_pattern() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn immutable_releases_refuse_updating_or_deleting_published_tag_refs() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Private)?;
+    common::grant_repo_owner(&harness.store, &org, &repo, "user:maintainer")?;
+    harness.store.set_repo_immutable_releases(repo.id, true)?;
+    harness.store.create_release(
+        repo.id,
+        "v1.0.0",
+        "Published release",
+        "",
+        false,
+        false,
+        &"3".repeat(40),
+        "alice",
+        "Alice",
+        1_700_000_000,
+    )?;
+    harness.store.create_release(
+        repo.id,
+        "v2.0.0",
+        "Draft release",
+        "",
+        true,
+        false,
+        &"4".repeat(40),
+        "alice",
+        "Alice",
+        1_700_000_001,
+    )?;
+    let context = authorize_context(
+        &harness,
+        "/acme/widget",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let old = "1".repeat(40);
+    let new = "2".repeat(40);
+    let commands = vec![
+        ref_command("refs/tags/v1.0.0", Some(&old), Some(&new), false),
+        ref_command("refs/tags/v1.0.0", Some(&old), Some(&new), true),
+        ref_command("refs/tags/v1.0.0", Some(&old), None, false),
+        ref_command("refs/tags/v2.0.0", Some(&old), Some(&new), false),
+        ref_command("refs/tags/v2.0.0", Some(&old), None, false),
+        ref_command("refs/tags/v9.0.0", None, Some(&new), false),
+        ref_command("refs/heads/main", Some(&old), Some(&new), false),
+    ];
+    let response = pre_receive(
+        &harness,
+        &repo.storage_key,
+        context.clone(),
+        commands.clone(),
+    )
+    .await?;
+    assert_eq!(response.judgements.len(), commands.len());
+    for index in 0..3 {
+        let judgement = &response.judgements[index];
+        assert_eq!(
+            judgement.judgement,
+            hook::Judgement::Refuse as i32,
+            "published tag update/delete must be refused at index {index}"
+        );
+        assert!(
+            judgement.reason.contains("immutable"),
+            "{}",
+            judgement.reason
+        );
+        assert!(judgement.reason.contains("v1.0.0"), "{}", judgement.reason);
+    }
+    for index in 3..commands.len() {
+        let judgement = &response.judgements[index];
+        assert_eq!(
+            judgement.judgement,
+            hook::Judgement::Allow as i32,
+            "draft tags, new tags and branches must remain allowed at index {index}: {}",
+            judgement.reason
+        );
+    }
+
+    harness.store.set_repo_immutable_releases(repo.id, false)?;
+    let response = pre_receive(&harness, &repo.storage_key, context, commands).await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Allow as i32
+    );
+    assert_eq!(
+        response.judgements[2].judgement,
+        hook::Judgement::Allow as i32
+    );
+    Ok(())
+}

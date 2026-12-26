@@ -411,6 +411,7 @@ async fn config_editor_api_enforces_access_and_commits_with_cas() -> Result<()> 
     )
     .map_err(|error| anyhow!(error))?;
     widget_file.repo.archived = Some(true);
+    widget_file.repo.immutable_releases = Some(true);
 
     let bad = put_json(
         &harness.router,
@@ -438,13 +439,12 @@ async fn config_editor_api_enforces_access_and_commits_with_cas() -> Result<()> 
     assert_eq!(updated.status, StatusCode::OK);
     let updated_json = updated.json()?;
     assert_ne!(updated_json["head"], head);
-    assert!(
-        harness
-            .store
-            .find_repo("acme", "widget")?
-            .ok_or_else(|| anyhow!("widget missing"))?
-            .archived
-    );
+    let archived_repo = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+    assert!(archived_repo.archived);
+    assert!(archived_repo.immutable_releases);
     let stale = put_json(
         &harness.router,
         "/api/v1/orgs/acme/repos/_config/config",

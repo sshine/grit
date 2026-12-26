@@ -705,7 +705,7 @@ async fn run_cli(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_release_create_upload_download_edit_delete_over_rest() -> Result<()> {
-    let (harness, _org, _repo) = setup_release_harness().await?;
+    let (harness, _org, repo) = setup_release_harness().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = format!("http://{address}");
@@ -949,6 +949,84 @@ async fn cli_release_create_upload_download_edit_delete_over_rest() -> Result<()
     assert_eq!(edited["title"], "Edited release");
     assert_eq!(edited["prerelease"], false);
 
+    harness.backend.set_refs(
+        vec![
+            ref_view("refs/heads/main", &"1".repeat(40)),
+            ref_view("refs/tags/v1.0.0", &"3".repeat(40)),
+            ref_view("refs/tags/v2.0.0", &"4".repeat(40)),
+        ],
+        "refs/heads/main",
+    );
+    harness.store.set_repo_immutable_releases(repo.id, true)?;
+    let blocked = directory.path().join("blocked.bin");
+    std::fs::write(&blocked, b"blocked")?;
+    let immutable_failures = vec![
+        vec![
+            "release".to_string(),
+            "edit".to_string(),
+            "--org".to_string(),
+            "acme".to_string(),
+            "--repo".to_string(),
+            "widget".to_string(),
+            "--tag".to_string(),
+            "v2.0.0".to_string(),
+            "v1.0.0".to_string(),
+        ],
+        vec![
+            "release".to_string(),
+            "edit".to_string(),
+            "--org".to_string(),
+            "acme".to_string(),
+            "--repo".to_string(),
+            "widget".to_string(),
+            "--draft".to_string(),
+            "v1.0.0".to_string(),
+        ],
+        vec![
+            "release".to_string(),
+            "upload".to_string(),
+            "--org".to_string(),
+            "acme".to_string(),
+            "--repo".to_string(),
+            "widget".to_string(),
+            "v1.0.0".to_string(),
+            blocked.display().to_string(),
+        ],
+        vec![
+            "release".to_string(),
+            "delete-asset".to_string(),
+            "--org".to_string(),
+            "acme".to_string(),
+            "--repo".to_string(),
+            "widget".to_string(),
+            "v1.0.0".to_string(),
+            "cli-artifact-2.zip".to_string(),
+        ],
+        vec![
+            "release".to_string(),
+            "delete".to_string(),
+            "--org".to_string(),
+            "acme".to_string(),
+            "--repo".to_string(),
+            "widget".to_string(),
+            "--cleanup-tag".to_string(),
+            "v1.0.0".to_string(),
+        ],
+    ];
+    for args in immutable_failures {
+        let output = run_cli(&server, &token_path, args.clone()).await?;
+        assert!(
+            !output.status.success(),
+            "CLI immutable release action unexpectedly succeeded: {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("immutable"),
+            "CLI immutable release error should mention immutability: {stderr}"
+        );
+    }
+    harness.store.set_repo_immutable_releases(repo.id, false)?;
+
     let output = run_cli(
         &server,
         &token_path,
@@ -1112,5 +1190,288 @@ async fn releases_support_nested_tag_names_in_api_and_html() -> Result<()> {
     .await?;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text());
     assert!(page.text().contains("Nested tag"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn immutable_releases_lock_published_release_assets_tag_and_deletion() -> Result<()> {
+    let (harness, _org, repo) = setup_release_harness().await?;
+    harness.store.set_repo_immutable_releases(repo.id, true)?;
+    harness.backend.set_refs(
+        vec![
+            ref_view("refs/heads/main", &"1".repeat(40)),
+            ref_view("refs/tags/v1.0.0", &"3".repeat(40)),
+            ref_view("refs/tags/v2.0.0", &"4".repeat(40)),
+            ref_view("refs/tags/v3.0.0", &"5".repeat(40)),
+        ],
+        "refs/heads/main",
+    );
+    let collection = "/api/v1/orgs/acme/repos/widget/releases";
+
+    let draft = post_json(
+        &harness.router,
+        collection,
+        Some("alice-owner"),
+        &json!({ "tag_name": "v1.0.0", "title": "Draft before publishing", "draft": true }),
+    )
+    .await?;
+    assert_eq!(draft.status, StatusCode::CREATED, "{}", draft.text());
+    let id = draft.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("release id missing"))?;
+    let asset_uri =
+        format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets?name=artifact.bin");
+    let uploaded = send_raw(
+        &harness.router,
+        Method::POST,
+        &asset_uri,
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"artifact".to_vec(),
+    )
+    .await?;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.text());
+    let asset_id = uploaded.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("asset id missing"))?;
+    let published = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({ "draft": false }),
+    )
+    .await?;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+    assert_eq!(published.json()?["draft"], false);
+
+    let blocked_upload = send_raw(
+        &harness.router,
+        Method::POST,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets?name=blocked.bin"),
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"blocked".to_vec(),
+    )
+    .await?;
+    assert_eq!(
+        blocked_upload.status,
+        StatusCode::CONFLICT,
+        "{}",
+        blocked_upload.text()
+    );
+    let message = blocked_upload.json()?["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(message.contains("immutable"), "{message}");
+    assert!(message.contains("immutable_releases"), "{message}");
+
+    let blocked_asset_delete = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets/{asset_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(blocked_asset_delete.status, StatusCode::CONFLICT);
+    let assets = get(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets"),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        assets
+            .json()?
+            .as_array()
+            .ok_or_else(|| anyhow!("assets not array"))?
+            .len(),
+        1,
+        "blocked deletion must keep the asset"
+    );
+
+    let blocked_retag = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({ "tag_name": "v2.0.0" }),
+    )
+    .await?;
+    assert_eq!(blocked_retag.status, StatusCode::CONFLICT);
+    assert!(
+        blocked_retag.json()?["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("immutable"))
+    );
+    let by_id = get(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(by_id.json()?["tag_name"], "v1.0.0");
+
+    let blocked_draft = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({ "draft": true }),
+    )
+    .await?;
+    assert_eq!(blocked_draft.status, StatusCode::CONFLICT);
+    assert!(
+        blocked_draft.json()?["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("immutable"))
+    );
+
+    let metadata_edit = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({
+            "title": "Edited immutable release",
+            "body": "Updated notes",
+            "prerelease": true
+        }),
+    )
+    .await?;
+    assert_eq!(
+        metadata_edit.status,
+        StatusCode::OK,
+        "{}",
+        metadata_edit.text()
+    );
+    let edited = metadata_edit.json()?;
+    assert_eq!(edited["title"], "Edited immutable release");
+    assert_eq!(edited["body"], "Updated notes");
+    assert_eq!(edited["prerelease"], true);
+
+    let blocked_delete = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(blocked_delete.status, StatusCode::CONFLICT);
+    let blocked_cleanup = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}?cleanup_tag=true"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(blocked_cleanup.status, StatusCode::CONFLICT);
+    let refs = get(&harness.router, "/api/v1/orgs/acme/repos/widget/refs", None).await?;
+    assert!(
+        refs.json()?["refs"]
+            .as_array()
+            .is_some_and(|refs| refs.iter().any(|r| r["name"] == "refs/tags/v1.0.0")),
+        "refused release deletion must keep the Git tag"
+    );
+
+    let page = get(&harness.router, "/r/acme/widget/releases", None).await?;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let html = page.text();
+    assert!(
+        html.contains(">Immutable</span>"),
+        "immutable badge missing"
+    );
+
+    let draft_two = post_json(
+        &harness.router,
+        collection,
+        Some("alice-owner"),
+        &json!({ "tag_name": "v2.0.0", "title": "Mutable draft", "draft": true }),
+    )
+    .await?;
+    assert_eq!(
+        draft_two.status,
+        StatusCode::CREATED,
+        "{}",
+        draft_two.text()
+    );
+    let draft_two_id = draft_two.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("draft id missing"))?;
+    let draft_upload = send_raw(
+        &harness.router,
+        Method::POST,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{draft_two_id}/assets?name=draft.bin"),
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"draft".to_vec(),
+    )
+    .await?;
+    assert_eq!(
+        draft_upload.status,
+        StatusCode::CREATED,
+        "{}",
+        draft_upload.text()
+    );
+    let draft_asset_id = draft_upload.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("draft asset id missing"))?;
+    let draft_edit = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{draft_two_id}"),
+        Some("alice-owner"),
+        &json!({
+            "tag_name": "v3.0.0",
+            "title": "Draft retagged",
+            "body": "Draft notes",
+            "prerelease": true
+        }),
+    )
+    .await?;
+    assert_eq!(draft_edit.status, StatusCode::OK, "{}", draft_edit.text());
+    assert_eq!(draft_edit.json()?["tag_name"], "v3.0.0");
+    let draft_delete_asset = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{draft_two_id}/assets/{draft_asset_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(draft_delete_asset.status, StatusCode::NO_CONTENT);
+    let draft_delete = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{draft_two_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(draft_delete.status, StatusCode::NO_CONTENT);
+
+    harness.store.set_repo_immutable_releases(repo.id, false)?;
+    let allowed_upload = send_raw(
+        &harness.router,
+        Method::POST,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets?name=after-disable.bin"),
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"allowed".to_vec(),
+    )
+    .await?;
+    assert_eq!(
+        allowed_upload.status,
+        StatusCode::CREATED,
+        "{}",
+        allowed_upload.text()
+    );
+    let allowed_asset_id = allowed_upload.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("allowed asset id missing"))?;
+    let allowed_delete_asset = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets/{allowed_asset_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(allowed_delete_asset.status, StatusCode::NO_CONTENT);
+    let allowed_delete = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(allowed_delete.status, StatusCode::NO_CONTENT);
+
     Ok(())
 }

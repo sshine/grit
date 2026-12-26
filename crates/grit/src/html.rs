@@ -1546,7 +1546,7 @@ fn release_display_title(release: &ReleaseRecord) -> String {
     }
 }
 
-fn release_badges_html(release: &ReleaseRecord) -> String {
+fn release_badges_html(release: &ReleaseRecord, immutable: bool) -> String {
     let mut badges = String::new();
     if release.latest {
         badges.push_str("<span class=\"badge release-badge-latest\">Latest</span>");
@@ -1555,6 +1555,9 @@ fn release_badges_html(release: &ReleaseRecord) -> String {
         badges.push_str("<span class=\"badge badge-warning\">Draft</span>");
     } else if release.prerelease {
         badges.push_str("<span class=\"badge\">Pre-release</span>");
+    }
+    if immutable && !release.draft {
+        badges.push_str("<span class=\"badge\" title=\"Published releases are immutable in this repository\">Immutable</span>");
     }
     badges
 }
@@ -1703,7 +1706,7 @@ fn release_section_html(
         release.id,
         escape(&search_text),
         title_html,
-        release_badges_html(release),
+        release_badges_html(release, repo.immutable_releases),
         avatar_name_html(author, "gh-avatar-sm"),
         escape(author),
         time_label,

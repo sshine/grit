@@ -73,6 +73,7 @@ description = ""
 [repo]
 visibility = "internal"
 default_branch = "main"
+# immutable_releases = false
 ```
 
 ```toml
@@ -97,6 +98,7 @@ action = "org:manage"
 [repo]
 visibility = "private"
 default_branch = "main"
+# immutable_releases = false
 ```
 
 ```toml
@@ -108,6 +110,7 @@ extends = "base"           # optional: inherit settings and bindings from repos/
 visibility = "public"
 default_branch = "main"
 archived = false
+immutable_releases = false
 
 [[binding]]
 subject = "group:devs"
@@ -125,6 +128,7 @@ file or removing `[repo]`) is invalid. Deleting a repository is an API
 operation, not a GitOps edit; setting `archived = true` is the GitOps way to
 retire one.
 
+<<<<<<< HEAD
 ## Local validation
 
 `grit config validate [PATH]` validates a working tree without contacting the
@@ -150,6 +154,15 @@ Each diagnostic has a stable namespaced code such as `config::syntax`,
 or `config::template-cycle`. The human report exits nonzero when any error is
 present; the exact same rendered report is used by `pre_receive` and API
 configuration write rejections on the server.
+=======
+Setting `immutable_releases = true` in a repository file (or in `defaults.toml`,
+or through an `extends` base) locks every published release in that
+repository. While enabled, published releases cannot upload or delete assets,
+change their tag, move back to draft, or be deleted, and Git pushes cannot
+update or delete the matching `refs/tags/<tag>` ref even with `ref:force` or
+`ref:delete`. Draft releases remain mutable. There is no bypass action;
+disable the setting to make published releases mutable again.
+>>>>>>> 6fdfb18 (feat(releases): enforce per-repository release immutability)
 
 ## Permissions
 

@@ -88,8 +88,11 @@ back to the previous release. Assets are streamed to files beside SQLite
 `/r/{org}/{repo}/releases` has anchored sections, a right-hand release TOC and
 search, plus per-tag pages. Full Changelog links to the date-grouped commits
 view for that tag. Maintainers with `repo:manage` or `org:manage` also see PVC
-storage usage on release pages.
-
+storage usage on release pages. Setting `immutable_releases = true` in a
+repository's configuration (`repos/<name>.toml` or `defaults.toml`) locks
+published releases against asset uploads/deletions, tag changes, deletion and
+moving back to draft, and rejects Git updates or deletions of the matching tag
+ref. Draft releases remain mutable.
 ## Out of scope and later iterations
 
 - Pull requests and merge requests are **not** a feature.

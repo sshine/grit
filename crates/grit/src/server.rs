@@ -1546,6 +1546,7 @@ pub(crate) async fn create_repo_for_org(
             visibility: Some(visibility.as_str().to_string()),
             default_branch: Some(default_branch),
             archived: Some(false),
+            immutable_releases: None,
         },
         bindings: Vec::new(),
     };
@@ -2610,6 +2611,26 @@ fn tag_ref(tag: &str) -> String {
     format!("refs/tags/{tag}")
 }
 
+fn release_is_published(release: &ReleaseRecord) -> bool {
+    !release.draft || release.published_at.is_some()
+}
+
+/// Enforce repository-level release immutability for published releases.
+fn require_release_mutable(
+    repo: &RepoRecord,
+    release: &ReleaseRecord,
+    action: &str,
+) -> Result<(), ApiError> {
+    if repo.immutable_releases && release_is_published(release) {
+        return Err(ApiError::conflict(format!(
+            "published release `{}` in repository `{}` is immutable: {action} is not allowed because the repository enforces release immutability. Disable `immutable_releases` in repository configuration to allow changes.",
+            release.tag_name,
+            repo.path()
+        )));
+    }
+    Ok(())
+}
+
 fn require_release_write(
     state: &AppState,
     identity: &Identity,
@@ -3129,6 +3150,20 @@ async fn update_release(
         return Err(ApiError::not_found(format!("release {id} not found")));
     };
     require_release_write(&state, &identity, &org, &repo, &existing.tag_name)?;
+    let requested_tag = match body.tag_name.as_deref() {
+        Some(requested_tag) => Some(normalize_tag(requested_tag)?),
+        None => None,
+    };
+    if repo.immutable_releases && release_is_published(&existing) {
+        if let Some(new_tag) = &requested_tag
+            && *new_tag != existing.tag_name
+        {
+            require_release_mutable(&repo, &existing, "changing its tag")?;
+        }
+        if body.draft == Some(true) {
+            require_release_mutable(&repo, &existing, "moving it back to draft")?;
+        }
+    }
     let mut update = ReleaseUpdate {
         title: body.title,
         body: body.body,
@@ -3140,14 +3175,13 @@ async fn update_release(
     if let Some(title) = &update.title {
         crate::releases::validate_title(title).map_err(ApiError::bad_request)?;
     }
-    if let Some(requested_tag) = body.tag_name {
-        let new_tag = normalize_tag(&requested_tag)?;
-        if new_tag != existing.tag_name {
-            let commit_id = require_existing_tag(&state, &repo, &new_tag).await?;
-            require_release_write(&state, &identity, &org, &repo, &new_tag)?;
-            update.tag_name = Some(new_tag);
-            update.target_commitish = Some(commit_id);
-        }
+    if let Some(new_tag) = requested_tag
+        && new_tag != existing.tag_name
+    {
+        let commit_id = require_existing_tag(&state, &repo, &new_tag).await?;
+        require_release_write(&state, &identity, &org, &repo, &new_tag)?;
+        update.tag_name = Some(new_tag);
+        update.target_commitish = Some(commit_id);
     }
     let release = state.store.update_release(repo.id, id, update)?;
     Ok(Json(hydrate_release_for(&state, &org, &repo, release)?))
@@ -3170,6 +3204,7 @@ async fn delete_release(
         return Err(ApiError::not_found(format!("release {id} not found")));
     };
     require_release_write(&state, &identity, &org, &repo, &release.tag_name)?;
+    require_release_mutable(&repo, &release, "deleting it")?;
     let cleanup_tag = query.cleanup_tag.unwrap_or(false);
     let tag_refname = tag_ref(&release.tag_name);
     let tag_object_id = if cleanup_tag {
@@ -3326,6 +3361,7 @@ async fn upload_release_asset(
         return Err(ApiError::not_found(format!("release {id} not found")));
     };
     require_release_write(&state, &identity, &org, &repo, &release.tag_name)?;
+    require_release_mutable(&repo, &release, "uploading assets")?;
     let name = crate::releases::validate_asset_name(&query.name).map_err(ApiError::bad_request)?;
     let label = crate::releases::validate_asset_label(query.label.as_deref().unwrap_or(""))
         .map_err(ApiError::bad_request)?;
@@ -3399,6 +3435,7 @@ async fn delete_release_asset(
         return Err(ApiError::not_found(format!("release {id} not found")));
     };
     require_release_write(&state, &identity, &org, &repo, &release.tag_name)?;
+    require_release_mutable(&repo, &release, "deleting assets")?;
     let Some(asset) = state.store.delete_asset(release.id, asset_id)? else {
         return Err(ApiError::not_found(format!("asset {asset_id} not found")));
     };
@@ -4118,7 +4155,9 @@ fn doc_update_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> 
         .summary("Update release")
         .description(
             "Edit a release's tag, title, notes, draft or prerelease state. Requires \
-             `release:write` for the release tag.",
+             `release:write` for the release tag. In repositories with \
+             `immutable_releases = true`, published releases reject tag changes and \
+             moving back to draft with `409 Conflict`.",
         );
     op = required_auth(op);
     op = response::<200, Json<ReleaseRecord>>(op, "Updated release.");
@@ -4126,7 +4165,10 @@ fn doc_update_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> 
     op = error::<401>(op, "Missing, malformed or invalid credentials.");
     op = error::<403>(op, "Caller lacks `release:write` for the release tag.");
     op = error::<404>(op, "Organisation, repository or release not found.");
-    op = error::<409>(op, "Tag is already attached to another release.");
+    op = error::<409>(
+        op,
+        "Tag is already attached to another release, or the release is immutable.",
+    );
     error::<500>(op, "Internal server or storage error.")
 }
 
@@ -4137,13 +4179,15 @@ fn doc_delete_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> 
         .summary("Delete release")
         .description(
             "Delete a release and its asset files. `cleanup_tag=true` also deletes the \
-             Git tag and requires `ref:delete`.",
+             Git tag and requires `ref:delete`. Published releases cannot be deleted \
+             when the repository has `immutable_releases = true`.",
         );
     op = required_auth(op);
     op = response::<204, ()>(op, "Release deleted.");
     op = error::<401>(op, "Missing, malformed or invalid credentials.");
     op = error::<403>(op, "Caller lacks `release:write` or `ref:delete`.");
     op = error::<404>(op, "Organisation, repository or release not found.");
+    op = error::<409>(op, "The release is published and immutable.");
     error::<500>(op, "Internal server or storage error.")
 }
 
@@ -4169,7 +4213,8 @@ fn doc_upload_release_asset(mut op: TransformOperation<'_>) -> TransformOperatio
         .description(
             "Upload raw asset bytes as the request body with `name` and optional \
              `label` query parameters. Requires `release:write` for the release tag. \
-             Uploads are limited by the configured asset limit (default 256 MiB).",
+             Uploads are limited by the configured asset limit (default 256 MiB). \
+             Published releases in immutable-release repositories reject uploads.",
         );
     op = required_auth(op);
     op = response::<201, Json<ReleaseAssetRecord>>(op, "Asset uploaded.");
@@ -4177,7 +4222,10 @@ fn doc_upload_release_asset(mut op: TransformOperation<'_>) -> TransformOperatio
     op = error::<401>(op, "Missing, malformed or invalid credentials.");
     op = error::<403>(op, "Caller lacks `release:write` for the release tag.");
     op = error::<404>(op, "Organisation, repository or release not found.");
-    op = error::<409>(op, "An asset with this name already exists on the release.");
+    op = error::<409>(
+        op,
+        "An asset with this name already exists, or the release is immutable.",
+    );
     op = error::<413>(op, "Asset upload exceeds the configured limit.");
     error::<500>(op, "Internal server or storage error.")
 }
@@ -4203,13 +4251,15 @@ fn doc_delete_release_asset(mut op: TransformOperation<'_>) -> TransformOperatio
         .summary("Delete release asset")
         .description(
             "Delete a release asset and its stored file. Requires `release:write` for \
-             the release tag.",
+             the release tag. Published releases in immutable-release repositories \
+             reject asset deletion.",
         );
     op = required_auth(op);
     op = response::<204, ()>(op, "Asset deleted.");
     op = error::<401>(op, "Missing, malformed or invalid credentials.");
     op = error::<403>(op, "Caller lacks `release:write` for the release tag.");
     op = error::<404>(op, "Organisation, repository, release or asset not found.");
+    op = error::<409>(op, "The release is published and immutable.");
     error::<500>(op, "Internal server or storage error.")
 }
 
@@ -4488,6 +4538,42 @@ fn handle_visible_refs(
     Ok(hook::VisibleRefsResponse { refnames: visible })
 }
 
+fn tag_ref_immutability_refusal(
+    state: &AppState,
+    repo: &RepoRecord,
+    command: &hook::RefCommand,
+) -> Result<Option<String>, String> {
+    if !repo.immutable_releases {
+        return Ok(None);
+    }
+    let creates_ref = command.old_object_id.is_none() && command.new_object_id.is_some();
+    if creates_ref {
+        return Ok(None);
+    }
+    let Some(tag) = command.refname.strip_prefix("refs/tags/") else {
+        return Ok(None);
+    };
+    if tag.is_empty() {
+        return Ok(None);
+    }
+    let Some(release) = state
+        .store
+        .find_release_by_tag(repo.id, tag)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    if release.draft && release.published_at.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "tag ref `{}` is locked by published release `{}` because repository `{}` enforces release immutability; updating or deleting this tag is not allowed. Push a new tag instead, or disable `immutable_releases` in repository configuration to allow changes.",
+        command.refname,
+        release.tag_name,
+        repo.path()
+    )))
+}
+
 async fn handle_pre_receive(
     state: &AppState,
     request: hook::PreReceiveRequest,
@@ -4554,6 +4640,11 @@ async fn handle_pre_receive(
                     Err(AccessError::Internal(message)) => return Err(message),
                 }
             }
+        }
+        if refusal.is_none()
+            && let Some(reason) = tag_ref_immutability_refusal(state, &repo, command)?
+        {
+            refusal = Some(reason);
         }
         if refusal.is_none() && repo.name == CONFIG_REPO {
             let config_check: Result<(), String> = async {

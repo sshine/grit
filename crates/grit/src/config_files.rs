@@ -142,6 +142,8 @@ pub struct RepoDefaults {
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable_releases: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +175,9 @@ pub struct RepoSection {
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// When true, published releases lock their assets, tag, and deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable_releases: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +224,7 @@ pub struct ResolvedRepo {
     pub visibility: VisibilityPreset,
     pub default_branch: String,
     pub archived: bool,
+    pub immutable_releases: bool,
     pub bindings: Vec<ValidatedBinding>,
     pub hidden: bool,
 }
@@ -248,6 +254,7 @@ impl Default for RootConfigBundle {
                     visibility: Some("internal".to_string()),
                     default_branch: Some("main".to_string()),
                     archived: None,
+                    immutable_releases: None,
                 },
             },
             orgs: Vec::new(),
@@ -522,7 +529,7 @@ fn resolve_repo(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("{}: {error}", repo_file_path(name)))?;
 
-    let (base_visibility, base_branch, base_archived, mut bindings) =
+    let (base_visibility, base_branch, base_archived, base_immutable_releases, mut bindings) =
         if let Some(base_name) = &file.repo.extends {
             if base_name == name {
                 return Err(format!("repository `{name}` cannot extend itself"));
@@ -532,10 +539,11 @@ fn resolve_repo(
                 Some(base.visibility),
                 Some(base.default_branch),
                 Some(base.archived),
+                Some(base.immutable_releases),
                 base.bindings,
             )
         } else {
-            (None, None, None, Vec::new())
+            (None, None, None, None, Vec::new())
         };
     bindings.extend(own_bindings);
     bindings.sort_by(|a, b| {
@@ -580,6 +588,12 @@ fn resolve_repo(
         .or(base_archived)
         .or(defaults.repo.archived)
         .unwrap_or(false);
+    let immutable_releases = file
+        .repo
+        .immutable_releases
+        .or(base_immutable_releases)
+        .or(defaults.repo.immutable_releases)
+        .unwrap_or(false);
 
     stack.remove(name);
     Ok(ResolvedRepo {
@@ -589,6 +603,7 @@ fn resolve_repo(
         visibility,
         default_branch,
         archived,
+        immutable_releases,
         bindings,
         hidden: is_hidden_repo_name(name),
     })
@@ -719,6 +734,54 @@ visibility = "private"
         })
         .expect("render repo file");
         assert!(rendered.contains("description = \"\""));
+    }
+
+    #[test]
+    fn resolves_immutable_releases_from_repo_extends_and_defaults() {
+        let files = org_files();
+        let resolved = validate_org_files(&files).expect("valid org config");
+        assert!(!resolved.repos["base"].immutable_releases);
+        assert!(!resolved.repos["widget"].immutable_releases);
+
+        let mut files = org_files();
+        files.insert(
+            repo_file_path("base").to_string(),
+            r#"
+[repo]
+storage_key = "repo-base"
+visibility = "public"
+immutable_releases = true
+"#
+            .to_string(),
+        );
+        files.insert(
+            repo_file_path("overridden").to_string(),
+            r#"
+[repo]
+extends = "base"
+immutable_releases = false
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid inherited immutability");
+        assert!(resolved.repos["base"].immutable_releases);
+        assert!(resolved.repos["widget"].immutable_releases);
+        assert!(!resolved.repos["overridden"].immutable_releases);
+
+        let mut files = org_files();
+        files.insert(
+            DEFAULTS_FILE.to_string(),
+            r#"
+[repo]
+visibility = "internal"
+default_branch = "main"
+immutable_releases = true
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid default immutability");
+        assert!(resolved.repos["base"].immutable_releases);
+        assert!(resolved.repos["widget"].immutable_releases);
     }
 
     #[test]

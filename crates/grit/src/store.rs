@@ -82,6 +82,7 @@ impl Store {
                 default_branch TEXT NOT NULL DEFAULT 'refs/heads/main',
                 description TEXT NOT NULL DEFAULT '',
                 archived INTEGER NOT NULL DEFAULT 0,
+                immutable_releases INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(org_id, name)
             );
@@ -184,6 +185,12 @@ impl Store {
             "repos",
             "description",
             "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(
+            &connection,
+            "repos",
+            "immutable_releases",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         Ok(())
     }
@@ -490,6 +497,7 @@ impl Store {
             default_branch: default_branch.to_string(),
             hidden: name.starts_with('_'),
             archived: false,
+            immutable_releases: false,
         };
         Ok(record)
     }
@@ -502,7 +510,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE o.name = ?1 AND r.name = ?2",
                 params![org_name, repo_name],
@@ -516,7 +524,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.storage_key = ?1",
                 params![storage_key],
@@ -530,7 +538,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.id = ?1",
                 params![repo_id],
@@ -543,7 +551,7 @@ impl Store {
     pub fn list_repos(&self, org_id: i64) -> Result<Vec<RepoRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description
+            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
              FROM repos r JOIN orgs o ON o.id = r.org_id
              WHERE r.org_id = ?1 ORDER BY r.name",
         )?;
@@ -600,6 +608,19 @@ impl Store {
         connection.execute(
             "UPDATE repos SET description = ?1 WHERE id = ?2",
             params![description, repo_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_repo_immutable_releases(
+        &self,
+        repo_id: i64,
+        immutable_releases: bool,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET immutable_releases = ?1 WHERE id = ?2",
+            params![i64::from(immutable_releases), repo_id],
         )?;
         Ok(())
     }
@@ -1301,6 +1322,7 @@ fn map_repo(row: &rusqlite::Row<'_>) -> Result<RepoRecord, rusqlite::Error> {
         default_branch: row.get(6)?,
         archived: row.get::<_, i64>(7)? != 0,
         description: row.get(8)?,
+        immutable_releases: row.get::<_, i64>(9)? != 0,
     })
 }
 
@@ -1478,4 +1500,65 @@ pub struct BootstrapBinding {
     pub action: String,
     #[serde(default)]
     pub ref_pattern: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::VisibilityPreset;
+
+    #[test]
+    fn migrates_repo_immutable_releases_column_and_updates_record() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("grit.db");
+        {
+            let connection = Connection::open(&path).expect("open legacy db");
+            connection
+                .execute_batch(
+                    "
+                    CREATE TABLE repos (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        org_id INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        storage_key TEXT NOT NULL UNIQUE,
+                        visibility_preset TEXT NOT NULL DEFAULT 'private',
+                        default_branch TEXT NOT NULL DEFAULT 'refs/heads/main',
+                        description TEXT NOT NULL DEFAULT '',
+                        archived INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(org_id, name)
+                    );
+                    ",
+                )
+                .expect("create legacy repos table");
+        }
+        let store = Store::open(&path).expect("open migrated store");
+        let org = store.ensure_org("acme").expect("ensure org");
+        let repo = store
+            .create_repo(
+                &org,
+                "widget",
+                "repo-acme-widget",
+                "refs/heads/main",
+                &VisibilityPreset::Private,
+            )
+            .expect("create repo");
+        assert!(!repo.immutable_releases);
+        store
+            .set_repo_immutable_releases(repo.id, true)
+            .expect("set immutable releases");
+        let updated = store
+            .find_repo("acme", "widget")
+            .expect("find repo")
+            .expect("repo exists");
+        assert!(updated.immutable_releases);
+        store
+            .set_repo_immutable_releases(repo.id, false)
+            .expect("clear immutable releases");
+        let updated = store
+            .find_repo_by_id(repo.id)
+            .expect("find repo by id")
+            .expect("repo exists");
+        assert!(!updated.immutable_releases);
+    }
 }

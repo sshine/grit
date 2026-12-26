@@ -258,6 +258,7 @@ impl GitOps {
                     visibility: Some("internal".to_string()),
                     default_branch: Some("main".to_string()),
                     archived: None,
+                    immutable_releases: None,
                 },
             };
             let mut initial_config = self.defaults.clone();
@@ -552,6 +553,7 @@ impl GitOps {
                     visibility: Some(repo.visibility.clone()),
                     default_branch: Some(repo.default_branch.clone()),
                     archived: Some(repo.archived),
+                    immutable_releases: Some(repo.immutable_releases),
                 },
                 bindings: dedup_specs(bindings),
             };
@@ -857,6 +859,11 @@ impl GitOps {
                         self.store.set_repo_archived(repo.id, wanted.archived)?;
                         repo.archived = wanted.archived;
                     }
+                    if repo.immutable_releases != wanted.immutable_releases {
+                        self.store
+                            .set_repo_immutable_releases(repo.id, wanted.immutable_releases)?;
+                        repo.immutable_releases = wanted.immutable_releases;
+                    }
                     if repo.description != wanted.description {
                         self.store
                             .set_repo_description(repo.id, &wanted.description)?;
@@ -891,6 +898,9 @@ impl GitOps {
                     }
                     if wanted.archived {
                         self.store.set_repo_archived(repo.id, true)?;
+                    }
+                    if wanted.immutable_releases {
+                        self.store.set_repo_immutable_releases(repo.id, true)?;
                     }
                     if !wanted.description.is_empty() {
                         self.store
@@ -1147,6 +1157,7 @@ impl GitOps {
                 visibility: Some(visibility.as_str().to_string()),
                 default_branch: Some(default_branch),
                 archived: root_bundle.repo_defaults.repo.archived,
+                immutable_releases: root_bundle.repo_defaults.repo.immutable_releases,
             },
         };
         let config_repo_file = RepoFile {
@@ -1157,6 +1168,7 @@ impl GitOps {
                 visibility: Some(config_repo.visibility.clone()),
                 default_branch: Some(config_repo.default_branch.clone()),
                 archived: Some(config_repo.archived),
+                immutable_releases: Some(config_repo.immutable_releases),
             },
             bindings: Vec::new(),
         };

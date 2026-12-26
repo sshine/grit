@@ -376,6 +376,9 @@ pub struct RepoRecord {
     /// Whether the repository is archived.
     #[serde(default)]
     pub archived: bool,
+    /// Whether published releases are immutable.
+    #[serde(default)]
+    pub immutable_releases: bool,
 }
 
 impl RepoRecord {
