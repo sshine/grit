@@ -400,6 +400,230 @@ restrict_updates = true
 }
 
 #[tokio::test]
+async fn config_from_child_rules_api_and_html_reflect_source_chain() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    configure_source_template(&harness, "template").await?;
+
+    create_repo(
+        &harness,
+        "alice-owner",
+        &json!({
+            "name": "synced",
+            "template": { "repo": "template", "config": "sync" },
+        }),
+    )
+    .await?;
+    create_repo(
+        &harness,
+        "alice-owner",
+        &json!({
+            "name": "copy",
+            "template": { "repo": "template", "config": "copy" },
+        }),
+    )
+    .await?;
+    let grandchild = create_repo(
+        &harness,
+        "alice-owner",
+        &json!({ "name": "grandchild", "visibility": "internal" }),
+    )
+    .await?;
+    let grandchild_key = grandchild["storage_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("grandchild storage_key missing"))?
+        .to_string();
+    update_config_files(
+        &harness,
+        &[(
+            &repo_file_path("grandchild"),
+            &format!("[repo]\nconfig_from = \"synced\"\nstorage_key = \"{grandchild_key}\"\n"),
+        )],
+    )
+    .await?;
+
+    let rules_uri = |repo: &str| format!("/api/v1/orgs/acme/repos/{repo}/rules");
+    let synced = get(&harness.router, &rules_uri("synced"), Some("alice-owner"))
+        .await?
+        .json()?;
+    assert_eq!(synced["config_from"], "template");
+    assert_eq!(synced["can_manage"], false);
+    assert_eq!(synced["rules"].as_array().map(Vec::len), Some(1));
+    assert_eq!(synced["rules"][0]["name"], "protect-main");
+
+    let grandchild_rules = get(
+        &harness.router,
+        &rules_uri("grandchild"),
+        Some("alice-owner"),
+    )
+    .await?
+    .json()?;
+    assert_eq!(grandchild_rules["config_from"], "synced");
+    assert_eq!(grandchild_rules["can_manage"], false);
+    assert_eq!(grandchild_rules["rules"][0]["name"], "protect-main");
+
+    let source = get(&harness.router, &rules_uri("template"), Some("alice-owner"))
+        .await?
+        .json()?;
+    assert_eq!(source["can_manage"], true);
+    assert!(source.get("config_from").is_none());
+    assert_eq!(source["rules"][0]["name"], "protect-main");
+
+    let copy = get(&harness.router, &rules_uri("copy"), Some("alice-owner"))
+        .await?
+        .json()?;
+    assert_eq!(copy["can_manage"], true);
+    assert!(copy.get("config_from").is_none());
+    assert_eq!(copy["rules"][0]["name"], "protect-main");
+    let copy_rules_toml = config_file(&harness, &rule_file_path("copy"))
+        .await?
+        .ok_or_else(|| anyhow!("copy own rules file missing"))?;
+    assert!(copy_rules_toml.contains("protect-main"));
+
+    let changed_rules = r#"[[rule]]
+name = "protect-updates"
+enforcement = "active"
+default_branch = true
+restrict_updates = true
+"#;
+    update_config_files(&harness, &[(&rule_file_path("template"), changed_rules)]).await?;
+
+    let synced_after = get(&harness.router, &rules_uri("synced"), Some("alice-owner"))
+        .await?
+        .json()?;
+    assert_eq!(synced_after["config_from"], "template");
+    assert_eq!(synced_after["can_manage"], false);
+    assert_eq!(synced_after["rules"][0]["name"], "protect-updates");
+
+    let grandchild_after = get(
+        &harness.router,
+        &rules_uri("grandchild"),
+        Some("alice-owner"),
+    )
+    .await?
+    .json()?;
+    assert_eq!(grandchild_after["config_from"], "synced");
+    assert_eq!(grandchild_after["rules"][0]["name"], "protect-updates");
+
+    let copy_after = get(&harness.router, &rules_uri("copy"), Some("alice-owner"))
+        .await?
+        .json()?;
+    assert!(copy_after.get("config_from").is_none());
+    assert_eq!(copy_after["rules"][0]["name"], "protect-main");
+    assert_eq!(
+        config_file(&harness, &rule_file_path("copy")).await?,
+        Some(copy_rules_toml)
+    );
+
+    let config_repo = harness
+        .store
+        .find_repo("acme", grit::config_files::CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let commits_before = harness.backend.commits(&config_repo.storage_key).len();
+    let synced_base = synced_after["base_commit"]
+        .as_str()
+        .ok_or_else(|| anyhow!("synced base_commit missing"))?;
+    let rejected = put_json(
+        &harness.router,
+        &rules_uri("synced"),
+        Some("alice-owner"),
+        &json!({
+            "base_commit": synced_base,
+            "rules": [{
+                "name": "own-rule",
+                "enforcement": "active",
+                "default_branch": true,
+                "restrict_updates": true
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(
+        rejected.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        rejected.text()
+    );
+    let rejected_text = rejected.text();
+    assert!(
+        rejected_text.contains("Configuration validation failed (org)"),
+        "{rejected_text}"
+    );
+    assert!(
+        rejected_text.contains("error[config::config-from-rules]"),
+        "{rejected_text}"
+    );
+    assert!(
+        rejected_text.contains("rules/synced.toml"),
+        "{rejected_text}"
+    );
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before
+    );
+    assert!(
+        config_file(&harness, &rule_file_path("synced"))
+            .await?
+            .is_none()
+    );
+
+    for (repo, source) in [("synced", "template"), ("grandchild", "synced")] {
+        let page = get(
+            &harness.router,
+            &format!("/r/acme/{repo}/rules"),
+            Some("alice-owner"),
+        )
+        .await?;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+        let html = page.text();
+        assert!(html.contains("protect-updates"), "{html}");
+        assert!(html.contains("config_from"), "{html}");
+        assert!(
+            html.contains(&format!("href=\"/r/acme/{source}/rules\"")),
+            "{html}"
+        );
+        assert!(html.contains(&format!("acme/{source}")), "{html}");
+        assert!(html.contains("rules/template.toml"), "{html}");
+        assert!(!html.contains("name=\"operation\""), "{html}");
+        assert!(!html.contains("Create rule"), "{html}");
+        assert!(!html.contains("Save rule"), "{html}");
+        assert!(!html.contains("Delete rule"), "{html}");
+        assert!(
+            !html.contains("you need <code>rule:manage</code>"),
+            "{html}"
+        );
+        assert!(!html.contains(&format!("rules/{repo}.toml")), "{html}");
+    }
+
+    let source_page = get(
+        &harness.router,
+        "/r/acme/template/rules",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(source_page.status, StatusCode::OK, "{}", source_page.text());
+    let source_html = source_page.text();
+    assert!(
+        source_html.contains("action=\"/r/acme/template/rules\""),
+        "{source_html}"
+    );
+    assert!(
+        source_html.contains("name=\"operation\" value=\"create\""),
+        "{source_html}"
+    );
+    assert!(
+        source_html.contains("name=\"operation\" value=\"update\""),
+        "{source_html}"
+    );
+    assert!(source_html.contains("protect-updates"), "{source_html}");
+    assert!(!source_html.contains("config_from"), "{source_html}");
+    assert!(
+        !source_html.contains("Rules for this repository are inherited"),
+        "{source_html}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn template_selection_rejects_explicit_config_overrides() -> Result<()> {
     let (harness, _org) = seeded_harness().await?;
     configure_source_template(&harness, "template").await?;

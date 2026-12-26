@@ -376,6 +376,53 @@ pub fn snapshot_repo_config(
     (repo_file, rule_file)
 }
 
+/// Where a repository's effective rules come from after following
+/// `config_from` edges within an organisation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveRulesSource {
+    /// Immediate `config_from` source declared by the repository, if any.
+    pub config_from: Option<String>,
+    /// Repository whose `rules/<name>.toml` supplies the effective rules.
+    pub rule_repo: String,
+}
+
+/// Follow `config_from` edges from `repo_name` through the organisation's
+/// repository files. Missing or malformed repository definitions and cycles
+/// stop the walk defensively; configuration validation reports those cases as
+/// diagnostics, so they cannot normally be committed.
+pub fn effective_rules_source(
+    files: &BTreeMap<String, String>,
+    repo_name: &str,
+) -> Result<EffectiveRulesSource, String> {
+    let mut immediate = None;
+    let mut current = repo_name.to_string();
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(current.clone()) {
+            break;
+        }
+        let path = repo_file_path(&current);
+        let Some(text) = files.get(&path) else {
+            break;
+        };
+        let repo = parse_repo_file(&path, text)?;
+        let Some(source) = repo.repo.config_from else {
+            break;
+        };
+        if source == current || seen.contains(&source) {
+            break;
+        }
+        if immediate.is_none() {
+            immediate = Some(source.clone());
+        }
+        current = source;
+    }
+    Ok(EffectiveRulesSource {
+        config_from: immediate,
+        rule_repo: current,
+    })
+}
+
 /// Names of repositories in `files` whose `config_from` points at `source`.
 pub fn config_from_referrers(
     files: &BTreeMap<String, String>,
@@ -1119,6 +1166,65 @@ storage_key = "repo-first"
         assert_eq!(
             resolved.repos["first"].storage_key.as_deref(),
             Some("repo-first")
+        );
+    }
+
+    #[test]
+    fn effective_rules_source_follows_chains_and_guards_dangling_and_cycles() {
+        let mut files = org_files();
+        files.insert(
+            repo_file_path("base").to_string(),
+            "[repo]\ndescription = \"Base\"\nstorage_key = \"repo-base\"\n".to_string(),
+        );
+        files.insert(
+            repo_file_path("middle").to_string(),
+            "[repo]\nconfig_from = \"base\"\nstorage_key = \"repo-middle\"\n".to_string(),
+        );
+        files.insert(
+            repo_file_path("child").to_string(),
+            "[repo]\nconfig_from = \"middle\"\nstorage_key = \"repo-child\"\n".to_string(),
+        );
+        assert_eq!(
+            effective_rules_source(&files, "child").expect("valid chain"),
+            EffectiveRulesSource {
+                config_from: Some("middle".to_string()),
+                rule_repo: "base".to_string(),
+            }
+        );
+        assert_eq!(
+            effective_rules_source(&files, "base").expect("plain repo"),
+            EffectiveRulesSource {
+                config_from: None,
+                rule_repo: "base".to_string(),
+            }
+        );
+
+        files.insert(
+            repo_file_path("dangling").to_string(),
+            "[repo]\nconfig_from = \"missing\"\nstorage_key = \"repo-dangling\"\n".to_string(),
+        );
+        assert_eq!(
+            effective_rules_source(&files, "dangling").expect("dangling source"),
+            EffectiveRulesSource {
+                config_from: Some("missing".to_string()),
+                rule_repo: "missing".to_string(),
+            }
+        );
+
+        files.insert(
+            repo_file_path("one").to_string(),
+            "[repo]\nconfig_from = \"two\"\nstorage_key = \"repo-one\"\n".to_string(),
+        );
+        files.insert(
+            repo_file_path("two").to_string(),
+            "[repo]\nconfig_from = \"one\"\nstorage_key = \"repo-two\"\n".to_string(),
+        );
+        assert_eq!(
+            effective_rules_source(&files, "one").expect("cycle stops"),
+            EffectiveRulesSource {
+                config_from: Some("two".to_string()),
+                rule_repo: "two".to_string(),
+            }
         );
     }
 

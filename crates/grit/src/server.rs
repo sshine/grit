@@ -2499,7 +2499,8 @@ async fn update_repo_config(
 }
 
 /// Rules for one repository, read from `rules/<repo>.toml` in the
-/// organisation's `_config` repository.
+/// organisation's `_config` repository. For a repository that follows
+/// `config_from`, the effective rules come from the source chain instead.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct RulesDocView {
     /// Organisation name.
@@ -2510,9 +2511,14 @@ pub(crate) struct RulesDocView {
     pub base_commit: String,
     /// Alias of `base_commit`, matching the configuration document shape.
     pub head: String,
-    /// Whether the caller may manage rules for this repository.
+    /// Immediate `config_from` source repository when this repository inherits
+    /// its rules from another repository in the same organisation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_from: Option<String>,
+    /// Whether the caller may manage rules for this repository. Always false
+    /// when rules are inherited through `config_from`.
     pub can_manage: bool,
-    /// Rules configured for the repository.
+    /// Effective rules configured for the repository.
     pub rules: Vec<RuleSpec>,
 }
 
@@ -2605,15 +2611,22 @@ pub(crate) fn authorize_rules_read(
     require_allowed(state, identity, org, Some(repo), Action::ContentsRead, None)
 }
 
-pub(crate) async fn load_repo_rules_doc(
+pub(crate) struct LoadedRulesDoc {
+    pub(crate) doc: RulesDocView,
+    pub(crate) source_repo: String,
+}
+
+pub(crate) async fn load_repo_rules_doc_with_source(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,
     repo: &RepoRecord,
-) -> Result<RulesDocView, ApiError> {
+) -> Result<LoadedRulesDoc, ApiError> {
     let config_repo = ensure_org_config_repo(state, org).await?;
     let (head, files) = state.gitops.load_files(&config_repo).await?;
-    let path = config_files::rule_file_path(&repo.name);
+    let effective =
+        config_files::effective_rules_source(&files, &repo.name).map_err(ApiError::bad_request)?;
+    let path = config_files::rule_file_path(&effective.rule_repo);
     let rules = match files.get(&path) {
         Some(text) => {
             crate::rules::parse_rule_file(&path, text)
@@ -2623,15 +2636,32 @@ pub(crate) async fn load_repo_rules_doc(
         None => Vec::new(),
     };
     let head = head.unwrap_or_default();
-    let can_manage = rules_manage_allowed(state, identity, org, repo)?;
-    Ok(RulesDocView {
+    let can_manage =
+        effective.config_from.is_none() && rules_manage_allowed(state, identity, org, repo)?;
+    let doc = RulesDocView {
         org: org.name.clone(),
         repo: repo.name.clone(),
         base_commit: head.clone(),
         head,
+        config_from: effective.config_from,
         can_manage,
         rules,
+    };
+    Ok(LoadedRulesDoc {
+        doc,
+        source_repo: effective.rule_repo,
     })
+}
+
+pub(crate) async fn load_repo_rules_doc(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<RulesDocView, ApiError> {
+    Ok(load_repo_rules_doc_with_source(state, identity, org, repo)
+        .await?
+        .doc)
 }
 
 pub(crate) async fn save_repo_rules(
@@ -4689,9 +4719,12 @@ fn doc_get_repo_rules(mut op: TransformOperation<'_>) -> TransformOperation<'_> 
         .tag("rules")
         .summary("Read repository rules")
         .description(
-            "Read the rules for a repository from `rules/<repo>.toml` in the \
-             organisation's `_config` repository, together with the current \
-             `base_commit` and whether the caller may manage rules.",
+            "Read the effective rules for a repository from `rules/<repo>.toml` \
+             in the organisation's `_config` repository, together with the \
+             current `base_commit` and whether the caller may manage rules. A \
+             repository following `config_from` returns the rules inherited \
+             from its source chain, includes the immediate `config_from` \
+             source, and reports `can_manage` as false.",
         );
     op = optional_auth(op);
     op = response::<200, Json<RulesDocView>>(op, "Repository rules document.");
@@ -4716,7 +4749,10 @@ fn doc_update_repo_rules(mut op: TransformOperation<'_>) -> TransformOperation<'
             "Replace the rules for a repository by committing `rules/<repo>.toml` \
              to the organisation's `_config` repository with optimistic \
              `base_commit` checking. An empty `rules` list removes the file. \
-             Requires `rule:manage` on the repository or `org:manage`.",
+             Requires `rule:manage` on the repository or `org:manage`. A \
+             repository following `config_from` cannot declare its own rules; \
+             writes are rejected with `config::config-from-rules` validation \
+             diagnostics.",
         );
     op = op.input::<Json<RulesUpdateBody>>();
     op = required_auth(op);

@@ -21,10 +21,11 @@ use crate::server::{
     AppState, CreateRepoOptions, CreateRepoTemplate, RevisionTarget, SESSION_COOKIE,
     TemplateConfigMode, authenticate_html, authorize_read, authorize_rules_manage,
     authorize_rules_read, config_settings_editable, config_write_allowed, create_repo_for_org,
-    evaluate_access, identity_manages_any_org, load_repo_rules_doc, map_access_error,
-    policy_allows, repo_creatable_orgs, require_any_org_manage, require_config_settings_manage,
-    require_mutations_enabled, resolve_revision, save_repo_rules, verify_identity,
-    visible_release_by_tag, visible_release_count, visible_releases_for,
+    evaluate_access, identity_manages_any_org, load_repo_rules_doc,
+    load_repo_rules_doc_with_source, map_access_error, policy_allows, repo_creatable_orgs,
+    require_any_org_manage, require_config_settings_manage, require_mutations_enabled,
+    resolve_revision, save_repo_rules, verify_identity, visible_release_by_tag,
+    visible_release_count, visible_releases_for,
 };
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
@@ -3966,10 +3967,12 @@ async fn render_rules_page(
     overrides: Option<RulesPageOverrides>,
     error: Option<(StatusCode, String)>,
 ) -> Response {
-    let doc = match load_repo_rules_doc(state, identity, org, repo).await {
-        Ok(doc) => doc,
+    let loaded = match load_repo_rules_doc_with_source(state, identity, org, repo).await {
+        Ok(loaded) => loaded,
         Err(error) => return render_rules_load_error(state, identity, error),
     };
+    let source_repo = loaded.source_repo;
+    let doc = loaded.doc;
     let target = RevisionTarget::Ref(repo.default_branch.clone());
     let visible_refs = visible_refs_for(state, identity, org, repo)
         .await
@@ -3984,16 +3987,40 @@ async fn render_rules_page(
         "rules",
         "",
     );
-    let can_manage = doc.can_manage;
+    let inherited_from = doc.config_from.as_deref();
+    let can_manage = doc.can_manage && inherited_from.is_none();
     let action = format!(
         "/r/{}/{}/rules",
         escape_url(&org.name),
         escape_url(&repo.name)
     );
-    let banner = if can_manage {
-        String::new()
+    let (banner, description) = if let Some(source) = inherited_from {
+        let source_url = format!("/r/{}/{}/rules", escape_url(&org.name), escape_url(source));
+        let source_label = format!("{}/{}", org.name, source);
+        (
+            format!(
+                "<div class=\"flash settings-banner\" role=\"status\">Rules for this repository are inherited from <code>config_from</code> source <a href=\"{}\">{}</a>. Manage rules on the source repository instead.</div>",
+                escape(&source_url),
+                escape(&source_label),
+            ),
+            format!(
+                "The inherited rules are stored in <code>{}</code> in the organisation <code>_config</code> repository and enforced by the pre-receive hook.",
+                escape(&config_files::rule_file_path(&source_repo)),
+            ),
+        )
     } else {
-        "<div class=\"flash settings-banner\" role=\"status\">Read-only: you need <code>rule:manage</code> on this repository or <code>org:manage</code> to change rules.</div>".to_string()
+        let banner = if can_manage {
+            String::new()
+        } else {
+            "<div class=\"flash settings-banner\" role=\"status\">Read-only: you need <code>rule:manage</code> on this repository or <code>org:manage</code> to change rules.</div>".to_string()
+        };
+        (
+            banner,
+            format!(
+                "Rules are stored in <code>{}</code> in the organisation <code>_config</code> repository and enforced by the pre-receive hook.",
+                escape(&config_files::rule_file_path(&repo.name)),
+            ),
+        )
     };
     let error_html = error
         .as_ref()
@@ -4057,14 +4084,9 @@ async fn render_rules_page(
     let body = format!(
         "{}<div class=\"config-settings rules-page\">\
          {}<h1>Rules</h1>\
-         <p class=\"field-hint\">Rules are stored in <code>{}</code> in the organisation <code>_config</code> repository and enforced by the pre-receive hook.</p>\
+         <p class=\"field-hint\">{}</p>\
          {}{}{}</div>",
-        header,
-        banner,
-        escape(&config_files::rule_file_path(&repo.name)),
-        error_html,
-        list_html,
-        create_html
+        header, banner, description, error_html, list_html, create_html
     );
     let status = error
         .as_ref()

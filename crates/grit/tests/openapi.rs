@@ -137,6 +137,27 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
         "org path parameter missing"
     );
 
+    let rules_schema = &doc["components"]["schemas"]["RulesDocView"];
+    ensure!(
+        rules_schema["properties"]["config_from"].is_object(),
+        "RulesDocView config_from field missing"
+    );
+    ensure!(
+        !rules_schema["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|field| field == "config_from")),
+        "RulesDocView config_from must be optional"
+    );
+    let rules_get_description =
+        doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/rules"]["get"]["description"]
+            .as_str()
+            .unwrap_or("");
+    ensure!(
+        rules_get_description.contains("config_from")
+            && rules_get_description.contains("can_manage"),
+        "getRepoRules description should mention inherited config_from rules: {rules_get_description}"
+    );
+
     let schemas = doc["components"]["schemas"]
         .as_object()
         .ok_or_else(|| anyhow!("components.schemas missing"))?;
