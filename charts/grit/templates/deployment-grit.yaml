@@ -62,7 +62,7 @@ spec:
             - name: GRIT_DATABASE
               value: {{ .Values.grit.databasePath | quote }}
             - name: GRIT_ASSET_MAX_BYTES
-              value: {{ .Values.grit.releaseAssetMaxBytes | quote }}
+              value: {{ .Values.grit.releaseAssetMaxBytes | int64 | quote }}
             - name: GRIT_PUBLIC_URL
               value: {{ required "grit.publicUrl is required" .Values.grit.publicUrl | quote }}
             - name: GRIT_HOOK_ENDPOINT_URL
