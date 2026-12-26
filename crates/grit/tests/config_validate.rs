@@ -579,6 +579,7 @@ block_force_push = true
             vec![FileChange::Put {
                 path: "rules/_config.toml".to_string(),
                 content: invalid_rules.as_bytes().to_vec(),
+                mode: FileMode::Regular,
             }],
         )
         .await?;

@@ -19,8 +19,8 @@ use crate::server::{
     AppState, CreateRepoOptions, CreateRepoTemplate, RevisionTarget, SESSION_COOKIE,
     TemplateConfigMode, authenticate_html, authorize_read, authorize_rules_manage,
     authorize_rules_read, config_settings_editable, config_write_allowed, create_repo_for_org,
-    evaluate_access, identity_manages_any_org, load_repo_rules_doc, map_access_error, policy_allows,
-    repo_creatable_orgs, require_any_org_manage, require_config_settings_manage,
+    evaluate_access, identity_manages_any_org, load_repo_rules_doc, map_access_error,
+    policy_allows, repo_creatable_orgs, require_any_org_manage, require_config_settings_manage,
     require_mutations_enabled, resolve_revision, save_repo_rules, verify_identity,
     visible_release_by_tag, visible_release_count, visible_releases_for,
 };
