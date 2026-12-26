@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -13,7 +15,8 @@ use crate::config_files::{
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::gitops::GitOpsError;
 use crate::model::{
-    Action, Identity, LanguageStat, OrgRecord, ReleaseRecord, RepoRecord, VisibilityPreset,
+    Action, Identity, LanguageStat, OrgRecord, ReleaseRecord, RepoRecord, SubjectRef,
+    VisibilityPreset,
 };
 use crate::releases::format_bytes;
 use crate::rules::{CommitMetadataRule, RuleEnforcement, RuleSpec};
@@ -27,6 +30,7 @@ use crate::server::{
     resolve_revision, save_repo_rules, verify_identity, visible_release_by_tag,
     visible_release_count, visible_releases_for,
 };
+use crate::store::ProfileSummary;
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
 static UI_WASM: &[u8] = include_bytes!("../assets/app_bg.wasm");
@@ -3010,10 +3014,15 @@ pub async fn create_org_form(
 }
 
 #[derive(Clone, Default)]
-struct BindingRowValues {
-    subject: String,
+struct BindingActionValues {
     action: String,
     ref_pattern: String,
+}
+
+#[derive(Clone, Default)]
+struct BindingGroupValues {
+    subject: String,
+    actions: Vec<BindingActionValues>,
 }
 
 #[derive(Clone)]
@@ -3023,7 +3032,7 @@ enum SettingsFormValues {
         visibility: String,
         default_branch: String,
         immutable_releases: bool,
-        bindings: Vec<BindingRowValues>,
+        bindings: Vec<BindingGroupValues>,
         base_commit: String,
     },
     Root {
@@ -3035,6 +3044,38 @@ enum SettingsFormValues {
         hide_unauthorized_pages: bool,
         base_commit: String,
     },
+}
+
+fn push_binding_action(
+    groups: &mut Vec<BindingGroupValues>,
+    subject: String,
+    action: String,
+    ref_pattern: String,
+) {
+    let group_index = match groups.iter().position(|group| group.subject == subject) {
+        Some(index) => index,
+        None => {
+            groups.push(BindingGroupValues {
+                subject,
+                actions: Vec::new(),
+            });
+            groups.len() - 1
+        }
+    };
+    groups[group_index].actions.push(BindingActionValues {
+        action,
+        ref_pattern,
+    });
+}
+
+fn group_binding_rows(
+    bindings: impl IntoIterator<Item = (String, String, String)>,
+) -> Vec<BindingGroupValues> {
+    let mut groups = Vec::new();
+    for (subject, action, ref_pattern) in bindings {
+        push_binding_action(&mut groups, subject, action, ref_pattern);
+    }
+    groups
 }
 
 async fn load_settings_values(
@@ -3070,15 +3111,13 @@ async fn load_settings_values(
                 .get(DEFAULTS_FILE)
                 .ok_or_else(|| format!("{DEFAULTS_FILE} is required"))?,
         )?;
-        let bindings = org_file
-            .bindings
-            .into_iter()
-            .map(|binding| BindingRowValues {
-                subject: binding.subject,
-                action: binding.action,
-                ref_pattern: binding.ref_pattern.unwrap_or_default(),
-            })
-            .collect();
+        let bindings = group_binding_rows(org_file.bindings.into_iter().map(|binding| {
+            (
+                binding.subject,
+                binding.action,
+                binding.ref_pattern.unwrap_or_default(),
+            )
+        }));
         let default_branch = defaults
             .repo
             .default_branch
@@ -3099,6 +3138,26 @@ async fn load_settings_values(
             base_commit: head,
         })
     }
+}
+
+fn binding_profile_summaries(
+    state: &AppState,
+    bindings: &[BindingGroupValues],
+) -> BTreeMap<String, ProfileSummary> {
+    let mut profiles = BTreeMap::new();
+    for group in bindings {
+        let subject = group.subject.trim();
+        if subject.is_empty() || profiles.contains_key(subject) {
+            continue;
+        }
+        let Ok(SubjectRef::User(id)) = SubjectRef::from_str(subject) else {
+            continue;
+        };
+        if let Ok(Some(profile)) = state.store.find_profile_summary_by_subject(&id) {
+            profiles.insert(subject.to_string(), profile);
+        }
+    }
+    profiles
 }
 
 async fn render_config_settings_page(
@@ -3159,6 +3218,10 @@ async fn render_config_settings_page(
             )
         })
         .unwrap_or_default();
+    let binding_profiles = match &values {
+        SettingsFormValues::Org { bindings, .. } => binding_profile_summaries(state, bindings),
+        SettingsFormValues::Root { .. } => BTreeMap::new(),
+    };
     let form_html = match &values {
         SettingsFormValues::Org {
             description,
@@ -3174,6 +3237,7 @@ async fn render_config_settings_page(
             default_branch,
             *immutable_releases,
             bindings,
+            &binding_profiles,
             base_commit,
             can_edit,
         ),
@@ -3225,33 +3289,177 @@ async fn render_config_settings_page(
     )
 }
 
-fn binding_row_html(row: &BindingRowValues, disabled: &str) -> String {
-    let mut action_options = String::new();
-    for action in Action::ALL {
-        let selected = if row.action == action.as_str() {
-            " selected"
-        } else {
-            ""
+fn binding_action_human_label(action: &str) -> String {
+    Action::from_str(action.trim())
+        .map(|action| action.human_label().to_string())
+        .unwrap_or_else(|_| action.to_string())
+}
+
+fn binding_action_options_html() -> String {
+    Action::ALL
+        .into_iter()
+        .map(|action| {
+            format!(
+                r#"<option value="{value}" data-human-label="{human}" data-ref-scoped="{ref_scoped}">{value}</option>"#,
+                value = action.as_str(),
+                human = escape(action.human_label()),
+                ref_scoped = if action.is_ref_scoped() { "true" } else { "false" },
+            )
+        })
+        .collect()
+}
+
+struct BindingSubjectDisplay {
+    primary: String,
+    secondary: String,
+    avatar_html: String,
+}
+
+fn binding_subject_display(
+    subject: &str,
+    profile: Option<&ProfileSummary>,
+) -> BindingSubjectDisplay {
+    let raw = subject.trim();
+    let profile = match SubjectRef::from_str(raw) {
+        Ok(SubjectRef::User(_)) => profile,
+        _ => None,
+    };
+    let email = profile
+        .and_then(|profile| profile.email.as_deref())
+        .map(str::trim)
+        .filter(|email| !email.is_empty());
+    let display_name = profile
+        .and_then(|profile| profile.display_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let (primary, secondary) = if let Some(email) = email {
+        let secondary = match display_name {
+            Some(name) => format!("{name} · {raw}"),
+            None => raw.to_string(),
         };
-        action_options.push_str(&format!(
-            "<option value=\"{}\"{}>{}</option>",
-            action.as_str(),
-            selected,
-            action.as_str()
+        (email.to_string(), secondary)
+    } else {
+        (raw.to_string(), display_name.unwrap_or("").to_string())
+    };
+    let avatar_html = match profile
+        .and_then(|profile| profile.avatar_key.as_deref())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => format!(
+            r#"<img class="gh-avatar gh-avatar-sm gh-avatar-img" src="/ui/avatar/{}" alt="">"#,
+            escape_url(key)
+        ),
+        None => avatar_name_html(&primary, "gh-avatar-sm"),
+    };
+    BindingSubjectDisplay {
+        primary,
+        secondary,
+        avatar_html,
+    }
+}
+
+fn binding_group_html(
+    index: &str,
+    group: &BindingGroupValues,
+    profiles: &BTreeMap<String, ProfileSummary>,
+    disabled: &str,
+) -> String {
+    let remove_icon = icon("xmark");
+    let subject_raw = group.subject.as_str();
+    let subject_trimmed = subject_raw.trim();
+    let (header, add_label) = if subject_trimmed.is_empty() {
+        let header = format!(
+            r#"<div class="binding-group-header">
+<input class="form-control binding-subject-input" type="text" name="binding_group.{index}.subject" value="{subject}" placeholder="user:alice, group:devs, authenticated…" aria-label="Subject"{disabled}>
+<button type="button" class="btn btn-sm binding-remove" data-remove-group aria-label="Remove subject"{disabled}>{remove_icon}</button>
+</div>"#,
+            index = escape(index),
+            subject = escape(subject_raw),
+            remove_icon = remove_icon,
+        );
+        (header, "subject".to_string())
+    } else {
+        let display = binding_subject_display(subject_raw, profiles.get(subject_trimmed));
+        let secondary = if display.secondary.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<span class="binding-identity-secondary">{}</span>"#,
+                escape(&display.secondary)
+            )
+        };
+        let header = format!(
+            r#"<div class="binding-group-header">
+{avatar}
+<div class="binding-identity">
+<span class="binding-identity-primary">{primary}</span>
+{secondary}</div>
+<input type="hidden" name="binding_group.{index}.subject" value="{subject}">
+<button type="button" class="btn btn-sm binding-remove" data-remove-group aria-label="Remove subject {primary_attr}"{disabled}>{remove_icon}</button>
+</div>"#,
+            avatar = display.avatar_html,
+            primary = escape(&display.primary),
+            primary_attr = escape(&display.primary),
+            secondary = secondary,
+            index = escape(index),
+            subject = escape(subject_raw),
+            disabled = disabled,
+            remove_icon = remove_icon,
+        );
+        (header, display.primary)
+    };
+    let mut pills = String::new();
+    for action in &group.actions {
+        let action_raw = action.action.as_str();
+        let parsed_action = Action::from_str(action_raw.trim()).ok();
+        let ref_scoped = parsed_action.is_some_and(|action| action.is_ref_scoped());
+        let human_label = binding_action_human_label(action_raw);
+        let ref_input = if ref_scoped {
+            format!(
+                r#"<input class="form-control binding-ref-input" type="text" name="binding_group.{index}.ref.{action}" value="{ref_pattern}" placeholder="any ref (optional)" aria-label="Ref pattern for {action}"{disabled}>"#,
+                index = escape(index),
+                action = escape(action_raw),
+                ref_pattern = escape(&action.ref_pattern),
+                disabled = disabled,
+            )
+        } else {
+            String::new()
+        };
+        pills.push_str(&format!(
+            r#"<div class="binding-pill" data-binding-pill data-action="{action}" data-ref-scoped="{ref_scoped}">
+<input type="hidden" name="binding_group.{index}.action.{action}" value="1">
+<span class="binding-pill-label">
+<span class="action-technical">{action}</span>
+<span class="action-human">{human_label}</span>
+</span>
+{ref_input}<button type="button" class="binding-pill-remove" data-remove-pill aria-label="Remove {action}"{disabled}>{remove_icon}</button>
+</div>"#,
+            index = escape(index),
+            action = escape(action_raw),
+            ref_scoped = if ref_scoped { "true" } else { "false" },
+            human_label = escape(&human_label),
+            ref_input = ref_input,
+            disabled = disabled,
+            remove_icon = remove_icon,
         ));
     }
+    let action_options = binding_action_options_html();
     format!(
-        r#"<div class="binding-row" data-binding-row>
-<input class="form-control" type="text" name="binding_subject" value="{subject}" placeholder="user:alice" aria-label="Binding subject"{disabled}>
-<select class="form-control" name="binding_action" aria-label="Binding action"{disabled}>{action_options}</select>
-<input class="form-control" type="text" name="binding_ref_pattern" value="{ref_pattern}" placeholder="refs/heads/* (optional)" aria-label="Ref pattern"{disabled}>
-<button type="button" class="btn btn-sm binding-remove" data-remove-binding aria-label="Remove binding"{disabled}>{remove_icon}</button>
+        r#"<div class="binding-group" data-binding-group data-binding-index="{index}">
+{header}
+<div class="binding-pills" data-binding-pills>{pills}</div>
+<div class="binding-pill-add">
+<select class="form-control binding-add-action" data-add-action aria-label="Add action for {add_label}"{disabled}>
+<option value="">Add action…</option>{action_options}</select>
+</div>
 </div>"#,
-        subject = escape(&row.subject),
+        index = escape(index),
+        header = header,
+        pills = pills,
+        add_label = escape(&add_label),
         action_options = action_options,
-        ref_pattern = escape(&row.ref_pattern),
         disabled = disabled,
-        remove_icon = icon("xmark"),
     )
 }
 
@@ -3262,22 +3470,26 @@ fn render_org_settings_form(
     visibility: &str,
     default_branch: &str,
     immutable_releases: bool,
-    bindings: &[BindingRowValues],
+    bindings: &[BindingGroupValues],
+    profiles: &BTreeMap<String, ProfileSummary>,
     base_commit: &str,
     can_edit: bool,
 ) -> String {
     let disabled = if can_edit { "" } else { " disabled" };
     let immutable_releases_checked = if immutable_releases { " checked" } else { "" };
-    let mut binding_rows = String::new();
-    for row in bindings {
-        binding_rows.push_str(&binding_row_html(row, disabled));
+    let mut binding_groups = String::new();
+    for (index, group) in bindings.iter().enumerate() {
+        binding_groups.push_str(&binding_group_html(
+            &index.to_string(),
+            group,
+            profiles,
+            disabled,
+        ));
     }
-    let template_row = binding_row_html(
-        &BindingRowValues {
-            subject: String::new(),
-            action: Action::OrgRead.as_str().to_string(),
-            ref_pattern: String::new(),
-        },
+    let template_group = binding_group_html(
+        "__INDEX__",
+        &BindingGroupValues::default(),
+        &BTreeMap::new(),
         "",
     );
     let action = format!("/r/{}/{}?view=settings", escape_url(&org.name), CONFIG_REPO);
@@ -3309,14 +3521,13 @@ fn render_org_settings_form(
 <span class="field-hint">When enabled, published releases and their tags become immutable; drafts remain mutable.</span>
 </div>
 </section>
-<section class="creation-card settings-card">
+<section class="creation-card settings-card" data-binding-section>
 <h2>Organisation RBAC bindings</h2>
-<p class="field-hint">Bindings apply to the whole organisation. Ref patterns are only valid for ref-scoped actions.</p>
-<div class="binding-rows" data-binding-rows>{binding_rows}</div>
-<template data-binding-row-template>{template_row}</template>
-<div class="binding-actions">
-<button type="button" class="btn btn-sm" data-add-binding{disabled}>{add_icon} Add binding</button>
-</div>
+<p class="field-hint">Bindings apply to the whole organisation. Subjects group their actions; ref patterns only narrow ref-scoped actions, and leaving a ref pattern empty allows all refs.</p>
+<label class="checkbox-field binding-human-toggle" for="binding-human-readable"><input type="checkbox" id="binding-human-readable" data-binding-human-toggle><span>Show human-readable actions</span></label>
+<div class="binding-groups" data-binding-groups>{binding_groups}</div>
+<template data-new-subject-template>{template_group}</template>
+<div class="binding-actions"><button type="button" class="btn btn-sm" data-add-group{disabled}>{add_icon} Add subject</button></div>
 </section>
 <div class="form-actions"><button type="submit" class="btn btn-primary"{disabled}>Save settings</button></div>
 </form>"#,
@@ -3328,8 +3539,8 @@ fn render_org_settings_form(
         visibility_descriptions = visibility_descriptions_html(),
         default_branch = escape(default_branch),
         immutable_releases_checked = immutable_releases_checked,
-        binding_rows = binding_rows,
-        template_row = template_row,
+        binding_groups = binding_groups,
+        template_group = template_group,
         add_icon = icon("plus"),
     )
 }
@@ -3389,6 +3600,84 @@ fn render_root_settings_form(
         hide_underscore_checked = checked(hide_underscore_repos),
         hide_unauthorized_checked = checked(hide_unauthorized_pages),
     )
+}
+
+#[derive(Default)]
+struct NewBindingGroupBuilder {
+    subject: Option<String>,
+    actions: Vec<String>,
+    ref_patterns: BTreeMap<String, String>,
+}
+
+fn parse_new_binding_groups(pairs: &[(String, String)]) -> Vec<BindingGroupValues> {
+    let mut builders: BTreeMap<usize, NewBindingGroupBuilder> = BTreeMap::new();
+    for (key, value) in pairs {
+        let Some(rest) = key.strip_prefix("binding_group.") else {
+            continue;
+        };
+        let Some((index_text, field)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(index) = index_text.parse::<usize>() else {
+            continue;
+        };
+        if field == "subject" {
+            builders.entry(index).or_default().subject = Some(value.clone());
+        } else if let Some(action) = field.strip_prefix("action.") {
+            let builder = builders.entry(index).or_default();
+            if !builder.actions.iter().any(|existing| existing == action) {
+                builder.actions.push(action.to_string());
+            }
+        } else if let Some(action) = field.strip_prefix("ref.") {
+            builders
+                .entry(index)
+                .or_default()
+                .ref_patterns
+                .insert(action.to_string(), value.clone());
+        }
+    }
+    builders
+        .into_values()
+        .map(|builder| {
+            let NewBindingGroupBuilder {
+                subject,
+                actions,
+                ref_patterns,
+            } = builder;
+            let actions = actions
+                .into_iter()
+                .map(|action| {
+                    let ref_pattern = ref_patterns.get(&action).cloned().unwrap_or_default();
+                    BindingActionValues {
+                        action,
+                        ref_pattern,
+                    }
+                })
+                .collect();
+            BindingGroupValues {
+                subject: subject.unwrap_or_default(),
+                actions,
+            }
+        })
+        .collect()
+}
+
+fn parse_legacy_binding_groups(pairs: &[(String, String)]) -> Vec<BindingGroupValues> {
+    let subjects = form_values_alias(pairs, &["binding_subject", "subject"]);
+    let actions = form_values_alias(pairs, &["binding_action", "action"]);
+    let patterns = form_values_alias(pairs, &["binding_ref_pattern", "ref_pattern"]);
+    let count = subjects.len().max(actions.len()).max(patterns.len());
+    let mut groups = Vec::new();
+    for index in 0..count {
+        let subject = subjects.get(index).cloned().unwrap_or_default();
+        let action = actions.get(index).cloned().unwrap_or_default();
+        let ref_pattern = patterns.get(index).cloned().unwrap_or_default();
+        if subject.trim().is_empty() && ref_pattern.trim().is_empty() {
+            continue;
+        }
+        push_binding_action(&mut groups, subject.trim().to_string(), action, ref_pattern);
+    }
+    groups
 }
 
 pub async fn repo_settings_post(
@@ -3515,43 +3804,48 @@ pub async fn repo_settings_post(
         };
     }
 
-    let bindings_subjects = form_values_alias(&pairs, &["binding_subject", "subject"]);
-    let bindings_actions = form_values_alias(&pairs, &["binding_action", "action"]);
-    let bindings_patterns = form_values_alias(&pairs, &["binding_ref_pattern", "ref_pattern"]);
-    let binding_count = bindings_subjects
-        .len()
-        .max(bindings_actions.len())
-        .max(bindings_patterns.len());
-    let mut binding_rows = Vec::with_capacity(binding_count);
-    for index in 0..binding_count {
-        binding_rows.push(BindingRowValues {
-            subject: bindings_subjects.get(index).cloned().unwrap_or_default(),
-            action: bindings_actions.get(index).cloned().unwrap_or_default(),
-            ref_pattern: bindings_patterns.get(index).cloned().unwrap_or_default(),
-        });
-    }
-    if binding_rows.is_empty() && form_value(&pairs, "bindings_present").is_none() {
+    let has_new_binding_fields = pairs
+        .iter()
+        .any(|(key, _)| key.starts_with("binding_group."));
+    let has_legacy_binding_fields = pairs.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "binding_subject"
+                | "subject"
+                | "binding_action"
+                | "action"
+                | "binding_ref_pattern"
+                | "ref_pattern"
+        )
+    });
+    let binding_groups = if has_new_binding_fields {
+        parse_new_binding_groups(&pairs)
+    } else if has_legacy_binding_fields {
+        parse_legacy_binding_groups(&pairs)
+    } else if form_value(&pairs, "bindings_present").is_none() {
         match state.gitops.load_files(&repo).await {
             Ok((_, files)) => {
                 if let Some(text) = files.get(ORG_FILE)
                     && let Ok(current) = config_files::parse_org_file(text)
                 {
-                    binding_rows = current
-                        .bindings
-                        .into_iter()
-                        .map(|binding| BindingRowValues {
-                            subject: binding.subject,
-                            action: binding.action,
-                            ref_pattern: binding.ref_pattern.unwrap_or_default(),
-                        })
-                        .collect();
+                    group_binding_rows(current.bindings.into_iter().map(|binding| {
+                        (
+                            binding.subject,
+                            binding.action,
+                            binding.ref_pattern.unwrap_or_default(),
+                        )
+                    }))
+                } else {
+                    Vec::new()
                 }
             }
             Err(error) => {
                 return internal_page_response(&state, &identity, &error.to_string());
             }
         }
-    }
+    } else {
+        Vec::new()
+    };
     let values = SettingsFormValues::Org {
         description: form_value_alias(&pairs, &["description", "org_description"])
             .unwrap_or_default(),
@@ -3578,10 +3872,10 @@ pub async fn repo_settings_post(
             &pairs,
             &["immutable_releases", "repo_immutable_releases"],
         ),
-        bindings: binding_rows,
+        bindings: binding_groups,
         base_commit: base_commit.clone(),
     };
-    let (description, visibility_value, default_branch, immutable_releases, binding_rows) =
+    let (description, visibility_value, default_branch, immutable_releases, binding_groups) =
         match &values {
             SettingsFormValues::Org {
                 description,
@@ -3625,34 +3919,59 @@ pub async fn repo_settings_post(
         .await;
     }
     let mut specs = Vec::new();
-    for row in &binding_rows {
-        let subject = row.subject.trim();
-        let action = row.action.trim();
-        let ref_pattern = row.ref_pattern.trim();
-        if subject.is_empty() && ref_pattern.is_empty() {
+    for group in &binding_groups {
+        let subject = group.subject.trim();
+        let actions: Vec<&BindingActionValues> = group
+            .actions
+            .iter()
+            .filter(|entry| !entry.action.trim().is_empty())
+            .collect();
+        if subject.is_empty() && actions.is_empty() {
             continue;
         }
-        let spec = BindingSpec {
-            subject: subject.to_string(),
-            action: action.to_string(),
-            ref_pattern: if ref_pattern.is_empty() {
-                None
-            } else {
-                Some(ref_pattern.to_string())
-            },
-        };
-        if let Err(message) = spec.validate() {
+        if !subject.is_empty() && actions.is_empty() {
             return render_config_settings_page(
                 &state,
                 &identity,
                 &org,
                 &repo,
                 Some(values),
-                Some((StatusCode::BAD_REQUEST, message)),
+                Some((
+                    StatusCode::BAD_REQUEST,
+                    format!("subject `{subject}` needs at least one action"),
+                )),
             )
             .await;
         }
-        specs.push(spec);
+        for entry in actions {
+            let action = entry.action.trim();
+            let parsed_action = Action::from_str(action).ok();
+            let ref_pattern = entry.ref_pattern.trim();
+            let ref_pattern = if parsed_action.is_some_and(|action| action.is_ref_scoped())
+                && !ref_pattern.is_empty()
+            {
+                Some(ref_pattern.to_string())
+            } else {
+                None
+            };
+            let spec = BindingSpec {
+                subject: subject.to_string(),
+                action: action.to_string(),
+                ref_pattern,
+            };
+            if let Err(message) = spec.validate() {
+                return render_config_settings_page(
+                    &state,
+                    &identity,
+                    &org,
+                    &repo,
+                    Some(values),
+                    Some((StatusCode::BAD_REQUEST, message)),
+                )
+                .await;
+            }
+            specs.push(spec);
+        }
     }
     match state
         .gitops

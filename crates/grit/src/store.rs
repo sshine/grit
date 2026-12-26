@@ -28,6 +28,14 @@ pub struct Store {
     connection: Mutex<Connection>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileSummary {
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub preferred_username: Option<String>,
+    pub avatar_key: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProfileRecord {
     pub display_name: Option<String>,
@@ -279,6 +287,33 @@ impl Store {
                         avatar_content_type: row.get(5)?,
                         avatar_key: row.get(6)?,
                         fetched_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Look up the newest cached OIDC profile metadata for a subject, across
+    /// issuers, for display in bindings and other app-wide subject lists.
+    pub fn find_profile_summary_by_subject(
+        &self,
+        subject: &str,
+    ) -> Result<Option<ProfileSummary>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT display_name, email, preferred_username, avatar_key
+                 FROM oidc_profiles
+                 WHERE subject = ?1
+                 ORDER BY fetched_at DESC LIMIT 1",
+                params![subject],
+                |row| {
+                    Ok(ProfileSummary {
+                        display_name: normalize_profile_text(row.get(0)?),
+                        email: normalize_profile_text(row.get(1)?),
+                        preferred_username: normalize_profile_text(row.get(2)?),
+                        avatar_key: normalize_profile_text(row.get(3)?),
                     })
                 },
             )
@@ -1354,6 +1389,12 @@ impl Store {
     }
 }
 
+fn normalize_profile_text(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
 fn apply_preset_bindings(
     transaction: &rusqlite::Transaction<'_>,
     org_id: i64,
@@ -1580,6 +1621,94 @@ pub struct BootstrapBinding {
 mod tests {
     use super::*;
     use crate::model::VisibilityPreset;
+
+    fn profile(fetched_at: i64, email: Option<&str>) -> ProfileRecord {
+        ProfileRecord {
+            display_name: Some("Ada Lovelace".to_string()),
+            email: email.map(str::to_string),
+            preferred_username: Some("ada".to_string()),
+            picture_url: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+            avatar_key: Some("avatar-key".to_string()),
+            fetched_at,
+        }
+    }
+
+    #[test]
+    fn finds_cached_profile_summary_by_subject() {
+        let store = Store::open_in_memory().expect("store");
+        store
+            .upsert_profile(
+                "https://idp.example",
+                "398483154014308154",
+                &profile(100, Some("ada@example.com")),
+            )
+            .expect("seed profile");
+        let summary = store
+            .find_profile_summary_by_subject("398483154014308154")
+            .expect("find summary")
+            .expect("summary exists");
+        assert_eq!(
+            summary,
+            ProfileSummary {
+                display_name: Some("Ada Lovelace".to_string()),
+                email: Some("ada@example.com".to_string()),
+                preferred_username: Some("ada".to_string()),
+                avatar_key: Some("avatar-key".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn profile_summary_returns_none_for_unknown_subject() {
+        let store = Store::open_in_memory().expect("store");
+        assert_eq!(
+            store
+                .find_profile_summary_by_subject("unknown")
+                .expect("find summary"),
+            None
+        );
+    }
+
+    #[test]
+    fn profile_summary_normalizes_blank_email_to_none() {
+        let store = Store::open_in_memory().expect("store");
+        store
+            .upsert_profile(
+                "https://idp.example",
+                "398483154014308154",
+                &profile(100, Some("   ")),
+            )
+            .expect("seed profile");
+        let summary = store
+            .find_profile_summary_by_subject("398483154014308154")
+            .expect("find summary")
+            .expect("summary exists");
+        assert_eq!(summary.email, None);
+        assert_eq!(summary.display_name.as_deref(), Some("Ada Lovelace"));
+    }
+
+    #[test]
+    fn profile_summary_picks_most_recently_fetched_row_across_issuers() {
+        let store = Store::open_in_memory().expect("store");
+        let mut older = profile(100, Some("older@example.com"));
+        older.display_name = Some("Older Name".to_string());
+        store
+            .upsert_profile("https://old.example", "398483154014308154", &older)
+            .expect("seed older profile");
+        let mut newer = profile(200, Some("newer@example.com"));
+        newer.display_name = Some("Newer Name".to_string());
+        store
+            .upsert_profile("https://new.example", "398483154014308154", &newer)
+            .expect("seed newer profile");
+        let summary = store
+            .find_profile_summary_by_subject("398483154014308154")
+            .expect("find summary")
+            .expect("summary exists");
+        assert_eq!(summary.display_name.as_deref(), Some("Newer Name"));
+        assert_eq!(summary.email.as_deref(), Some("newer@example.com"));
+    }
 
     #[test]
     fn migrates_repo_immutable_releases_column_and_updates_record() {

@@ -2176,8 +2176,16 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     assert!(settings_html.contains("Default repository visibility"));
     assert!(settings_html.contains("Default repository branch"));
     assert!(settings_html.contains("value=\"user:alice\""));
-    assert!(settings_html.contains("name=\"binding_action\""));
-    assert!(settings_html.contains("data-add-binding"));
+    assert!(settings_html.contains("data-binding-section"));
+    assert!(settings_html.contains("data-binding-group"));
+    assert!(settings_html.contains("name=\"binding_group.0.subject\""));
+    assert!(settings_html.contains("name=\"binding_group.0.action."));
+    assert!(settings_html.contains("data-add-group"));
+    assert!(settings_html.contains("data-new-subject-template"));
+    assert!(settings_html.contains("Show human-readable actions"));
+    assert!(settings_html.contains("binding-human-toggle"));
+    assert!(settings_html.contains("class=\"action-human\""));
+    assert!(settings_html.contains("Can view the organisation and its repositories"));
 
     let read_only = get(
         &harness.router,
@@ -2190,6 +2198,9 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     assert_eq!(read_only_html.matches("settings-banner").count(), 1);
     assert!(read_only_html.contains("Read-only"));
     assert!(read_only_html.contains("disabled"));
+    assert!(read_only_html.contains(
+        "<input type=\"checkbox\" id=\"binding-human-readable\" data-binding-human-toggle>"
+    ));
 
     let (head, before_files) = harness.state.gitops.load_files(&config_repo).await?;
     let head = head.ok_or_else(|| anyhow!("config head missing"))?;
@@ -2358,6 +2369,268 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
         harness.backend.commits(&config_repo.storage_key).len(),
         commit_count
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()> {
+    let (harness, org) = seeded_harness().await?;
+    let initial_page = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(initial_page.status, StatusCode::OK);
+    let initial_html = initial_page.text();
+    assert!(initial_html.contains("data-binding-group"));
+    assert!(initial_html.contains("name=\"binding_group.0.subject\""));
+    assert!(initial_html.contains("data-add-group"));
+    assert!(initial_html.contains("Show human-readable actions"));
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let (head, _) = harness.state.gitops.load_files(&config_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("config head missing"))?;
+    let commits_before = harness.backend.commits(&config_repo.storage_key).len();
+
+    let body = form_body(&[
+        ("base_commit", &head),
+        ("bindings_present", "1"),
+        ("description", "Acme grouped"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+        // Deliberately out of field order to exercise robust parsing.
+        ("binding_group.1.ref.contents:write", "refs/heads/feature/*"),
+        ("binding_group.1.action.contents:write", "1"),
+        ("binding_group.1.subject", "group:devs"),
+        ("binding_group.0.action.org:manage", "1"),
+        ("binding_group.0.subject", "user:alice"),
+        ("binding_group.0.action.org:read", "1"),
+        ("binding_group.0.action.org:manage", "1"),
+        ("binding_group.0.ref.org:read", "refs/heads/ignored"),
+    ]);
+    let saved = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &body,
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND, "{}", saved.text());
+    assert_eq!(
+        saved.header("location"),
+        Some("/r/acme/_config?view=settings")
+    );
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_before + 1
+    );
+    let files = harness.backend.latest_files(&config_repo.storage_key);
+    let resolved = config_files::validate_org_files(
+        &files
+            .iter()
+            .map(|(path, content)| Ok((path.clone(), String::from_utf8(content.clone())?)))
+            .collect::<Result<BTreeMap<_, _>>>()?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(resolved.description, "Acme grouped");
+    assert_eq!(resolved.org_bindings.len(), 3);
+    assert!(resolved.org_bindings.iter().any(|binding| {
+        binding.subject == "user:alice"
+            && binding.action == Action::OrgRead
+            && binding.ref_pattern.is_none()
+    }));
+    assert!(resolved.org_bindings.iter().any(|binding| {
+        binding.subject == "user:alice"
+            && binding.action == Action::OrgManage
+            && binding.ref_pattern.is_none()
+    }));
+    assert!(resolved.org_bindings.iter().any(|binding| {
+        binding.subject == "group:devs"
+            && binding.action == Action::ContentsWrite
+            && binding.ref_pattern.as_deref() == Some("refs/heads/feature/*")
+    }));
+    let org_bindings = harness.store.list_bindings_for_org(org.id)?;
+    assert!(org_bindings.iter().any(|binding| {
+        binding.subject == "user:alice"
+            && binding.action == "org:read"
+            && binding.ref_pattern.is_none()
+    }));
+    assert!(org_bindings.iter().any(|binding| {
+        binding.subject == "group:devs"
+            && binding.action == "contents:write"
+            && binding.ref_pattern.as_deref() == Some("refs/heads/feature/*")
+    }));
+    assert!(
+        !org_bindings
+            .iter()
+            .any(|binding| binding.action == "org:manage" && binding.ref_pattern.is_some())
+    );
+
+    let rendered = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(rendered.status, StatusCode::OK);
+    let html = rendered.text();
+    assert!(
+        html.contains("<div class=\"binding-group\" data-binding-group data-binding-index=\"0\">")
+    );
+    assert!(html.contains("name=\"binding_group.0.subject\" value=\"user:alice\""));
+    assert!(html.contains("name=\"binding_group.0.action.org:read\""));
+    assert!(html.contains("data-action=\"org:read\" data-ref-scoped=\"false\""));
+    assert!(!html.contains("name=\"binding_group.0.ref.org:read\""));
+    assert!(html.contains("name=\"binding_group.1.subject\" value=\"group:devs\""));
+    assert!(html.contains("name=\"binding_group.1.action.contents:write\""));
+    assert!(html.contains("data-action=\"contents:write\" data-ref-scoped=\"true\""));
+    assert!(
+        html.contains("name=\"binding_group.1.ref.contents:write\" value=\"refs/heads/feature/*\"")
+    );
+    assert!(html.contains("aria-label=\"Add action for user:alice\""));
+    assert!(html.contains("aria-label=\"Add action for group:devs\""));
+    assert!(html.contains("Can view the organisation and its repositories"));
+    assert!(html.contains("Can push commits, branches and tags"));
+    assert!(html.contains("name=\"binding_group.__INDEX__.subject\""));
+    assert!(html.contains("data-binding-index=\"__INDEX__\""));
+
+    // A group with a subject but no action is rejected and re-rendered.
+    let (head, _) = harness.state.gitops.load_files(&config_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("config head missing"))?;
+    let commits_after_save = harness.backend.commits(&config_repo.storage_key).len();
+    let needs_action = form_body(&[
+        ("base_commit", &head),
+        ("bindings_present", "1"),
+        ("description", "Acme grouped"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+        ("binding_group.0.subject", "group:empty"),
+    ]);
+    let rejected = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &needs_action,
+    )
+    .await?;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert!(
+        rejected
+            .text()
+            .contains("subject `group:empty` needs at least one action")
+    );
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_after_save
+    );
+
+    // An empty binding form with bindings_present clears all bindings.
+    let clear = form_body(&[
+        ("base_commit", &head),
+        ("bindings_present", "1"),
+        ("description", "Acme cleared"),
+        ("visibility", "private"),
+        ("default_branch", "trunk"),
+    ]);
+    let cleared = post_form(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+        &clear,
+    )
+    .await?;
+    assert_eq!(cleared.status, StatusCode::FOUND, "{}", cleared.text());
+    assert_eq!(
+        harness.backend.commits(&config_repo.storage_key).len(),
+        commits_after_save + 1
+    );
+    let files = harness.backend.latest_files(&config_repo.storage_key);
+    let resolved = config_files::validate_org_files(
+        &files
+            .iter()
+            .map(|(path, content)| Ok((path.clone(), String::from_utf8(content.clone())?)))
+            .collect::<Result<BTreeMap<_, _>>>()?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(resolved.description, "Acme cleared");
+    assert!(resolved.org_bindings.is_empty());
+    assert!(harness.store.list_bindings_for_org(org.id)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn org_settings_bindings_show_cached_profile_metadata() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    let profile_subject = "398483154014308154";
+    harness.store.upsert_profile(
+        TEST_ISSUER,
+        profile_subject,
+        &ProfileRecord {
+            display_name: Some("Simon Example".to_string()),
+            email: Some("simon@example.test".to_string()),
+            preferred_username: Some("simon".to_string()),
+            picture_url: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+            avatar_key: Some("avatar-key-1".to_string()),
+            fetched_at: 1,
+        },
+    )?;
+    let fallback_subject = "398483154014308155";
+    harness.store.upsert_profile(
+        TEST_ISSUER,
+        fallback_subject,
+        &ProfileRecord {
+            display_name: Some("No Email".to_string()),
+            email: Some("   ".to_string()),
+            preferred_username: None,
+            picture_url: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+            avatar_key: None,
+            fetched_at: 1,
+        },
+    )?;
+
+    for subject in [
+        format!("user:{profile_subject}"),
+        format!("user:{fallback_subject}"),
+    ] {
+        let added = post_json(
+            &harness.router,
+            "/api/v1/orgs/acme/bindings",
+            Some("alice-owner"),
+            &json!({ "subject": subject, "action": "org:read" }),
+        )
+        .await?;
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.text());
+    }
+
+    let page = get(
+        &harness.router,
+        "/r/acme/_config?view=settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(
+        html.contains("<span class=\"binding-identity-primary\">simon@example.test</span>"),
+        "cached email should be the primary label"
+    );
+    assert!(
+        html.contains("Simon Example · user:398483154014308154"),
+        "full name and raw subject should render as secondary identity"
+    );
+    assert!(html.contains("src=\"/ui/avatar/avatar-key-1\""));
+    assert!(
+        html.contains("<span class=\"binding-identity-primary\">user:398483154014308155</span>"),
+        "missing email should fall back to the raw user subject"
+    );
+    assert!(html.contains("No Email"));
     Ok(())
 }
 
