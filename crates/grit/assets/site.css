@@ -2552,7 +2552,7 @@ textarea.form-control {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
 }
 
@@ -2572,7 +2572,7 @@ textarea.form-control {
 }
 
 .binding-identity-new {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
 }
 
@@ -2827,7 +2827,8 @@ textarea.form-control {
   }
 
   .binding-pill-label {
-    flex: 1 1 auto;
+    flex: 1 1 0;
+    min-width: 0;
   }
 
   .binding-pill-remove {
