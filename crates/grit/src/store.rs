@@ -265,6 +265,35 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn find_profile_by_email(&self, email: &str) -> Result<Option<ProfileRecord>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT display_name, email, preferred_username, picture_url,
+                        avatar_bytes, avatar_content_type, avatar_key, fetched_at
+                 FROM oidc_profiles
+                 WHERE lower(email) = lower(?1)
+                   AND display_name IS NOT NULL
+                   AND trim(display_name) != ''
+                 ORDER BY fetched_at DESC LIMIT 1",
+                params![email],
+                |row| {
+                    Ok(ProfileRecord {
+                        display_name: row.get(0)?,
+                        email: row.get(1)?,
+                        preferred_username: row.get(2)?,
+                        picture_url: row.get(3)?,
+                        avatar_bytes: row.get(4)?,
+                        avatar_content_type: row.get(5)?,
+                        avatar_key: row.get(6)?,
+                        fetched_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     pub fn upsert_profile(
         &self,
         issuer: &str,

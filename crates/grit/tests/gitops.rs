@@ -1087,6 +1087,76 @@ async fn config_push_hook_validates_and_applies_commits() -> Result<()> {
 }
 
 #[tokio::test]
+async fn root_config_force_push_is_allowed_for_an_org_manager() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+    let head = harness
+        .backend
+        .commits(&root_repo.storage_key)
+        .last()
+        .map(|commit| commit.id.clone())
+        .ok_or_else(|| anyhow!("root config commit missing"))?;
+    let files = harness.backend.latest_files(&root_repo.storage_key);
+    let config = std::str::from_utf8(
+        files
+            .get(ROOT_CONFIG_FILE)
+            .ok_or_else(|| anyhow!("root config.toml missing"))?,
+    )?;
+    let rewritten = config.replace(
+        "hide_underscore_repos = true",
+        "hide_underscore_repos = false",
+    );
+    let author = CommitIdentity {
+        name: "Simon Shine".to_string(),
+        email: "simon@simonshine.dk".to_string(),
+    };
+    let rewritten_commit = harness
+        .backend
+        .create_commit(
+            &root_repo.storage_key,
+            "refs/heads/main",
+            Some(ExpectedOld::Commit(head.clone())),
+            "Rewrite root configuration history",
+            &author,
+            vec![FileChange::Put {
+                path: ROOT_CONFIG_FILE.to_string(),
+                content: rewritten.into_bytes(),
+            }],
+        )
+        .await?;
+    let context = authorize_context(
+        &harness,
+        "/_root/_config",
+        Some("alice-owner"),
+        grit::proto::enroute::hook::v1alpha1::Access::Write,
+    )
+    .await?;
+    let response = pre_receive(
+        &harness,
+        &root_repo.storage_key,
+        context,
+        vec![ref_command(
+            "refs/heads/main",
+            Some(&head),
+            Some(&rewritten_commit.commit_id),
+            true,
+        )],
+    )
+    .await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        grit::proto::enroute::hook::v1alpha1::Judgement::Allow as i32,
+        "{}",
+        response.judgements[0].reason
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn helm_defaults_apply_and_mutations_gate_can_be_explicitly_enabled() -> Result<()> {
     let (harness, _org) = seeded_harness().await?;
     let defaults =
@@ -1184,6 +1254,50 @@ async fn helm_defaults_commit_uses_audit_deployer_headers() -> Result<()> {
         .last()
         .ok_or_else(|| anyhow!("root commit missing"))?;
     assert_eq!(last.author.name, "simon@simonshine.dk");
+    assert_eq!(last.author.email, "simon@simonshine.dk");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    harness.store.upsert_profile(
+        TEST_ISSUER,
+        "398483154014308154",
+        &ProfileRecord {
+            display_name: Some("Simon Shine".to_string()),
+            email: Some("simon@simonshine.dk".to_string()),
+            preferred_username: Some("simon@simonshine.dk".to_string()),
+            picture_url: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+            avatar_key: None,
+            fetched_at: now,
+        },
+    )?;
+    let restored =
+        b"[gitops]\nallow_mutations = false\n\n[display]\nhide_underscore_repos = true\n";
+    let mut headers =
+        harness
+            .signer
+            .sign_headers_for("POST", "grit.test", "/internal/defaults", restored)?;
+    headers.insert(header::HOST, "grit.test".parse()?);
+    headers.insert(header::CONTENT_TYPE, "application/toml".parse()?);
+    headers.insert("x-grit-deployer-name", "simon@simonshine.dk".parse()?);
+    headers.insert("x-grit-deployer-email", "simon@simonshine.dk".parse()?);
+    let (status, body) = raw_request(
+        &harness,
+        Method::POST,
+        "/internal/defaults",
+        headers,
+        restored.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let commits = harness.backend.commits(&root_repo.storage_key);
+    let last = commits
+        .last()
+        .ok_or_else(|| anyhow!("root commit missing"))?;
+    assert_eq!(last.author.name, "Simon Shine");
     assert_eq!(last.author.email, "simon@simonshine.dk");
     Ok(())
 }

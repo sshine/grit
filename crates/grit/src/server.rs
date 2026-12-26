@@ -684,7 +684,14 @@ fn evaluate_access_outcome(
     let Some(repo) = repo else {
         return Ok(normal);
     };
-    if repo.name != CONFIG_REPO || !matches!(action, Action::ContentsRead | Action::ContentsWrite) {
+    // Root `_config` has no bindings file of its own, so managers of any
+    // organisation may read, write, or force-replace it like the config API.
+    if repo.name != CONFIG_REPO
+        || !matches!(
+            action,
+            Action::ContentsRead | Action::ContentsWrite | Action::RefForce
+        )
+    {
         return Ok(normal);
     }
     if org.name == ROOT_ORG {
@@ -2255,14 +2262,17 @@ async fn apply_defaults_endpoint(
         Ok(text) => text,
         Err(_) => return (StatusCode::BAD_REQUEST, "defaults are not UTF-8").into_response(),
     };
-    let identity = defaults_commit_identity(&headers);
+    let identity = defaults_commit_identity(&state, &headers);
     match state.gitops.apply_defaults_file(text, &identity).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
 
-fn defaults_commit_identity(headers: &HeaderMap) -> crate::enroute::CommitIdentity {
+fn defaults_commit_identity(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> crate::enroute::CommitIdentity {
     let name = headers
         .get(crate::deployer::DEPLOYER_NAME_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -2274,10 +2284,21 @@ fn defaults_commit_identity(headers: &HeaderMap) -> crate::enroute::CommitIdenti
         .map(str::trim)
         .filter(|value| !value.is_empty());
     match (name, email) {
-        (Some(name), Some(email)) => crate::enroute::CommitIdentity {
-            name: name.to_string(),
-            email: email.to_string(),
-        },
+        (Some(name), Some(email)) => {
+            let resolved_name = state
+                .store
+                .find_profile_by_email(email)
+                .ok()
+                .flatten()
+                .and_then(|profile| profile.display_name)
+                .map(|display_name| display_name.trim().to_string())
+                .filter(|display_name| !display_name.is_empty())
+                .unwrap_or_else(|| name.to_string());
+            crate::enroute::CommitIdentity {
+                name: resolved_name,
+                email: email.to_string(),
+            }
+        }
         _ => crate::gitops::helm_identity(),
     }
 }

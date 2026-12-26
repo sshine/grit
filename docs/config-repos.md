@@ -177,9 +177,10 @@ management rights.
   queries Loki's `{job="kubernetes-audit"}` stream for the newest successful
   Deployment create/patch/update by a non-system user, strips the `oidc:`
   username prefix for the commit author/email, and sends the identity as signed
-  `x-grit-deployer-name` / `x-grit-deployer-email` request headers. If Loki is
-  unreachable or no event appears before the wait expires, the commit falls
-  back to `helm`.
+  `x-grit-deployer-name` / `x-grit-deployer-email` request headers. On the
+  server, if the email matches a cached OIDC profile, the profile's full name
+  replaces the header name for commit attribution. If Loki is unreachable or no
+  event appears before the wait expires, the commit falls back to `helm`.
 
 ## Web editor
 
