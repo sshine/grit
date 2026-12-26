@@ -5456,7 +5456,7 @@ fn language_distribution_html(stats: &[LanguageStat]) -> Option<String> {
     let mut rows = stats
         .iter()
         .filter(|stat| stat.code > 0)
-        .map(|stat| (stat.name.clone(), stat.code, stat.percentage))
+        .map(|stat| (stat.name.clone(), stat.percentage))
         .collect::<Vec<_>>();
     if rows.is_empty() {
         return Some(
@@ -5466,35 +5466,21 @@ fn language_distribution_html(stats: &[LanguageStat]) -> Option<String> {
     }
     if rows.len() > MAX_NAMED_LANGUAGES {
         let rest = rows.split_off(MAX_NAMED_LANGUAGES);
-        let code = rest.iter().map(|(_, code, _)| *code).sum();
-        let percentage = rest.iter().map(|(_, _, percentage)| *percentage).sum();
-        rows.push(("Other".to_string(), code, percentage));
+        let percentage = rest.iter().map(|(_, percentage)| *percentage).sum();
+        rows.push(("Other".to_string(), percentage));
     }
 
-    let mut labels = Vec::with_capacity(rows.len());
-    let mut segments = String::new();
     let mut legend = String::new();
-    for (name, code, percentage) in &rows {
-        let label = format!(
-            "{} {}",
-            escape(name),
-            escape(&format_language_percentage(*percentage))
-        );
-        labels.push(label.clone());
+    for (name, percentage) in &rows {
         let color = language_color(name);
-        segments.push_str(&format!(
-            "<span class=\"language-segment\" style=\"flex-grow: {code}; background-color: {color}\" title=\"{label}\"></span>"
-        ));
         legend.push_str(&format!(
             "<li><span class=\"language-dot\" style=\"background-color: {color}\"></span><span class=\"language-name\">{}</span><span class=\"language-percent\">{}</span></li>",
             escape(name),
             escape(&format_language_percentage(*percentage))
         ));
     }
-    let aria = escape(&labels.join(", "));
     Some(format!(
         "<section class=\"sidebar-card\"><h2>Languages</h2>\
-         <div class=\"language-bar\" role=\"img\" aria-label=\"Language distribution: {aria}\">{segments}</div>\
          <ul class=\"language-list\" aria-label=\"Languages\">{legend}</ul></section>"
     ))
 }
@@ -6398,13 +6384,14 @@ mod tests {
             .collect::<Vec<_>>();
         let html = language_distribution_html(&stats).expect("language card");
         assert!(html.contains("<h2>Languages</h2>"));
-        assert!(html.contains("class=\"language-bar\""));
-        assert!(html.contains(
-            "Language distribution: A 28.6%, B 23.8%, C 19.0%, D 14.3%, E 9.5%, Other 4.8%"
-        ));
+        assert!(!html.contains("language-bar"));
+        assert!(!html.contains("language-segment"));
+        assert!(html.contains("class=\"language-list\""));
+        assert!(html.contains("<span class=\"language-name\">A</span>"));
+        assert!(html.contains("<span class=\"language-percent\">28.6%</span>"));
         assert!(!html.contains("<span class=\"language-name\">F</span>"));
         assert!(html.contains("<span class=\"language-name\">Other</span>"));
-        assert_eq!(html.matches("class=\"language-segment\"").count(), 6);
+        assert_eq!(html.matches("<li>").count(), 6);
         let empty = language_distribution_html(&[]).expect("placeholder card");
         assert!(empty.contains("<h2>Languages</h2>"));
         assert!(empty.contains("Calculating language distribution"));

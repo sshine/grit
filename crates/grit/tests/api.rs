@@ -1748,8 +1748,8 @@ async fn repository_languages_refreshes_cache_in_background() -> Result<()> {
     assert_eq!(page.status, StatusCode::OK);
     let html = page.text();
     assert!(html.contains("<h2>Languages</h2>"));
-    assert!(html.contains("class=\"language-bar\""));
-    assert!(html.contains("class=\"language-segment\""));
+    assert!(!html.contains("language-bar"));
+    assert!(!html.contains("language-segment"));
     assert!(html.contains("language-name\">Python</span>"));
     assert!(html.contains(">100.0%<"));
     assert!(!html.contains("language-name\">Rust</span>"));
