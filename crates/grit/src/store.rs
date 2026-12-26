@@ -619,6 +619,48 @@ impl Store {
         Ok(())
     }
 
+    pub fn visibility_preset_current(
+        &self,
+        org_id: i64,
+        repo_id: i64,
+        preset: &VisibilityPreset,
+    ) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        let preset_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM bindings
+             WHERE org_id = ?1 AND repo_id = ?2 AND origin LIKE 'preset:%'",
+            params![org_id, repo_id],
+            |row| row.get(0),
+        )?;
+        let wanted = visibility_bindings(preset);
+        if preset_count as usize != wanted.len() {
+            return Ok(false);
+        }
+        let origin = format!("preset:{}", preset.as_str());
+        let mut statement = connection.prepare(
+            "SELECT subject, action, ref_pattern FROM bindings
+             WHERE org_id = ?1 AND repo_id = ?2 AND origin = ?3",
+        )?;
+        let existing = statement
+            .query_map(params![org_id, repo_id, origin], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(wanted.iter().all(|(subject, action)| {
+            existing
+                .iter()
+                .any(|(existing_subject, existing_action, pattern)| {
+                    existing_subject == subject
+                        && existing_action == action.as_str()
+                        && pattern.is_none()
+                })
+        }))
+    }
+
     pub fn set_visibility(
         &self,
         org_id: i64,

@@ -3274,6 +3274,7 @@ pub async fn repo_settings_post(
                 hide_unauthorized_pages,
                 ..
             } => RootConfigFile {
+                schema_version: 0,
                 gitops: config_files::GitopsSettings {
                     allow_mutations: *allow_mutations,
                 },

@@ -30,6 +30,8 @@ Root `_root/_config`:
 
 ```toml
 # config.toml
+schema_version = 1
+
 [gitops]
 allow_mutations = true
 
@@ -42,6 +44,10 @@ title = "grit"
 subtitle = "git forge"
 description = "A minimal OIDC-first Git forge built on Enroute. Sign in to see private repositories."
 ```
+
+`schema_version` records applied configuration/RBAC migrations; a missing value
+is treated as `0` and startup upgrades older configurations (see
+[rbac.md](rbac.md#changing-roles-and-presets-migration-pattern)).
 
 The `[site]` values configure the header brand and the anonymous landing page
 profile (title, subtitle and description). Missing `[site]` sections in older

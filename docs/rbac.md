@@ -98,6 +98,48 @@ Visibility is stored as a preset on the repository and expanded into bindings wi
 
 `PUT /api/v1/orgs/{org}/repos/{repo}/visibility` with `{"preset":"public"|"internal"|"private"}` requires `repo:manage`. Changing the preset removes bindings with origin `preset:*` for that repository and inserts the new ones; manual and bootstrap bindings are unchanged. Public read is therefore policy data that can be replaced with any other binding, such as requiring authentication or a group.
 
+## Changing roles and presets (migration pattern)
+
+Role and visibility preset changes must not leave existing `_config`
+repositories or the SQLite projection stale.
+
+- **Visibility presets are reconciled declaratively.** `visibility_bindings`
+  is the desired state. Whenever `apply_org_files` projects a repository, it
+  compares the materialized `preset:*` bindings with the current preset
+  definition and re-materializes them if any action was added, removed, or
+  changed. Adding an action to `public` or `internal` therefore reaches existing
+  repositories on the next startup or config projection without a one-off
+  migration.
+- **Role presets use ordered, versioned config migrations.**
+  `_root/_config/config.toml` carries `schema_version` (missing means `0`) and
+  `crates/grit/src/config_files.rs` defines `CURRENT_SCHEMA_VERSION`. When the
+  root schema version is behind, startup runs `GitOps::migrate_rbac` before
+  serving. It rewrites explicit binding bundles whose action set exactly equals
+  an old role snapshot in `org.toml`, `repos/*.toml`, and
+  `_root/_config/org-template.toml`, commits each changed `_config` repository
+  with the system author, and finally advances `schema_version` in the root
+  config. Advancing the root version last makes an interrupted migration
+  resumable; already-migrated files are idempotent no-ops. Bindings with extra
+  manual actions are not touched.
+
+When adding or modifying a role preset:
+
+1. Update `Action`, `role_actions`, token-scope mappings, and docs as needed in
+   `model.rs`, `policy.rs`, and this document.
+2. Append a `RolePresetMigration` entry to `ROLE_PRESET_MIGRATIONS` in
+   `crates/grit/src/rbac_migrations.rs` with the exact old (`from`) and new
+   (`to`) action bundles. Never edit an existing entry. Increment
+   `CURRENT_SCHEMA_VERSION` when the migration set changes.
+3. Add or update tests in `rbac_migrations.rs` and
+   `tests/rbac_migrations.rs`. The unit test asserts that the latest migration
+   for every role matches `role_actions`, so changing a role preset without a
+   migration fails the test suite.
+
+The release actions in this change are the worked example: reader gained
+`release:read`; writer, maintainer, and owner gained `release:read` and
+`release:write`; visibility presets gained `release:read`; and
+`2026-12-release-actions-*` migrations upgrade existing persisted bundles.
+
 ## Token scope grammar
 
 A non-anonymous token must carry a scope that allows the requested action. If no scope matches, the request is denied even when a binding would allow it. Anonymous requests skip the scope check and rely on bindings only.

@@ -21,6 +21,10 @@ pub const ORG_FILE: &str = "org.toml";
 pub const DEFAULTS_FILE: &str = "defaults.toml";
 pub const MAX_REPO_DESCRIPTION_CHARS: usize = 350;
 
+/// Current configuration/RBAC schema version. Increment when adding a
+/// migration in `rbac_migrations.rs` and bump it during startup migration.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
 pub const DEFAULT_SITE_TITLE: &str = "grit";
 pub const DEFAULT_SITE_SUBTITLE: &str = "git forge";
 pub const DEFAULT_SITE_DESCRIPTION: &str =
@@ -41,6 +45,9 @@ pub fn is_reserved_repo_name(repo_name: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootConfigFile {
+    /// Configuration migration schema version; missing in older configs.
+    #[serde(default)]
+    pub schema_version: u32,
     pub gitops: GitopsSettings,
     pub display: DisplaySettings,
     #[serde(default)]
@@ -86,6 +93,7 @@ fn default_true() -> bool {
 impl Default for RootConfigFile {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             gitops: GitopsSettings {
                 allow_mutations: true,
             },
@@ -701,6 +709,7 @@ visibility = "private"
             "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
         )
         .expect("old root config");
+        assert_eq!(parsed.schema_version, 0);
         assert_eq!(parsed.site, SiteSettings::default());
         assert!(parsed.display.hide_unauthorized_pages);
         let rendered = render_root_config(&parsed).expect("render root config");

@@ -22,6 +22,7 @@ use crate::enroute::{
     BackendError, CommitIdentity, CreatedCommit, ExpectedOld, FileChange, GitBackend,
 };
 use crate::model::{Action, BindingRecord, OrgRecord, RepoRecord, VisibilityPreset};
+use crate::rbac_migrations;
 use crate::releases::AssetStore;
 use crate::store::{BootstrapConfig, Store, StoreError};
 
@@ -157,6 +158,79 @@ impl GitOps {
             };
             self.ensure_org_config(&org, bootstrap).await?;
         }
+        self.migrate_rbac().await?;
+        Ok(())
+    }
+
+    /// Apply ordered role-preset migrations to `_config` repositories when the
+    /// root configuration schema version is behind. The final root commit
+    /// advances `schema_version`; org migrations happen first so an interrupted
+    /// startup resumes safely on the next run.
+    pub async fn migrate_rbac(&self) -> Result<(), GitOpsError> {
+        let root_org = self.ensure_root_org().await?;
+        let root_repo = self
+            .store
+            .find_repo(ROOT_ORG, CONFIG_REPO)?
+            .ok_or_else(|| GitOpsError::NotFound("root _config repository".to_string()))?;
+        let (root_head, root_files) = self.load_files(&root_repo).await?;
+        let bundle = config_files::validate_root_files(&root_files).map_err(GitOpsError::Config)?;
+        if bundle.config.schema_version >= config_files::CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
+        let mut migrated_any = false;
+        for org in self.store.list_orgs()? {
+            if org.name == ROOT_ORG {
+                continue;
+            }
+            let Some(config_repo) = self.store.find_repo(&org.name, CONFIG_REPO)? else {
+                continue;
+            };
+            let (head, mut files) = self.load_files(&config_repo).await?;
+            let Some(head) = head else {
+                continue;
+            };
+            if rbac_migrations::migrate_org_config_files(&mut files).map_err(GitOpsError::Config)? {
+                tracing::info!(
+                    org = %org.name,
+                    "applying RBAC role preset migrations to _config"
+                );
+                self.commit_tree(
+                    &org,
+                    &config_repo,
+                    Some(&head),
+                    &files,
+                    false,
+                    "Migrate RBAC role bindings",
+                    &system_identity(),
+                )
+                .await?;
+                migrated_any = true;
+            }
+        }
+        let mut root_updated = root_files;
+        let template_changed = rbac_migrations::migrate_org_config_files(&mut root_updated)
+            .map_err(GitOpsError::Config)?;
+        let mut root_config = bundle.config;
+        root_config.schema_version = config_files::CURRENT_SCHEMA_VERSION;
+        root_updated.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            config_files::render_root_config(&root_config).map_err(GitOpsError::Config)?,
+        );
+        let message = if template_changed || migrated_any {
+            "Migrate RBAC role bindings and schema version"
+        } else {
+            "Bump RBAC schema version"
+        };
+        self.commit_tree(
+            &root_org,
+            &root_repo,
+            root_head.as_deref(),
+            &root_updated,
+            false,
+            message,
+            &system_identity(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -184,10 +258,14 @@ impl GitOps {
                     archived: None,
                 },
             };
+            let mut initial_config = self.defaults.clone();
+            if initial_config.schema_version == 0 {
+                initial_config.schema_version = config_files::CURRENT_SCHEMA_VERSION;
+            }
             let initial = BTreeMap::from([
                 (
                     ROOT_CONFIG_FILE.to_string(),
-                    config_files::render_root_config(&self.defaults)
+                    config_files::render_root_config(&initial_config)
                         .map_err(GitOpsError::Config)?,
                 ),
                 (
@@ -757,7 +835,13 @@ impl GitOps {
                             .set_default_branch(repo.id, &wanted.default_branch)?;
                         repo.default_branch = wanted.default_branch.clone();
                     }
-                    if repo.visibility != wanted.visibility.as_str() {
+                    if repo.visibility != wanted.visibility.as_str()
+                        || !self.store.visibility_preset_current(
+                            org.id,
+                            repo.id,
+                            &wanted.visibility,
+                        )?
+                    {
                         repo = self
                             .store
                             .set_visibility(org.id, repo.id, &wanted.visibility)?;
@@ -1173,7 +1257,9 @@ impl GitOps {
     ) -> Result<CreatedCommit, GitOpsError> {
         let root_org = self.ensure_root_org().await?;
         let (_, mut files) = self.load_files(repo).await?;
-        config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
+        let current = config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
+        let mut config = config;
+        config.schema_version = current.config.schema_version;
         files.insert(
             ROOT_CONFIG_FILE.to_string(),
             config_files::render_root_config(&config).map_err(GitOpsError::Config)?,
@@ -1287,6 +1373,7 @@ impl GitOps {
             (
                 ROOT_CONFIG_FILE.to_string(),
                 config_files::render_root_config(&RootConfigFile {
+                    schema_version: current.config.schema_version,
                     gitops: defaults.gitops,
                     display: defaults.display,
                     site: current.config.site,
