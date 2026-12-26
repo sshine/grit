@@ -55,43 +55,43 @@ Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md
 Settings are managed GitOps-style through reserved `_config` repositories:
 
 - `_root/_config` holds instance settings, organisation templates and the organisation list
-- every organisation has its own `org/_config` repository containing `org.toml`, `defaults.toml` and
-  one `repos/<name>.toml` per
-repository. The configuration format is Grit-specific TOML (not HCL); see
-[docs/config-repos.md](docs/config-repos.md) for the schema, inheritance and permissions. The
-`_config` repositories in Enroute are the source of truth and SQLite is a rebuildable projection;
-API/CLI mutations create one commit per operation and direct git pushes to `_config` are validated
-by hooks and applied automatically. Repository names starting with `_` are hidden from default
-listings and can be listed with `show_hidden=true` or `--show-hidden`; `_root/_config/config.toml`
-can toggle that default. The Helm chart defaults `gitops.allowConfigMutations` and
-`gitops.hideUnderscoreRepos` to `true` while leaving them commented out in `values.yaml`, and
-applies a changed value through a checksum-named `apply-defaults` Job.
+- every organisation has its own `org/_config` repository containing `org.toml`, `defaults.toml` and one `repos/<name>.toml` per repository.
 
-A Leptos web editor is available at `/r/{org}/_config` (and
-`/r/_root/_config`), with read-only/greyed rendering for callers who can read
-but not write, a pinned save bar showing unapplied changes, and a leave-page
-warning for unsaved edits.
+The configuration format is Grit-specific TOML. See [docs/config-repos.md](docs/config-repos.md) for
+the schema, inheritance and permissions. The `_config` repositories in Enroute are the source of
+truth and SQLite is a rebuildable projection; API/CLI mutations create one commit per operation and
+direct git pushes to `_config` are validated by hooks and applied automatically.
+
+Repository names starting with `_` are hidden from default listings and can be listed with
+`show_hidden=true` or `--show-hidden`; `_root/_config/config.toml` can toggle that default. The Helm
+chart defaults `gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to `true` while
+leaving them commented out in `values.yaml`, and applies a changed value through a checksum-named
+`apply-defaults` Job.
+
+A web editor and a graphical wizard are available for callers who can read but not write, a pinned
+save bar showing unapplied changes, and a leave-page warning for unsaved edits.
 
 ## Releases
 
-Releases attach Markdown notes, a title, draft/prerelease state and uploaded asset
-files to an existing git tag. They are managed through the REST API under
-`/api/v1/orgs/{org}/repos/{repo}/releases` and through `grit release create`,
-`list`, `view`, `edit`, `upload`, `delete`, `delete-asset` and `download`.
-Release creation requires the tag to already exist in git; `--generate-notes`
-(API `generate_release_notes`) builds notes from commits reachable from the tag
-back to the previous release. Assets are streamed to files beside SQLite
+Releases attach Markdown notes, a title, draft/prerelease state and uploaded asset files to an
+existing git tag. They are managed through the REST API and through `grit release create`, `list`,
+`view`, `edit`, `upload`, `delete`, `delete-asset` and `download`.
+
+Release creation requires the tag to already exist in git.
+
+CLI argument `--generate-notes` (API parameter `generate_release_notes`) builds notes from commits
+reachable from the tag back to the previous release. Assets are streamed to files beside SQLite
 (`assets/` next to `GRIT_DATABASE`) with SHA-256 digests; uploads are bounded by
-`GRIT_ASSET_MAX_BYTES` (default 256 MiB, chart value
-`grit.releaseAssetMaxBytes`). The HTML release index at
-`/r/{org}/{repo}/releases` has anchored sections, a right-hand release TOC and
-search, plus per-tag pages. Full Changelog links to the date-grouped commits
-view for that tag. Maintainers with `repo:manage` or `org:manage` also see PVC
-storage usage on release pages. Setting `immutable_releases = true` in a
-repository's configuration (`repos/<name>.toml` or `defaults.toml`) locks
-published releases against asset uploads/deletions, tag changes, deletion and
-moving back to draft, and rejects Git updates or deletions of the matching tag
-ref. Draft releases remain mutable.
+`GRIT_ASSET_MAX_BYTES` (default 256 MiB, chart value `grit.releaseAssetMaxBytes`). The HTML release
+index at `/r/{org}/{repo}/releases` has anchored sections, a right-hand release TOC and search, plus
+per-tag pages.
+
+Full Changelog links to the date-grouped commits view for that tag. Maintainers with `repo:manage`
+or `org:manage` also see PVC storage usage on release pages. Setting `immutable_releases = true` in
+a repository's configuration (`repos/<name>.toml` or `defaults.toml`) locks published releases
+against asset uploads/deletions, tag changes, deletion and moving back to draft, and rejects Git
+updates or deletions of the matching tag ref. Draft releases remain mutable.
+
 ## Out of scope and later iterations
 
 - Pull requests and merge requests are **not** a feature.
