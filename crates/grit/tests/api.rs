@@ -1633,11 +1633,29 @@ Inline <img src=x onerror=alert(1)> HTML.
     Ok(())
 }
 
+async fn wait_for_repo_languages(
+    harness: &Harness,
+    repo_id: i64,
+    commit_id: &str,
+) -> Result<Vec<grit::model::LanguageStat>> {
+    for _ in 0..200 {
+        if let Some((cached_commit, languages)) = harness.store.latest_repo_languages(repo_id)?
+            && cached_commit == commit_id
+        {
+            return Ok(languages);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err(anyhow!(
+        "timed out waiting for language scan of commit {commit_id}"
+    ))
+}
+
 #[tokio::test]
-async fn repository_languages_scan_cache_and_render_distribution() -> Result<()> {
+async fn repository_languages_refreshes_cache_in_background() -> Result<()> {
     let harness = Harness::new()?;
     let (_org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
-    let commit_id = "a".repeat(40);
+    let commit_a = "a".repeat(40);
     let mut files = BTreeMap::new();
     files.insert(
         "src/main.rs".to_string(),
@@ -1649,7 +1667,7 @@ async fn repository_languages_scan_cache_and_render_distribution() -> Result<()>
     harness.backend.set_repo_commits(
         &repo.storage_key,
         vec![StoredCommit {
-            id: commit_id.clone(),
+            id: commit_a.clone(),
             parent: None,
             message: "Initial commit".to_string(),
             author: grit::enroute::CommitIdentity {
@@ -1661,6 +1679,8 @@ async fn repository_languages_scan_cache_and_render_distribution() -> Result<()>
         }],
     );
 
+    // The first request renders before any cached distribution exists and
+    // dispatches the scan in the background.
     let response = get(
         &harness.router,
         "/api/v1/orgs/acme/repos/widget/languages",
@@ -1668,7 +1688,44 @@ async fn repository_languages_scan_cache_and_render_distribution() -> Result<()>
     )
     .await?;
     assert_eq!(response.status, StatusCode::OK);
-    let body = response.json()?;
+    assert_eq!(response.json()?["languages"], json!([]));
+
+    let scanned = wait_for_repo_languages(&harness, repo.id, &commit_a).await?;
+    assert_eq!(scanned.len(), 2);
+    assert_eq!(scanned[0].name, "Rust");
+    assert_eq!(scanned[0].code, 4);
+    assert!((scanned[0].percentage - 66.666_666).abs() < 0.01);
+    assert_eq!(scanned[1].name, "Python");
+    assert_eq!(scanned[1].code, 2);
+
+    // A newer commit is rendered from the previous cache immediately while
+    // its own scan runs in the background.
+    let commit_b = "b".repeat(40);
+    let mut changed = BTreeMap::new();
+    changed.insert("only.py".to_string(), b"print(1)\n".to_vec());
+    harness.backend.set_repo_commits(
+        &repo.storage_key,
+        vec![StoredCommit {
+            id: commit_b.clone(),
+            parent: Some(commit_a.clone()),
+            message: "Drop Rust".to_string(),
+            author: grit::enroute::CommitIdentity {
+                name: "Alice".to_string(),
+                email: "alice@example.test".to_string(),
+            },
+            files: changed,
+            modes: BTreeMap::new(),
+        }],
+    );
+
+    let stale = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/languages",
+        None,
+    )
+    .await?;
+    assert_eq!(stale.status, StatusCode::OK);
+    let body = stale.json()?;
     let languages = body["languages"]
         .as_array()
         .ok_or_else(|| anyhow!("languages response is not an array"))?;
@@ -1682,24 +1739,10 @@ async fn repository_languages_scan_cache_and_render_distribution() -> Result<()>
     assert_eq!(languages[1]["name"], "Python");
     assert_eq!(languages[1]["code"], 2);
 
-    // Replace the backend snapshot under the same commit id: the second view
-    // must come from the per-commit SQLite cache, not from a fresh scan.
-    let mut changed = BTreeMap::new();
-    changed.insert("only.py".to_string(), b"print(1)\n".to_vec());
-    harness.backend.set_repo_commits(
-        &repo.storage_key,
-        vec![StoredCommit {
-            id: commit_id.clone(),
-            parent: None,
-            message: "Initial commit".to_string(),
-            author: grit::enroute::CommitIdentity {
-                name: "Alice".to_string(),
-                email: "alice@example.test".to_string(),
-            },
-            files: changed,
-            modes: BTreeMap::new(),
-        }],
-    );
+    let refreshed = wait_for_repo_languages(&harness, repo.id, &commit_b).await?;
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].name, "Python");
+    assert_eq!(refreshed[0].code, 1);
 
     let page = get(&harness.router, "/r/acme/widget", None).await?;
     assert_eq!(page.status, StatusCode::OK);
@@ -1707,10 +1750,9 @@ async fn repository_languages_scan_cache_and_render_distribution() -> Result<()>
     assert!(html.contains("<h2>Languages</h2>"));
     assert!(html.contains("class=\"language-bar\""));
     assert!(html.contains("class=\"language-segment\""));
-    assert!(html.contains("language-name\">Rust</span>"));
-    assert!(html.contains(">66.7%<"));
     assert!(html.contains("language-name\">Python</span>"));
-    assert!(html.contains(">33.3%<"));
+    assert!(html.contains(">100.0%<"));
+    assert!(!html.contains("language-name\">Rust</span>"));
     assert!(!html.contains("language-name\">Other</span>"));
 
     Ok(())

@@ -5459,7 +5459,10 @@ fn language_distribution_html(stats: &[LanguageStat]) -> Option<String> {
         .map(|stat| (stat.name.clone(), stat.code, stat.percentage))
         .collect::<Vec<_>>();
     if rows.is_empty() {
-        return None;
+        return Some(
+            "<section class=\"sidebar-card\"><h2>Languages</h2><p class=\"about-text\">Calculating language distribution…</p></section>"
+                .to_string(),
+        );
     }
     if rows.len() > MAX_NAMED_LANGUAGES {
         let rest = rows.split_off(MAX_NAMED_LANGUAGES);
@@ -5600,9 +5603,7 @@ async fn repo_languages_card_html(
         .await
         .ok()?;
     let commit = revision_commits.commits.first()?;
-    let languages = crate::languages::repository_languages(state, repo, &commit.id)
-        .await
-        .ok()?;
+    let languages = crate::languages::repository_languages(state, repo, &commit.id);
     language_distribution_html(&languages)
 }
 
@@ -6404,7 +6405,9 @@ mod tests {
         assert!(!html.contains("<span class=\"language-name\">F</span>"));
         assert!(html.contains("<span class=\"language-name\">Other</span>"));
         assert_eq!(html.matches("class=\"language-segment\"").count(), 6);
-        assert!(language_distribution_html(&[]).is_none());
+        let empty = language_distribution_html(&[]).expect("placeholder card");
+        assert!(empty.contains("<h2>Languages</h2>"));
+        assert!(empty.contains("Calculating language distribution"));
     }
 
     #[test]

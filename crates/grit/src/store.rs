@@ -760,25 +760,23 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("repository id {repo_id}")))
     }
 
-    /// Return the cached language distribution for `repo_id` when it was
-    /// computed for `commit_id`.
-    pub fn repo_languages(
+    /// Return the latest cached language distribution for `repo_id`, together
+    /// with the commit id it was computed for.
+    pub fn latest_repo_languages(
         &self,
         repo_id: i64,
-        commit_id: &str,
-    ) -> Result<Option<Vec<LanguageStat>>, StoreError> {
+    ) -> Result<Option<(String, Vec<LanguageStat>)>, StoreError> {
         let connection = self.lock()?;
-        let cached: Option<String> = connection
+        let cached: Option<(String, String)> = connection
             .query_row(
-                "SELECT languages_json FROM repo_languages
-                 WHERE repo_id = ?1 AND commit_id = ?2",
-                params![repo_id, commit_id],
-                |row| row.get(0),
+                "SELECT commit_id, languages_json FROM repo_languages WHERE repo_id = ?1",
+                params![repo_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         match cached {
-            Some(json) => serde_json::from_str(&json)
-                .map(Some)
+            Some((commit_id, json)) => serde_json::from_str(&json)
+                .map(|languages| Some((commit_id, languages)))
                 .map_err(|error| StoreError::Invalid(format!("decode cached languages: {error}"))),
             None => Ok(None),
         }

@@ -71,6 +71,7 @@ pub struct AppState {
     pub web_auth: Arc<WebAuth>,
     pub profiles: Arc<ProfileService>,
     pub assets: AssetStore,
+    pub language_scans: crate::languages::LanguageScans,
 }
 
 impl AppState {
@@ -114,6 +115,7 @@ impl AppState {
             web_auth,
             profiles: Arc::new(ProfileService::new()),
             assets,
+            language_scans: crate::languages::LanguageScans::default(),
         })
     }
 
@@ -3177,9 +3179,7 @@ async fn get_languages(
             languages: Vec::new(),
         }));
     };
-    let languages = crate::languages::repository_languages(&state, &repo, &commit.id)
-        .await
-        .map_err(map_backend_error)?;
+    let languages = crate::languages::repository_languages(&state, &repo, &commit.id);
     Ok(Json(LanguageDistribution { languages }))
 }
 

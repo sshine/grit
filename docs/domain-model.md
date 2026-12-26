@@ -47,9 +47,10 @@ prefer the canonical term below and treat the other word as a bug.
   `immutable_releases` setting.
 - **language distribution** — A derived per-repository view of code lines by
   language for a commit snapshot, counted with the embedded `clocr` scanner and
-  cached per repository commit in SQLite (`repo_languages`). It describes the
-  distribution of tracked code, not test **coverage**; "coverage" in Grit means
-  test coverage results.
+  cached per repository commit in SQLite (`repo_languages`). Requests render the
+  latest cached snapshot and dispatch one background scan per repository when it
+  is stale. It describes the distribution of tracked code, not test
+  **coverage**; "coverage" in Grit means test coverage results.
 - **repository sidebar component** — One of the configurable right-hand bar
   cards on repository pages: `about`, `contributors`, `releases`, `languages`
   or `command_line`. `_root/_config/config.toml` lists the visible components
