@@ -5,8 +5,10 @@ use common::{
     Harness, add_binding, authorize, authorize_context, denied, grant_repo_owner, granted,
     identity, make_simple_repo, pre_receive, ref_command, visible_refs,
 };
+use grit::enroute::RefView;
 use grit::model::{Action, Identity, VisibilityPreset};
 use grit::proto::enroute::hook::v1alpha1 as hook;
+use grit::rules::{RuleEnforcement, RuleSpec};
 
 #[tokio::test]
 async fn authorize_hook_grants_and_denies_requests() -> Result<()> {
@@ -747,5 +749,212 @@ async fn immutable_releases_refuse_updating_or_deleting_published_tag_refs() -> 
         response.judgements[2].judgement,
         hook::Judgement::Allow as i32
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn immutable_releases_lock_nested_special_tags_even_for_privileged_owners_and_rules_still_apply()
+-> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Private)?;
+    grant_repo_owner(&harness.store, &org, &repo, "user:maintainer")?;
+    add_binding(
+        &harness.store,
+        &org,
+        Some(&repo),
+        "user:maintainer",
+        Action::RuleManage,
+        None,
+    )?;
+    add_binding(
+        &harness.store,
+        &org,
+        None,
+        "user:maintainer",
+        Action::OrgManage,
+        None,
+    )?;
+    harness.store.set_repo_immutable_releases(repo.id, true)?;
+    harness.store.set_repo_rules(
+        repo.id,
+        &[RuleSpec {
+            name: "rules-only-lock".to_string(),
+            enforcement: RuleEnforcement::Active,
+            tag_patterns: vec!["rules-only/*".to_string()],
+            restrict_updates: true,
+            restrict_deletions: true,
+            ..RuleSpec::default()
+        }],
+    )?;
+
+    harness.backend.set_refs(
+        vec![
+            RefView {
+                name: "refs/heads/main".to_string(),
+                object_id: "1".repeat(40),
+                updated_at: Some(1_700_000_000),
+            },
+            RefView {
+                name: "refs/tags/release/v1.0+rc#1".to_string(),
+                object_id: "3".repeat(40),
+                updated_at: Some(1_700_000_001),
+            },
+            RefView {
+                name: "refs/tags/releases/v2.0.0".to_string(),
+                object_id: "4".repeat(40),
+                updated_at: Some(1_700_000_002),
+            },
+            RefView {
+                name: "refs/tags/rules-only/blocked".to_string(),
+                object_id: "5".repeat(40),
+                updated_at: Some(1_700_000_003),
+            },
+        ],
+        "refs/heads/main",
+    );
+    harness.store.create_release(
+        repo.id,
+        "release/v1.0+rc#1",
+        "Published special tag",
+        "",
+        false,
+        true,
+        &"3".repeat(40),
+        "alice",
+        "Alice",
+        1_700_000_000,
+    )?;
+    harness.store.create_release(
+        repo.id,
+        "releases/v2.0.0",
+        "Draft nested tag",
+        "",
+        true,
+        false,
+        &"4".repeat(40),
+        "alice",
+        "Alice",
+        1_700_000_001,
+    )?;
+
+    let context = authorize_context(
+        &harness,
+        "/acme/widget",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let generated = "c".repeat(40);
+    let commands = vec![
+        // Locked by the published release on a nested tag with special chars.
+        ref_command("refs/tags/release/v1.0+rc#1", Some(&old), Some(&new), false),
+        ref_command("refs/tags/release/v1.0+rc#1", Some(&old), Some(&new), true),
+        ref_command("refs/tags/release/v1.0+rc#1", Some(&old), None, false),
+        // Draft releases remain mutable even on nested tags.
+        ref_command("refs/tags/releases/v2.0.0", Some(&old), Some(&new), false),
+        ref_command("refs/tags/releases/v2.0.0", Some(&old), None, false),
+        // New tags are allowed.
+        ref_command("refs/tags/release/v1.0+rc#2", None, Some(&generated), false),
+        // Rules still apply to non-release tags and cannot be bypassed.
+        ref_command(
+            "refs/tags/rules-only/blocked",
+            Some(&old),
+            Some(&new),
+            false,
+        ),
+        ref_command("refs/tags/rules-only/blocked", Some(&old), None, false),
+        ref_command("refs/heads/main", Some(&old), Some(&new), false),
+    ];
+    let response = pre_receive(
+        &harness,
+        &repo.storage_key,
+        context.clone(),
+        commands.clone(),
+    )
+    .await?;
+    assert_eq!(response.judgements.len(), commands.len());
+    for index in 0..3 {
+        let judgement = &response.judgements[index];
+        assert_eq!(
+            judgement.judgement,
+            hook::Judgement::Refuse as i32,
+            "published nested tag action {index} must be refused: {}",
+            judgement.reason
+        );
+        assert!(
+            judgement.reason.contains("immutable"),
+            "{}",
+            judgement.reason
+        );
+        assert!(
+            judgement.reason.contains("refs/tags/release/v1.0+rc#1"),
+            "{}",
+            judgement.reason
+        );
+        assert!(
+            judgement.reason.contains("release/v1.0+rc#1"),
+            "{}",
+            judgement.reason
+        );
+    }
+    for index in 3..6 {
+        assert_eq!(
+            response.judgements[index].judgement,
+            hook::Judgement::Allow as i32,
+            "draft/new tag action {index} should be allowed: {}",
+            response.judgements[index].reason
+        );
+    }
+    for index in 6..8 {
+        let judgement = &response.judgements[index];
+        assert_eq!(
+            judgement.judgement,
+            hook::Judgement::Refuse as i32,
+            "rule action {index} must be refused: {}",
+            judgement.reason
+        );
+        assert!(
+            judgement.reason.contains("rules-only-lock"),
+            "{}",
+            judgement.reason
+        );
+        assert!(
+            judgement.reason.contains("refs/tags/rules-only/blocked"),
+            "{}",
+            judgement.reason
+        );
+    }
+    assert_eq!(
+        response.judgements[8].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        response.judgements[8].reason
+    );
+
+    // Even an owner with rule:manage cannot bypass a rule, and disabling
+    // immutability unlocks the previously published tag while rules remain.
+    harness.store.set_repo_immutable_releases(repo.id, false)?;
+    let response = pre_receive(&harness, &repo.storage_key, context, commands).await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        response.judgements[0].reason
+    );
+    assert_eq!(
+        response.judgements[2].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        response.judgements[2].reason
+    );
+    for index in 6..8 {
+        assert_eq!(
+            response.judgements[index].judgement,
+            hook::Judgement::Refuse as i32,
+            "rules must continue to refuse at index {index}"
+        );
+    }
     Ok(())
 }

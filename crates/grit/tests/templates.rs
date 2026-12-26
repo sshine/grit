@@ -5,12 +5,13 @@ use std::process::Command;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use axum::http::StatusCode;
 use common::{
-    Harness, delete, form_body, get, grant_org_repo_admin, identity, patch_json, post_form,
-    post_json, put_json,
+    Harness, authorize_context, delete, form_body, get, grant_org_repo_admin, grant_repo_owner,
+    identity, patch_json, post_form, post_json, pre_receive, put_json, ref_command,
 };
-use grit::config_files::{self, repo_file_path, rule_file_path};
-use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, FileMode, GitBackend};
+use grit::config_files::{self, DEFAULTS_FILE, repo_file_path, rule_file_path};
+use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, FileMode, GitBackend, RefView};
 use grit::model::OrgRecord;
+use grit::proto::enroute::hook::v1alpha1 as hook;
 use serde_json::{Value, json};
 
 async fn seeded_harness() -> Result<(Harness, OrgRecord)> {
@@ -1148,5 +1149,500 @@ fn cli_repo_create_exposes_template_options() -> Result<()> {
             "missing {option} in help: {stdout}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_from_sync_propagates_immutable_releases_and_toggles_child_tag_enforcement()
+-> Result<()> {
+    let (harness, org) = seeded_harness().await?;
+    let (source_key, source_path) = configure_source_template(&harness, "template").await?;
+    let synced = create_repo(
+        &harness,
+        "alice-owner",
+        &json!({
+            "name": "synced",
+            "template": { "repo": "template", "config": "sync" },
+        }),
+    )
+    .await?;
+    let synced_key = synced["storage_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing synced storage key"))?
+        .to_string();
+    let synced_repo = harness
+        .store
+        .find_repo("acme", "synced")?
+        .ok_or_else(|| anyhow!("synced missing"))?;
+    assert!(synced_repo.immutable_releases);
+    harness.store.create_release(
+        synced_repo.id,
+        "releases/v1.0+rc#1",
+        "Synced child release",
+        "",
+        false,
+        true,
+        &"3".repeat(40),
+        "alice",
+        "Alice",
+        1_700_000_000,
+    )?;
+    harness.backend.set_refs(
+        vec![
+            RefView {
+                name: "refs/heads/main".to_string(),
+                object_id: "1".repeat(40),
+                updated_at: Some(1_700_000_000),
+            },
+            RefView {
+                name: "refs/tags/releases/v1.0+rc#1".to_string(),
+                object_id: "3".repeat(40),
+                updated_at: Some(1_700_000_001),
+            },
+        ],
+        "refs/heads/main",
+    );
+    grant_repo_owner(&harness.store, &org, &synced_repo, "user:maintainer")?;
+    let context = authorize_context(
+        &harness,
+        "/acme/synced",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let tag_update = ref_command(
+        "refs/tags/releases/v1.0+rc#1",
+        Some(&old),
+        Some(&new),
+        false,
+    );
+    let tag_delete = ref_command("refs/tags/releases/v1.0+rc#1", Some(&old), None, false);
+    let response = pre_receive(
+        &harness,
+        &synced_key,
+        context.clone(),
+        vec![tag_update.clone(), tag_delete.clone()],
+    )
+    .await?;
+    for judgement in &response.judgements {
+        assert_eq!(judgement.judgement, hook::Judgement::Refuse as i32);
+        assert!(
+            judgement.reason.contains("immutable"),
+            "{}",
+            judgement.reason
+        );
+    }
+
+    // Turning immutability off on the source reconciles onto the synced child
+    // and immediately allows tag mutations.
+    let changed_source = source_repo_toml(&source_key, "Template repo", "internal", false, false);
+    update_config_files(&harness, &[(&source_path, &changed_source)]).await?;
+    let synced_repo = harness
+        .store
+        .find_repo("acme", "synced")?
+        .ok_or_else(|| anyhow!("synced missing"))?;
+    assert!(!synced_repo.immutable_releases);
+    grant_repo_owner(&harness.store, &org, &synced_repo, "user:maintainer")?;
+    let context = authorize_context(
+        &harness,
+        "/acme/synced",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let response = pre_receive(
+        &harness,
+        &synced_key,
+        context.clone(),
+        vec![tag_update.clone(), tag_delete.clone()],
+    )
+    .await?;
+    for judgement in &response.judgements {
+        assert_eq!(
+            judgement.judgement,
+            hook::Judgement::Allow as i32,
+            "{}",
+            judgement.reason
+        );
+    }
+
+    // Re-enabling on the source locks the synced child again.
+    let locked_source = source_repo_toml(&source_key, "Template repo", "internal", false, true);
+    update_config_files(&harness, &[(&source_path, &locked_source)]).await?;
+    let synced_repo = harness
+        .store
+        .find_repo("acme", "synced")?
+        .ok_or_else(|| anyhow!("synced missing"))?;
+    assert!(synced_repo.immutable_releases);
+    grant_repo_owner(&harness.store, &org, &synced_repo, "user:maintainer")?;
+    let context = authorize_context(
+        &harness,
+        "/acme/synced",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let response =
+        pre_receive(&harness, &synced_key, context, vec![tag_update, tag_delete]).await?;
+    for judgement in &response.judgements {
+        assert_eq!(judgement.judgement, hook::Judgement::Refuse as i32);
+        assert!(
+            judgement.reason.contains("immutable"),
+            "{}",
+            judgement.reason
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_from_child_cannot_declare_immutable_releases_or_own_rules_through_api() -> Result<()>
+{
+    let (harness, _org) = seeded_harness().await?;
+    configure_source_template(&harness, "template").await?;
+    create_repo(
+        &harness,
+        "alice-owner",
+        &json!({
+            "name": "child",
+            "template": { "repo": "template", "config": "sync" },
+        }),
+    )
+    .await?;
+    let child = harness
+        .store
+        .find_repo("acme", "child")?
+        .ok_or_else(|| anyhow!("child missing"))?;
+    assert!(child.immutable_releases);
+    assert_eq!(child.rules.len(), 1);
+
+    let doc = config_doc(&harness).await?;
+    let head = doc["head"]
+        .as_str()
+        .ok_or_else(|| anyhow!("head missing"))?
+        .to_string();
+    let conflict = format!(
+        "[repo]\nconfig_from = \"template\"\nstorage_key = \"{}\"\nimmutable_releases = true\n",
+        child.storage_key
+    );
+    let response = put_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": head,
+            "files": [{ "path": repo_file_path("child"), "content": conflict }],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        response.text()
+    );
+    assert!(
+        response.text().contains("config::config-from-conflict"),
+        "{}",
+        response.text()
+    );
+    assert!(
+        response.text().contains("immutable_releases"),
+        "{}",
+        response.text()
+    );
+
+    let doc = config_doc(&harness).await?;
+    let head = doc["head"]
+        .as_str()
+        .ok_or_else(|| anyhow!("head missing"))?
+        .to_string();
+    let rules = r#"[[rule]]
+name = "child-only"
+enforcement = "active"
+default_branch = true
+restrict_deletions = true
+"#;
+    let response = put_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": head,
+            "files": [{ "path": rule_file_path("child"), "content": rules }],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        response.text()
+    );
+    assert!(
+        response.text().contains("config::config-from-rules"),
+        "{}",
+        response.text()
+    );
+    assert!(
+        response.text().contains(&rule_file_path("child")),
+        "{}",
+        response.text()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn immutable_releases_resolves_through_defaults_and_extends_into_projection() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    let base = create_repo(
+        &harness,
+        "alice-owner",
+        &json!({ "name": "base", "visibility": "internal" }),
+    )
+    .await?;
+    let child = create_repo(
+        &harness,
+        "alice-owner",
+        &json!({ "name": "child", "visibility": "internal" }),
+    )
+    .await?;
+    let plain = create_repo(
+        &harness,
+        "alice-owner",
+        &json!({ "name": "plain", "visibility": "internal" }),
+    )
+    .await?;
+    let base_key = base["storage_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("base key"))?
+        .to_string();
+    let child_key = child["storage_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("child key"))?
+        .to_string();
+    let plain_key = plain["storage_key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("plain key"))?
+        .to_string();
+
+    let base_toml = |immutable: bool| {
+        format!(
+            "[repo]\ndescription = \"Base\"\nstorage_key = \"{base_key}\"\nvisibility = \"internal\"\ndefault_branch = \"main\"\narchived = false\nimmutable_releases = {immutable}\n"
+        )
+    };
+    let child_toml = format!(
+        "[repo]\ndescription = \"Child\"\nstorage_key = \"{child_key}\"\nextends = \"base\"\nvisibility = \"internal\"\ndefault_branch = \"main\"\narchived = false\n"
+    );
+    let plain_toml = format!(
+        "[repo]\ndescription = \"Plain\"\nstorage_key = \"{plain_key}\"\nvisibility = \"internal\"\ndefault_branch = \"main\"\narchived = false\n"
+    );
+    let defaults_true =
+        "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\nimmutable_releases = true\n";
+    let defaults_false = "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\nimmutable_releases = false\n";
+    update_config_files(
+        &harness,
+        &[
+            (DEFAULTS_FILE, defaults_true),
+            (&repo_file_path("base"), &base_toml(true)),
+            (&repo_file_path("child"), &child_toml),
+            (&repo_file_path("plain"), &plain_toml),
+        ],
+    )
+    .await?;
+    let immutable = |name: &str| -> Result<bool> {
+        Ok(harness
+            .store
+            .find_repo("acme", name)?
+            .ok_or_else(|| anyhow!("{name} missing"))?
+            .immutable_releases)
+    };
+    assert!(immutable("base")?);
+    assert!(immutable("child")?);
+    assert!(immutable("plain")?);
+
+    // A base override wins over defaults.toml; the plain repo follows defaults.
+    update_config_files(&harness, &[(DEFAULTS_FILE, defaults_false)]).await?;
+    assert!(immutable("base")?);
+    assert!(immutable("child")?);
+    assert!(!immutable("plain")?);
+
+    // Turning the base off propagates to the extending child as well.
+    update_config_files(
+        &harness,
+        &[
+            (DEFAULTS_FILE, defaults_true),
+            (&repo_file_path("base"), &base_toml(false)),
+        ],
+    )
+    .await?;
+    assert!(!immutable("base")?);
+    assert!(!immutable("child")?);
+    assert!(immutable("plain")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn template_rules_copy_snapshot_and_sync_follow_source_enforcement() -> Result<()> {
+    let (harness, org) = seeded_harness().await?;
+    let (_source_key, _source_path) = configure_source_template(&harness, "template").await?;
+    let copy = create_repo(
+        &harness,
+        "alice-owner",
+        &json!({
+            "name": "copy",
+            "template": { "repo": "template", "config": "copy" },
+        }),
+    )
+    .await?;
+    let sync = create_repo(
+        &harness,
+        "alice-owner",
+        &json!({
+            "name": "sync",
+            "template": { "repo": "template", "config": "sync" },
+        }),
+    )
+    .await?;
+    let copy_repo = harness
+        .store
+        .find_repo("acme", "copy")?
+        .ok_or_else(|| anyhow!("copy missing"))?;
+    let sync_repo = harness
+        .store
+        .find_repo("acme", "sync")?
+        .ok_or_else(|| anyhow!("sync missing"))?;
+    assert_eq!(copy["rules"][0]["name"], "protect-main");
+    assert_eq!(sync["rules"][0]["name"], "protect-main");
+    grant_repo_owner(&harness.store, &org, &copy_repo, "user:maintainer")?;
+    grant_repo_owner(&harness.store, &org, &sync_repo, "user:maintainer")?;
+    let copy_context = authorize_context(
+        &harness,
+        "/acme/copy",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let sync_context = authorize_context(
+        &harness,
+        "/acme/sync",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let old = "1".repeat(40);
+    let new = "2".repeat(40);
+    let delete_main = ref_command("refs/heads/main", Some(&old), None, false);
+    let update_main = ref_command("refs/heads/main", Some(&old), Some(&new), false);
+    for (key, context) in [
+        (&copy_repo.storage_key, copy_context.clone()),
+        (&sync_repo.storage_key, sync_context.clone()),
+    ] {
+        let response = pre_receive(
+            &harness,
+            key,
+            context,
+            vec![delete_main.clone(), update_main.clone()],
+        )
+        .await?;
+        assert_eq!(
+            response.judgements[0].judgement,
+            hook::Judgement::Refuse as i32,
+            "{}",
+            response.judgements[0].reason
+        );
+        assert!(
+            response.judgements[0].reason.contains("protect-main"),
+            "{}",
+            response.judgements[0].reason
+        );
+        assert_eq!(
+            response.judgements[1].judgement,
+            hook::Judgement::Allow as i32,
+            "{}",
+            response.judgements[1].reason
+        );
+    }
+
+    let replacement_rules = r#"[[rule]]
+name = "protect-updates"
+enforcement = "active"
+default_branch = true
+restrict_updates = true
+"#;
+    update_config_files(
+        &harness,
+        &[(&rule_file_path("template"), replacement_rules)],
+    )
+    .await?;
+    let copy_repo = harness
+        .store
+        .find_repo("acme", "copy")?
+        .ok_or_else(|| anyhow!("copy missing"))?;
+    let sync_repo = harness
+        .store
+        .find_repo("acme", "sync")?
+        .ok_or_else(|| anyhow!("sync missing"))?;
+    grant_repo_owner(&harness.store, &org, &copy_repo, "user:maintainer")?;
+    grant_repo_owner(&harness.store, &org, &sync_repo, "user:maintainer")?;
+    let copy_context = authorize_context(
+        &harness,
+        "/acme/copy",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let sync_context = authorize_context(
+        &harness,
+        "/acme/sync",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+
+    // Snapshot copy keeps the original rule; synced child follows the new one.
+    let copy_response = pre_receive(
+        &harness,
+        &copy_repo.storage_key,
+        copy_context,
+        vec![delete_main.clone(), update_main.clone()],
+    )
+    .await?;
+    assert_eq!(
+        copy_response.judgements[0].judgement,
+        hook::Judgement::Refuse as i32
+    );
+    assert!(copy_response.judgements[0].reason.contains("protect-main"));
+    assert_eq!(
+        copy_response.judgements[1].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        copy_response.judgements[1].reason
+    );
+
+    let sync_response = pre_receive(
+        &harness,
+        &sync_repo.storage_key,
+        sync_context,
+        vec![delete_main, update_main],
+    )
+    .await?;
+    assert_eq!(
+        sync_response.judgements[0].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        sync_response.judgements[0].reason
+    );
+    assert_eq!(
+        sync_response.judgements[1].judgement,
+        hook::Judgement::Refuse as i32
+    );
+    assert!(
+        sync_response.judgements[1]
+            .reason
+            .contains("protect-updates")
+    );
     Ok(())
 }

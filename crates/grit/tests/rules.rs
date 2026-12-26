@@ -9,7 +9,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::{
     Harness, StoredCommit, TestResponse, authorize_context, form_body, get, grant_org_repo_admin,
-    grant_repo_owner, identity, post_form, post_json, pre_receive, put_json, ref_command,
+    grant_repo_owner, identity, patch_json, post_form, post_json, pre_receive, put_json,
+    ref_command,
 };
 use grit::config_files::{self, CONFIG_REPO, rule_file_path};
 use grit::enroute::CommitIdentity;
@@ -1428,5 +1429,315 @@ default_branch = true
     let cleared: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(cleared["rules"], json!([]));
     server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_metadata_checks_only_newly_introduced_commits_on_force_pushes() -> Result<()> {
+    let (harness, org) = harness_with_widget().await?;
+    write_rules(
+        &harness,
+        &org,
+        r#"
+[[rule]]
+name = "commit-metadata"
+enforcement = "active"
+default_branch = true
+
+[rule.commit_metadata]
+author_email = ["^[^@]+@simonshine\\.dk$"]
+"#,
+    )
+    .await?;
+    regrant_maintainer(&harness, &org).await?;
+    let widget = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+
+    let commit = |id: &str, parent: Option<&str>, email: &str, message: &str| {
+        let mut stored = StoredCommit {
+            id: String::new(),
+            parent: parent.map(str::to_string),
+            message: message.to_string(),
+            author: CommitIdentity {
+                name: "Committer".to_string(),
+                email: email.to_string(),
+            },
+            files: BTreeMap::new(),
+            modes: BTreeMap::new(),
+        };
+        stored.id = id.to_string();
+        stored
+    };
+    let root = "1".repeat(40);
+    let old_head = "2".repeat(40);
+    let new_good = "3".repeat(40);
+    let new_bad = "4".repeat(40);
+    harness.backend.set_repo_commits(
+        &widget.storage_key,
+        vec![
+            commit(&root, None, "legacy@example.com", "Legacy commit"),
+            commit(&old_head, Some(&root), "simon@simonshine.dk", "Old head"),
+            commit(
+                &new_good,
+                Some(&root),
+                "simon@simonshine.dk",
+                "New good commit",
+            ),
+            commit(&new_bad, Some(&root), "other@example.com", "New bad commit"),
+        ],
+    );
+    let context = authorize_context(
+        &harness,
+        "/acme/widget",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+
+    // A force rewrite onto a pre-existing shared history must only check the
+    // newly introduced commit, not the legacy root already reachable from the
+    // old head.
+    let response = pre_receive(
+        &harness,
+        &widget.storage_key,
+        context.clone(),
+        vec![ref_command(
+            "refs/heads/main",
+            Some(&old_head),
+            Some(&new_good),
+            true,
+        )],
+    )
+    .await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        response.judgements[0].reason
+    );
+
+    // Rewinding to an ancestor introduces no commits, so the legacy bad
+    // metadata must not block the force push.
+    let response = pre_receive(
+        &harness,
+        &widget.storage_key,
+        context.clone(),
+        vec![ref_command(
+            "refs/heads/main",
+            Some(&old_head),
+            Some(&root),
+            true,
+        )],
+    )
+    .await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        response.judgements[0].reason
+    );
+
+    // A genuinely new bad commit is still rejected.
+    let response = pre_receive(
+        &harness,
+        &widget.storage_key,
+        context,
+        vec![ref_command(
+            "refs/heads/main",
+            Some(&old_head),
+            Some(&new_bad),
+            true,
+        )],
+    )
+    .await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Refuse as i32
+    );
+    assert!(response.judgements[0].reason.contains("author email"));
+    assert!(response.judgements[0].reason.contains("commit-metadata"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_name_patterns_are_full_match_and_disabled_rules_are_skipped() -> Result<()> {
+    let (harness, org) = harness_with_widget().await?;
+    write_rules(
+        &harness,
+        &org,
+        r#"
+[[rule]]
+name = "branch-allowlist"
+enforcement = "active"
+branch_patterns = ["release/*"]
+branch_name_patterns = ["release/[0-9]+"]
+
+[[rule]]
+name = "disabled-tag"
+enforcement = "disabled"
+tag_patterns = ["v*"]
+restrict_updates = true
+restrict_deletions = true
+"#,
+    )
+    .await?;
+    regrant_maintainer(&harness, &org).await?;
+    let widget = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+    let context = authorize_context(
+        &harness,
+        "/acme/widget",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let generated = "9".repeat(40);
+    let old = "1".repeat(40);
+    let new = "2".repeat(40);
+    let response = pre_receive(
+        &harness,
+        &widget.storage_key,
+        context,
+        vec![
+            ref_command("refs/heads/release/123", None, Some(&generated), false),
+            ref_command("refs/heads/release/123x", None, Some(&generated), false),
+            ref_command("refs/heads/release/x", None, Some(&generated), false),
+            ref_command("refs/tags/v1.0.0", Some(&old), Some(&new), false),
+            ref_command("refs/tags/v1.0.0", Some(&old), None, false),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        response.judgements[0].reason
+    );
+    for index in 1..3 {
+        let judgement = &response.judgements[index];
+        assert_eq!(
+            judgement.judgement,
+            hook::Judgement::Refuse as i32,
+            "full-match violation must be refused at index {index}: {}",
+            judgement.reason
+        );
+        assert!(judgement.reason.contains("branch name"));
+        assert!(judgement.reason.contains("branch-allowlist"));
+    }
+    for index in 3..5 {
+        assert_eq!(
+            response.judgements[index].judgement,
+            hook::Judgement::Allow as i32,
+            "disabled rule must not block index {index}: {}",
+            response.judgements[index].reason
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_branch_rule_follows_renamed_default_branch() -> Result<()> {
+    let (harness, org) = harness_with_widget().await?;
+    write_rules(
+        &harness,
+        &org,
+        r#"
+[[rule]]
+name = "lock-default"
+enforcement = "active"
+default_branch = true
+restrict_updates = true
+restrict_deletions = true
+"#,
+    )
+    .await?;
+    regrant_maintainer(&harness, &org).await?;
+    let widget = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+    let context = authorize_context(
+        &harness,
+        "/acme/widget",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let old = "1".repeat(40);
+    let new = "2".repeat(40);
+    let response = pre_receive(
+        &harness,
+        &widget.storage_key,
+        context.clone(),
+        vec![
+            ref_command("refs/heads/main", Some(&old), Some(&new), false),
+            ref_command("refs/heads/trunk", Some(&old), Some(&new), false),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Refuse as i32
+    );
+    assert!(response.judgements[0].reason.contains("lock-default"));
+    assert_eq!(
+        response.judgements[1].judgement,
+        hook::Judgement::Allow as i32,
+        "{}",
+        response.judgements[1].reason
+    );
+
+    let renamed = patch_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget",
+        Some("alice-owner"),
+        &json!({ "default_branch": "trunk" }),
+    )
+    .await?;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    let widget = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+    assert_eq!(widget.default_branch, "refs/heads/trunk");
+    regrant_maintainer(&harness, &org).await?;
+    let context = authorize_context(
+        &harness,
+        "/acme/widget",
+        Some("maintainer"),
+        hook::Access::Write,
+    )
+    .await?;
+    let response = pre_receive(
+        &harness,
+        &widget.storage_key,
+        context,
+        vec![
+            ref_command("refs/heads/main", Some(&old), Some(&new), false),
+            ref_command("refs/heads/trunk", Some(&old), Some(&new), false),
+            ref_command("refs/heads/trunk", Some(&old), None, false),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        response.judgements[0].judgement,
+        hook::Judgement::Allow as i32,
+        "old default branch is no longer targeted: {}",
+        response.judgements[0].reason
+    );
+    for index in 1..3 {
+        let judgement = &response.judgements[index];
+        assert_eq!(
+            judgement.judgement,
+            hook::Judgement::Refuse as i32,
+            "renamed default branch action {index} must be refused: {}",
+            judgement.reason
+        );
+        assert!(judgement.reason.contains("lock-default"));
+    }
     Ok(())
 }

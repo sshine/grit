@@ -3867,37 +3867,95 @@ async fn evaluate_rules_for_command(
     Ok(())
 }
 
+async fn commit_for_rules(
+    state: &AppState,
+    repo: &RepoRecord,
+    id: &str,
+) -> Result<crate::enroute::CommitView, String> {
+    let view = state
+        .backend
+        .list_commits(&repo.storage_key, id, 1, None, None)
+        .await
+        .map_err(|error| format!("cannot inspect commit `{id}` for rules: {error}"))?;
+    view.commits
+        .into_iter()
+        .find(|commit| commit.id == id)
+        .ok_or_else(|| {
+            format!("cannot inspect commit `{id}` for rules: backend returned no matching commit")
+        })
+}
+
+/// Commits reachable from `new_id` that are not reachable from `old_id`.
+///
+/// A normal fast-forward visits only the new commits before reaching `old_id`.
+/// Force pushes that rewind or rewrite history fall back to excluding the full
+/// reachable set of `old_id`, so pre-existing commits are never re-checked.
 async fn introduced_commits(
     state: &AppState,
     repo: &RepoRecord,
     old_id: Option<&str>,
     new_id: &str,
 ) -> Result<Vec<crate::enroute::CommitView>, String> {
+    let mut collected: std::collections::BTreeMap<String, crate::enroute::CommitView> =
+        std::collections::BTreeMap::new();
     let mut seen = HashSet::new();
     let mut stack = vec![new_id.to_string()];
-    let mut commits = Vec::new();
     while let Some(id) = stack.pop() {
         if Some(id.as_str()) == old_id || !seen.insert(id.clone()) {
             continue;
         }
-        let view = state
-            .backend
-            .list_commits(&repo.storage_key, &id, 1, None, None)
-            .await
-            .map_err(|error| format!("cannot inspect commit `{id}` for rules: {error}"))?;
-        let Some(commit) = view.commits.iter().find(|commit| commit.id == id) else {
-            return Err(format!(
-                "cannot inspect commit `{id}` for rules: backend returned no matching commit"
-            ));
+        let commit = commit_for_rules(state, repo, &id).await?;
+        for parent in &commit.parent_ids {
+            stack.push(parent.clone());
+        }
+        collected.insert(id, commit);
+    }
+    let Some(old_id) = old_id else {
+        return Ok(collected.into_values().collect());
+    };
+
+    // Fast path: if every collected commit descends from `old_id`, none is
+    // reachable from the old head and no old-history walk is needed.
+    let mut reaches_old = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, commit) in &collected {
+            if !reaches_old.contains(id)
+                && commit
+                    .parent_ids
+                    .iter()
+                    .any(|parent| parent == old_id || reaches_old.contains(parent))
+            {
+                reaches_old.insert(id.clone());
+                changed = true;
+            }
+        }
+    }
+    if reaches_old.len() == collected.len() {
+        return Ok(collected.into_values().collect());
+    }
+
+    // Slow path: collect everything reachable from the old head so commits
+    // shared with an unrelated new history are excluded.
+    let mut old_reachable = HashSet::new();
+    let mut stack = vec![old_id.to_string()];
+    while let Some(id) = stack.pop() {
+        if !old_reachable.insert(id.clone()) {
+            continue;
+        }
+        let commit = match collected.get(&id) {
+            Some(commit) => commit.clone(),
+            None => commit_for_rules(state, repo, &id).await?,
         };
         for parent in &commit.parent_ids {
-            if Some(parent.as_str()) != old_id {
+            if !old_reachable.contains(parent) {
                 stack.push(parent.clone());
             }
         }
-        commits.push(commit.clone());
     }
-    Ok(commits)
+    collected.retain(|id, _| !old_reachable.contains(id));
+    Ok(collected.into_values().collect())
 }
 
 async fn generate_release_notes(

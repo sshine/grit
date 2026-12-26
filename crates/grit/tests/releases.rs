@@ -1475,3 +1475,234 @@ async fn immutable_releases_lock_published_release_assets_tag_and_deletion() -> 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn immutable_releases_lock_published_prereleases_after_publish_while_metadata_stays_editable()
+-> Result<()> {
+    let (harness, _org, repo) = setup_release_harness().await?;
+    harness.store.set_repo_immutable_releases(repo.id, true)?;
+    harness.backend.set_refs(
+        vec![
+            ref_view("refs/heads/main", &"1".repeat(40)),
+            ref_view("refs/tags/v1.0.0-rc.1", &"3".repeat(40)),
+            ref_view("refs/tags/v2.0.0-rc.1", &"4".repeat(40)),
+        ],
+        "refs/heads/main",
+    );
+    let collection = "/api/v1/orgs/acme/repos/widget/releases";
+
+    // A draft release, including a prerelease, is fully mutable before it is
+    // published even in an immutable repository.
+    let draft = post_json(
+        &harness.router,
+        collection,
+        Some("alice-owner"),
+        &json!({
+            "tag_name": "v1.0.0-rc.1",
+            "title": "Release candidate",
+            "draft": true,
+            "prerelease": true
+        }),
+    )
+    .await?;
+    assert_eq!(draft.status, StatusCode::CREATED, "{}", draft.text());
+    let id = draft.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("draft id missing"))?;
+    let asset_uri =
+        format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets?name=rc-draft.bin");
+    let draft_upload = send_raw(
+        &harness.router,
+        Method::POST,
+        &asset_uri,
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"draft bytes".to_vec(),
+    )
+    .await?;
+    assert_eq!(
+        draft_upload.status,
+        StatusCode::CREATED,
+        "{}",
+        draft_upload.text()
+    );
+    let draft_asset_id = draft_upload.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("draft asset id missing"))?;
+    let draft_asset_delete = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets/{draft_asset_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(draft_asset_delete.status, StatusCode::NO_CONTENT);
+
+    // Publishing transitions the prerelease into the locked state.
+    let published = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({ "draft": false }),
+    )
+    .await?;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+    assert_eq!(published.json()?["prerelease"], true);
+    assert!(!published.json()?["draft"].as_bool().unwrap_or(true));
+
+    let locked_upload = send_raw(
+        &harness.router,
+        Method::POST,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets?name=locked.bin"),
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"locked".to_vec(),
+    )
+    .await?;
+    assert_eq!(locked_upload.status, StatusCode::CONFLICT);
+    assert!(locked_upload.text().contains("immutable"));
+
+    // Directly creating a published prerelease also starts locked.
+    let direct = post_json(
+        &harness.router,
+        collection,
+        Some("alice-owner"),
+        &json!({
+            "tag_name": "v2.0.0-rc.1",
+            "title": "Direct candidate",
+            "prerelease": true
+        }),
+    )
+    .await?;
+    assert_eq!(direct.status, StatusCode::CREATED, "{}", direct.text());
+    let direct_id = direct.json()?["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("direct id missing"))?;
+    let direct_upload = send_raw(
+        &harness.router,
+        Method::POST,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{direct_id}/assets?name=direct.bin"),
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"direct".to_vec(),
+    )
+    .await?;
+    assert_eq!(
+        direct_upload.status,
+        StatusCode::CONFLICT,
+        "{}",
+        direct_upload.text()
+    );
+    let direct_delete = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{direct_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(direct_delete.status, StatusCode::CONFLICT);
+
+    // Metadata edits remain allowed on a published prerelease and do not
+    // unlock tag, draft, asset, or deletion mutations.
+    let metadata = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({
+            "title": "Candidate updated",
+            "body": "Updated prerelease notes",
+            "prerelease": false
+        }),
+    )
+    .await?;
+    assert_eq!(metadata.status, StatusCode::OK, "{}", metadata.text());
+    let metadata_json = metadata.json()?;
+    assert_eq!(metadata_json["title"], "Candidate updated");
+    assert_eq!(metadata_json["body"], "Updated prerelease notes");
+    assert_eq!(metadata_json["prerelease"], false);
+    let restore_prerelease = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({ "prerelease": true }),
+    )
+    .await?;
+    assert_eq!(restore_prerelease.status, StatusCode::OK);
+    assert_eq!(restore_prerelease.json()?["prerelease"], true);
+
+    for (uri, method, payload) in [
+        (
+            format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets?name=still-locked.bin"),
+            Method::POST,
+            Some(b"still locked".to_vec()),
+        ),
+        (
+            format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+            Method::DELETE,
+            None,
+        ),
+        (
+            format!("/api/v1/orgs/acme/repos/widget/releases/{id}?cleanup_tag=true"),
+            Method::DELETE,
+            None,
+        ),
+    ] {
+        let response = send_raw(
+            &harness.router,
+            method,
+            &uri,
+            Some("alice-owner"),
+            "application/octet-stream",
+            payload.unwrap_or_default(),
+        )
+        .await?;
+        assert_eq!(
+            response.status,
+            StatusCode::CONFLICT,
+            "{uri}: {}",
+            response.text()
+        );
+        assert!(response.text().contains("immutable"), "{}", response.text());
+    }
+    let retag = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({ "tag_name": "v2.0.0-rc.1" }),
+    )
+    .await?;
+    assert_eq!(retag.status, StatusCode::CONFLICT);
+    let revert = patch_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+        &json!({ "draft": true }),
+    )
+    .await?;
+    assert_eq!(revert.status, StatusCode::CONFLICT);
+
+    // Disabling immutability allows the previously published prerelease to be
+    // mutated again.
+    harness.store.set_repo_immutable_releases(repo.id, false)?;
+    let unlocked_upload = send_raw(
+        &harness.router,
+        Method::POST,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}/assets?name=unlocked.bin"),
+        Some("alice-owner"),
+        "application/octet-stream",
+        b"unlocked".to_vec(),
+    )
+    .await?;
+    assert_eq!(
+        unlocked_upload.status,
+        StatusCode::CREATED,
+        "{}",
+        unlocked_upload.text()
+    );
+    let unlocked_delete = delete(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/releases/{id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(unlocked_delete.status, StatusCode::NO_CONTENT);
+    Ok(())
+}

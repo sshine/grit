@@ -5,10 +5,12 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use common::{Harness, authorize_context, grant_org_repo_admin, pre_receive, ref_command};
+use common::{
+    Harness, authorize_context, grant_org_repo_admin, post_json, pre_receive, put_json, ref_command,
+};
 use grit::config_files::{self, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE};
 use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, FileMode, GitBackend};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn write_tree(root: &Path, files: &[(&str, &str)]) -> Result<()> {
     for (relative, content) in files {
@@ -621,5 +623,238 @@ fn ensure_eq_reports(left: &str, right: &str) -> Result<()> {
     if left != right {
         anyhow::bail!("reports differ\n--- left ---\n{left}\n--- right ---\n{right}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_and_pre_receive_report_invalid_immutable_and_config_from_conflicts() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    grant_org_repo_admin(&harness.store, &org, "user:alice")?;
+    harness.state.gitops.initialize(None).await?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "widget", "visibility": "public" }),
+    )
+    .await?;
+    ensure!(
+        created.status == axum::http::StatusCode::CREATED,
+        "{}",
+        created.text()
+    );
+    let widget = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let head = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .last()
+        .map(|commit| commit.id.clone())
+        .ok_or_else(|| anyhow!("missing config head"))?;
+    let latest = harness.backend.latest_files(&config_repo.storage_key);
+    let mut invalid_files: BTreeMap<String, String> = latest
+        .iter()
+        .filter(|(path, _)| path.ends_with(".toml"))
+        .map(|(path, content)| Ok((path.clone(), String::from_utf8(content.clone())?)))
+        .collect::<Result<_>>()?;
+    let widget_path = config_files::repo_file_path("widget");
+    let invalid_widget = format!(
+        "[repo]\ndescription = \"\"\nstorage_key = \"{}\"\nvisibility = \"public\"\ndefault_branch = \"main\"\narchived = false\nimmutable_releases = \"yes\"\n",
+        widget.storage_key
+    );
+    invalid_files.insert(widget_path.clone(), invalid_widget.clone());
+    let child_conflict = r#"[[rule]]
+name = "child-rule"
+enforcement = "active"
+default_branch = true
+restrict_deletions = true
+"#;
+    let conflicting_child = "[repo]\nconfig_from = \"widget\"\nstorage_key = \"repo-child\"\nimmutable_releases = true\n";
+    invalid_files.insert(
+        config_files::repo_file_path("child"),
+        conflicting_child.to_string(),
+    );
+    invalid_files.insert(
+        config_files::rule_file_path("child"),
+        child_conflict.to_string(),
+    );
+    let engine_report = grit::config_validate::validate_config_files(
+        grit::config_validate::ConfigKind::Org,
+        &invalid_files,
+    )
+    .render_human();
+    ensure!(
+        engine_report.contains("error[config::wrong-type]"),
+        "engine report: {engine_report}"
+    );
+    ensure!(
+        engine_report.contains("immutable_releases"),
+        "engine report: {engine_report}"
+    );
+    ensure!(
+        engine_report.contains("error[config::config-from-conflict]"),
+        "engine report: {engine_report}"
+    );
+    ensure!(
+        engine_report.contains("error[config::config-from-rules]"),
+        "engine report: {engine_report}"
+    );
+
+    // The config API rejects the same wrong type with the progressive report.
+    let api_invalid = put_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": head,
+            "files": [{ "path": widget_path, "content": invalid_widget }],
+        }),
+    )
+    .await?;
+    ensure!(
+        api_invalid.status == axum::http::StatusCode::BAD_REQUEST,
+        "{}",
+        api_invalid.text()
+    );
+    ensure!(
+        api_invalid.text().contains("config::wrong-type"),
+        "{}",
+        api_invalid.text()
+    );
+    ensure!(
+        api_invalid.text().contains("immutable_releases"),
+        "{}",
+        api_invalid.text()
+    );
+
+    // config_from conflicts for immutable_releases and rules are rejected by
+    // the API before any commit is made.
+    let api_conflict = put_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/_config/config",
+        Some("alice-owner"),
+        &json!({
+            "base_commit": head,
+            "files": [
+                {
+                    "path": config_files::repo_file_path("child"),
+                    "content": conflicting_child
+                },
+                {
+                    "path": config_files::rule_file_path("child"),
+                    "content": child_conflict
+                }
+            ],
+        }),
+    )
+    .await?;
+    ensure!(
+        api_conflict.status == axum::http::StatusCode::BAD_REQUEST,
+        "{}",
+        api_conflict.text()
+    );
+    let conflict_text = api_conflict.text();
+    ensure!(
+        conflict_text.contains("config::config-from-conflict"),
+        "{}",
+        conflict_text
+    );
+    ensure!(
+        conflict_text.contains("immutable_releases"),
+        "{}",
+        conflict_text
+    );
+    ensure!(
+        conflict_text.contains("config::config-from-rules"),
+        "{}",
+        conflict_text
+    );
+    ensure!(
+        conflict_text.contains("rules/child.toml"),
+        "{}",
+        conflict_text
+    );
+
+    // pre_receive validates the pushed tree with the same report.
+    let author = CommitIdentity {
+        name: "alice".to_string(),
+        email: "alice@oidc.invalid".to_string(),
+    };
+    let created = harness
+        .backend
+        .create_commit(
+            &config_repo.storage_key,
+            "refs/heads/main",
+            Some(ExpectedOld::Commit(head.clone())),
+            "Break immutable_releases type",
+            &author,
+            vec![
+                FileChange::Put {
+                    path: widget_path,
+                    content: invalid_widget.as_bytes().to_vec(),
+                    mode: FileMode::Regular,
+                },
+                FileChange::Put {
+                    path: config_files::repo_file_path("child"),
+                    content: conflicting_child.as_bytes().to_vec(),
+                    mode: FileMode::Regular,
+                },
+                FileChange::Put {
+                    path: config_files::rule_file_path("child"),
+                    content: child_conflict.as_bytes().to_vec(),
+                    mode: FileMode::Regular,
+                },
+            ],
+        )
+        .await?;
+    let context = authorize_context(
+        &harness,
+        "/acme/_config",
+        Some("alice-owner"),
+        grit::proto::enroute::hook::v1alpha1::Access::Write,
+    )
+    .await?;
+    let refused = pre_receive(
+        &harness,
+        &config_repo.storage_key,
+        context,
+        vec![ref_command(
+            "refs/heads/main",
+            Some(&head),
+            Some(&created.commit_id),
+            false,
+        )],
+    )
+    .await?;
+    ensure_eq_reports(
+        refused.judgements[0].reason.trim_end(),
+        engine_report.trim_end(),
+    )?;
+    ensure!(
+        refused.judgements[0].reason.contains("config::wrong-type"),
+        "{}",
+        refused.judgements[0].reason
+    );
+    ensure!(
+        refused.judgements[0]
+            .reason
+            .contains("config::config-from-conflict"),
+        "{}",
+        refused.judgements[0].reason
+    );
+    ensure!(
+        refused.judgements[0]
+            .reason
+            .contains("config::config-from-rules"),
+        "{}",
+        refused.judgements[0].reason
+    );
     Ok(())
 }
