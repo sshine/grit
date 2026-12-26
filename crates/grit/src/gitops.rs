@@ -19,7 +19,7 @@ use crate::config_files::{
     is_reserved_repo_name, repo_file_path,
 };
 use crate::enroute::{
-    BackendError, CommitIdentity, CreatedCommit, ExpectedOld, FileChange, GitBackend,
+    BackendError, CommitIdentity, CreatedCommit, ExpectedOld, FileChange, FileMode, GitBackend,
 };
 use crate::model::{Action, BindingRecord, OrgRecord, RepoRecord, VisibilityPreset};
 use crate::rbac_migrations;
@@ -291,6 +291,7 @@ impl GitOps {
                 .map(|(path, content)| FileChange::Put {
                     path: path.clone(),
                     content: content.as_bytes().to_vec(),
+                    mode: FileMode::Regular,
                 })
                 .collect();
             self.backend
@@ -371,6 +372,7 @@ impl GitOps {
                 .map(|(path, content)| FileChange::Put {
                     path: path.clone(),
                     content: content.as_bytes().to_vec(),
+                    mode: FileMode::Regular,
                 })
                 .collect();
             self.backend
@@ -396,10 +398,11 @@ impl GitOps {
             let Ok(value) = toml::from_str::<toml::Value>(&content) else {
                 continue;
             };
-            let has_description = value
-                .get("repo")
-                .and_then(toml::Value::as_table)
-                .is_some_and(|table| table.contains_key("description"));
+            let repo_table = value.get("repo").and_then(toml::Value::as_table);
+            if repo_table.is_some_and(|table| table.contains_key("config_from")) {
+                continue;
+            }
+            let has_description = repo_table.is_some_and(|table| table.contains_key("description"));
             if has_description {
                 continue;
             }
@@ -550,6 +553,7 @@ impl GitOps {
                     description: repo.description.clone(),
                     storage_key: Some(repo.storage_key.clone()),
                     extends: None,
+                    config_from: None,
                     visibility: Some(repo.visibility.clone()),
                     default_branch: Some(repo.default_branch.clone()),
                     archived: Some(repo.archived),
@@ -645,6 +649,94 @@ impl GitOps {
         }
     }
 
+    /// Read a source repository's default-branch tree into file changes for a
+    /// new initial commit, copying content without history. File modes that
+    /// Enroute supports (regular, executable, symlink) are preserved. Any
+    /// failure before the commit is returned without a partial copy.
+    pub async fn snapshot_template_content(
+        &self,
+        source: &RepoRecord,
+    ) -> Result<Vec<FileChange>, GitOpsError> {
+        let refs = self.backend.list_refs(&source.storage_key).await?;
+        let Some(reference) = refs
+            .refs
+            .iter()
+            .find(|reference| reference.name == source.default_branch)
+        else {
+            let detail = if refs.refs.is_empty() {
+                "the repository is empty (no commits)"
+            } else {
+                "the default branch is missing"
+            };
+            return Err(GitOpsError::Config(format!(
+                "template repository `{}/{}` has no `{}` branch to copy: {detail}",
+                source.org, source.name, source.default_branch
+            )));
+        };
+        if reference.object_id.is_empty() {
+            return Err(GitOpsError::Config(format!(
+                "template repository `{}/{}` branch `{}` has no commit to copy",
+                source.org, source.name, source.default_branch
+            )));
+        }
+        let revision = &reference.object_id;
+        let tree = self
+            .backend
+            .list_tree(&source.storage_key, revision, "", Some(0))
+            .await?;
+        if tree.truncated {
+            return Err(GitOpsError::Config(format!(
+                "template repository `{}/{}` tree is truncated; refusing a partial content copy",
+                source.org, source.name
+            )));
+        }
+        let blobs = tree
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "blob")
+            .collect::<Vec<_>>();
+        if blobs.is_empty() {
+            return Err(GitOpsError::Config(format!(
+                "template repository `{}/{}` branch `{}` has no files to copy",
+                source.org, source.name, source.default_branch
+            )));
+        }
+        let mut changes = Vec::with_capacity(blobs.len());
+        for entry in blobs {
+            let blob = match self
+                .backend
+                .get_blob(&source.storage_key, &format!("{revision}:{}", entry.path))
+                .await
+            {
+                Ok(blob) => blob,
+                Err(BackendError::TooLarge(size)) => {
+                    return Err(GitOpsError::Config(format!(
+                        "cannot copy template repository `{}/{}`: file `{}` is {size} bytes, exceeding the 8 MiB blob limit; no files were copied",
+                        source.org, source.name, entry.path
+                    )));
+                }
+                Err(error) => return Err(GitOpsError::Backend(error)),
+            };
+            let mode = match entry.file_mode.as_str() {
+                "regular" | "unspecified" | "" => FileMode::Regular,
+                "executable" => FileMode::Executable,
+                "symlink" => FileMode::Symlink,
+                other => {
+                    return Err(GitOpsError::Config(format!(
+                        "cannot copy template repository `{}/{}`: file `{}` has unsupported mode `{other}`",
+                        source.org, source.name, entry.path
+                    )));
+                }
+            };
+            changes.push(FileChange::Put {
+                path: entry.path.clone(),
+                content: blob.bytes,
+                mode,
+            });
+        }
+        Ok(changes)
+    }
+
     pub async fn preview_push(
         &self,
         org: &OrgRecord,
@@ -657,6 +749,9 @@ impl GitOps {
             None => BTreeMap::new(),
         };
         let new_files = self.read_tree_files(repo, new_revision).await?;
+        if org.name != ROOT_ORG {
+            check_config_from_source_stability(&old_files, &new_files)?;
+        }
         self.validate_files(org, &new_files)?;
         if org.name != ROOT_ORG {
             check_storage_key_stability(&old_files, &new_files)?;
@@ -717,6 +812,9 @@ impl GitOps {
                 "configuration already exists".to_string(),
             ));
         }
+        if org.name != ROOT_ORG {
+            check_config_from_source_stability(&old_files, new_files)?;
+        }
         self.validate_files(org, new_files)?;
         if org.name != ROOT_ORG && !allow_delete {
             check_storage_key_stability(&old_files, new_files)?;
@@ -742,6 +840,7 @@ impl GitOps {
                 changes.push(FileChange::Put {
                     path: path.clone(),
                     content: content.as_bytes().to_vec(),
+                    mode: FileMode::Regular,
                 });
             }
         }
@@ -969,6 +1068,7 @@ impl GitOps {
         let change = FileChange::Put {
             path: ROOT_ORGS_FILE.to_string(),
             content: files[ROOT_ORGS_FILE].as_bytes().to_vec(),
+            mode: FileMode::Regular,
         };
         self.backend
             .create_commit(
@@ -1039,6 +1139,7 @@ impl GitOps {
                 vec![FileChange::Put {
                     path: ROOT_ORGS_FILE.to_string(),
                     content: files[ROOT_ORGS_FILE].as_bytes().to_vec(),
+                    mode: FileMode::Regular,
                 }],
             )
             .await?;
@@ -1172,6 +1273,7 @@ impl GitOps {
                 description: config_repo.description.clone(),
                 storage_key: Some(config_repo.storage_key.clone()),
                 extends: None,
+                config_from: None,
                 visibility: Some(config_repo.visibility.clone()),
                 default_branch: Some(config_repo.default_branch.clone()),
                 archived: Some(config_repo.archived),
@@ -1482,6 +1584,32 @@ fn dedup_specs(mut specs: Vec<BindingSpec>) -> Vec<BindingSpec> {
         a.subject == b.subject && a.action == b.action && a.ref_pattern == b.ref_pattern
     });
     specs
+}
+
+fn check_config_from_source_stability(
+    old_files: &BTreeMap<String, String>,
+    new_files: &BTreeMap<String, String>,
+) -> Result<(), GitOpsError> {
+    for (path, content) in old_files {
+        let Some(rest) = path.strip_prefix("repos/") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(".toml") else {
+            continue;
+        };
+        let repo: RepoFile = toml::from_str(content)
+            .map_err(|error| GitOpsError::Config(format!("parse {path}: {error}")))?;
+        let Some(source) = repo.repo.config_from.as_deref() else {
+            continue;
+        };
+        let source_path = repo_file_path(source);
+        if old_files.contains_key(&source_path) && !new_files.contains_key(&source_path) {
+            return Err(GitOpsError::Config(format!(
+                "repository `{source}` cannot be removed or renamed while `{name}` uses it as config_from"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_storage_key_stability(

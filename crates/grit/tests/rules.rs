@@ -229,6 +229,7 @@ message_subject = ["^(feat|fix): .+"]
             email: email.to_string(),
         },
         files: BTreeMap::new(),
+        modes: BTreeMap::new(),
     };
     let mut base_commit = author("old@example.com", "old");
     base_commit.id = base.clone();
@@ -705,7 +706,7 @@ async fn rules_api_validation_permissions_cas_and_mutation_gate() -> Result<()> 
         "diagnostics missing: {invalid_text}"
     );
     assert!(
-        invalid_text.contains("error[config::invalid-rule]"),
+        invalid_text.contains("error[config::missing-rule-restriction]"),
         "diagnostics code missing: {invalid_text}"
     );
     assert!(
@@ -1137,7 +1138,7 @@ async fn rules_html_validation_errors_permissions_cas_and_mutation_gate() -> Res
     let invalid_html = invalid.text();
     assert!(invalid_html.contains("form-error"));
     assert!(invalid_html.contains("Configuration validation failed (org)"));
-    assert!(invalid_html.contains("error[config::invalid-rule]"));
+    assert!(invalid_html.contains("error[config::missing-rule-restriction]"));
     assert!(invalid_html.contains("rules/widget.toml"));
     assert!(invalid_html.contains("defines no restrictions"));
     assert!(invalid_html.contains("value=\"broken\""));

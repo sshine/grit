@@ -223,6 +223,23 @@ impl VisibilityArg {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TemplateConfigArg {
+    Copy,
+    Sync,
+    None,
+}
+
+impl TemplateConfigArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            TemplateConfigArg::Copy => "copy",
+            TemplateConfigArg::Sync => "sync",
+            TemplateConfigArg::None => "none",
+        }
+    }
+}
+
 #[derive(clap::Args, Debug)]
 struct OrgArgs {
     #[command(subcommand)]
@@ -340,6 +357,16 @@ enum RepoCommand {
         visibility: Option<VisibilityArg>,
         #[arg(long)]
         default_branch: Option<String>,
+        /// Template repository name in the same organisation.
+        #[arg(long)]
+        template: Option<String>,
+        /// Template configuration handling: copy snapshot, live config_from
+        /// sync, or none.
+        #[arg(long, value_enum, default_value_t = TemplateConfigArg::Copy)]
+        template_config: TemplateConfigArg,
+        /// Copy the template default-branch files into an initial commit.
+        #[arg(long)]
+        template_content: bool,
     },
     Show {
         #[arg(long)]
@@ -2067,6 +2094,9 @@ async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {
             description,
             visibility,
             default_branch,
+            template,
+            template_config,
+            template_content,
         } => {
             let segments = vec!["api", "v1", "orgs", org.as_str(), "repos"];
             let mut body = Map::new();
@@ -2079,6 +2109,16 @@ async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {
             }
             if let Some(default_branch) = default_branch {
                 body.insert("default_branch".to_string(), json!(default_branch));
+            }
+            if let Some(template) = template {
+                body.insert(
+                    "template".to_string(),
+                    json!({
+                        "repo": template,
+                        "config": template_config.as_str(),
+                        "content": template_content,
+                    }),
+                );
             }
             client
                 .send(

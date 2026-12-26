@@ -1521,6 +1521,54 @@ struct RepoBindingPath {
     id: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TemplateConfigMode {
+    /// Snapshot the template's resolved configuration at creation time.
+    #[default]
+    Copy,
+    /// Resolve configuration live through `config_from`.
+    Sync,
+    /// Do not copy or sync configuration.
+    None,
+}
+
+impl TemplateConfigMode {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "copy" => Ok(TemplateConfigMode::Copy),
+            "sync" => Ok(TemplateConfigMode::Sync),
+            "none" => Ok(TemplateConfigMode::None),
+            other => Err(format!(
+                "invalid template config mode `{other}`: use `copy`, `sync` or `none`"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct CreateRepoTemplate {
+    /// Source repository name in the same organisation.
+    pub(crate) repo: String,
+    /// How repository configuration is taken from the template: `copy` takes a
+    /// point-in-time snapshot, `sync` writes `config_from` for live tracking,
+    /// and `none` does not copy configuration.
+    #[serde(default)]
+    pub(crate) config: TemplateConfigMode,
+    /// Copy the template's default-branch files into an initial commit of the
+    /// new repository (content is point-in-time only).
+    #[serde(default)]
+    pub(crate) content: bool,
+}
+
+pub(crate) struct CreateRepoOptions {
+    pub name: String,
+    pub description: Option<String>,
+    pub visibility: Option<VisibilityPreset>,
+    pub default_branch: Option<String>,
+    pub template: Option<CreateRepoTemplate>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct CreateRepoBody {
     /// Repository name: ASCII letters, digits, `.`, `_` and `-`, up to 100 characters.
@@ -1535,6 +1583,10 @@ struct CreateRepoBody {
     /// Optional repository description; at most 350 characters.
     #[serde(default)]
     description: Option<String>,
+    /// Optional template repository selection. Omit for the ordinary empty
+    /// repository with explicitly provided settings.
+    #[serde(default)]
+    template: Option<CreateRepoTemplate>,
 }
 
 fn validate_repo_name(name: &str) -> Result<(), ApiError> {
@@ -1579,45 +1631,142 @@ pub(crate) async fn create_repo_for_org(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,
-    name: &str,
-    description: &str,
-    visibility: VisibilityPreset,
-    default_branch: &str,
+    options: CreateRepoOptions,
     headers: &HeaderMap,
 ) -> Result<RepoRecord, ApiError> {
-    validate_repo_name(name)?;
-    if config_files::is_reserved_repo_name(name) {
+    validate_repo_name(&options.name)?;
+    if config_files::is_reserved_repo_name(&options.name) {
         return Err(ApiError::conflict(format!(
-            "repository name `{name}` is reserved"
+            "repository name `{}` is reserved",
+            options.name
         )));
     }
     require_allowed(state, identity, org, None, Action::RepoCreate, None)?;
     require_mutations_enabled(state, headers)?;
-    config_files::validate_repo_description(description)?;
-    let default_branch = normalize_branch(default_branch)?;
-    if state.store.find_repo(&org.name, name)?.is_some() {
+    if state.store.find_repo(&org.name, &options.name)?.is_some() {
         return Err(ApiError::conflict(format!(
             "repository `{}/{}` already exists",
-            org.name, name
+            org.name, options.name
         )));
     }
+    let mut template_content_changes = None;
+    if let Some(template) = &options.template {
+        config_files::validate_repo_name(&template.repo)?;
+        let source = state
+            .store
+            .find_repo(&org.name, &template.repo)?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "template repository `{}/{}` not found",
+                    org.name, template.repo
+                ))
+            })?;
+        require_allowed(
+            state,
+            identity,
+            org,
+            Some(&source),
+            Action::ContentsRead,
+            None,
+        )?;
+        if template.config != TemplateConfigMode::None
+            && (options.description.is_some()
+                || options.visibility.is_some()
+                || options.default_branch.is_some())
+        {
+            return Err(ApiError::bad_request(
+                "template configuration supplies repository settings; omit `description`, `visibility` and `default_branch` or use template config `none`",
+            ));
+        }
+        if template.content {
+            template_content_changes = Some(state.gitops.snapshot_template_content(&source).await?);
+        }
+    }
+    let explicit_branch = if options
+        .template
+        .as_ref()
+        .is_some_and(|template| template.config != TemplateConfigMode::None)
+    {
+        None
+    } else {
+        Some(normalize_branch(
+            options
+                .default_branch
+                .as_deref()
+                .unwrap_or("refs/heads/main"),
+        )?)
+    };
+    let description = options.description.as_deref().unwrap_or_default();
+    if explicit_branch.is_some() {
+        config_files::validate_repo_description(description)?;
+    }
     let (config_repo, head, mut files) = load_org_config(state, org).await?;
-    let repo_file = RepoFile {
-        repo: RepoSection {
-            description: description.to_string(),
-            storage_key: Some(format!("repo-{}", Uuid::new_v4())),
-            extends: None,
-            visibility: Some(visibility.as_str().to_string()),
-            default_branch: Some(default_branch),
-            archived: Some(false),
-            immutable_releases: None,
-        },
-        bindings: Vec::new(),
+    let storage_key = format!("repo-{}", Uuid::new_v4());
+    let (repo_file, rule_file) = match &options.template {
+        Some(template)
+            if matches!(
+                template.config,
+                TemplateConfigMode::Copy | TemplateConfigMode::Sync
+            ) =>
+        {
+            let resolved = config_files::validate_org_files(&files)?;
+            let source = resolved.repos.get(&template.repo).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "template repository `{}/{}` has no repository configuration",
+                    org.name, template.repo
+                ))
+            })?;
+            match template.config {
+                TemplateConfigMode::Copy => {
+                    config_files::snapshot_repo_config(storage_key.clone(), source)
+                }
+                TemplateConfigMode::Sync => (
+                    RepoFile {
+                        repo: RepoSection {
+                            config_from: Some(template.repo.clone()),
+                            storage_key: Some(storage_key.clone()),
+                            ..RepoSection::default()
+                        },
+                        bindings: Vec::new(),
+                    },
+                    None,
+                ),
+                TemplateConfigMode::None => unreachable!(),
+            }
+        }
+        _ => {
+            let branch = explicit_branch
+                .clone()
+                .unwrap_or_else(|| "refs/heads/main".to_string());
+            let visibility = options.visibility.unwrap_or(VisibilityPreset::Private);
+            (
+                RepoFile {
+                    repo: RepoSection {
+                        description: description.to_string(),
+                        storage_key: Some(storage_key.clone()),
+                        extends: None,
+                        config_from: None,
+                        visibility: Some(visibility.as_str().to_string()),
+                        default_branch: Some(branch),
+                        archived: Some(false),
+                        immutable_releases: None,
+                    },
+                    bindings: Vec::new(),
+                },
+                None,
+            )
+        }
     };
     files.insert(
-        config_files::repo_file_path(name),
+        config_files::repo_file_path(&options.name),
         config_files::render_repo_file(&repo_file)?,
     );
+    if let Some(rule_file) = rule_file {
+        files.insert(
+            config_files::rule_file_path(&options.name),
+            crate::rules::render_rule_file(&rule_file)?,
+        );
+    }
     commit_org_config(
         state,
         org,
@@ -1625,14 +1774,34 @@ pub(crate) async fn create_repo_for_org(
         head.as_deref(),
         &files,
         false,
-        &format!("Create repository {}/{}", org.name, name),
+        &format!("Create repository {}/{}", org.name, options.name),
         identity,
     )
     .await?;
-    state
+    let repo = state
         .store
-        .find_repo(&org.name, name)?
-        .ok_or_else(|| ApiError::internal("repository was not projected from configuration"))
+        .find_repo(&org.name, &options.name)?
+        .ok_or_else(|| ApiError::internal("repository was not projected from configuration"))?;
+    if let Some(changes) = template_content_changes {
+        let template_name = options
+            .template
+            .as_ref()
+            .map(|template| template.repo.as_str())
+            .unwrap_or_default();
+        state
+            .backend
+            .create_commit(
+                &repo.storage_key,
+                &repo.default_branch,
+                Some(crate::enroute::ExpectedOld::Absent),
+                &format!("Create repository from template {template_name}"),
+                &identity.commit_identity(),
+                changes,
+            )
+            .await
+            .map_err(map_backend_error)?;
+    }
+    Ok(repo)
 }
 
 async fn create_repo(
@@ -1647,10 +1816,13 @@ async fn create_repo(
         &state,
         &identity,
         &org,
-        &body.name,
-        body.description.as_deref().unwrap_or_default(),
-        body.visibility.unwrap_or(VisibilityPreset::Private),
-        body.default_branch.as_deref().unwrap_or("refs/heads/main"),
+        CreateRepoOptions {
+            name: body.name,
+            description: body.description,
+            visibility: body.visibility,
+            default_branch: body.default_branch,
+            template: body.template,
+        },
         &headers,
     )
     .await?;
@@ -1780,6 +1952,27 @@ async fn patch_repo(
         .remove(&old_path)
         .ok_or_else(|| ApiError::internal(format!("missing configuration for {old_path}")))?;
     let mut repo_file = config_files::parse_repo_file(&old_path, &text)?;
+    if repo_file.repo.config_from.is_some()
+        && (body.default_branch.is_some() || body.description.is_some() || body.archived.is_some())
+    {
+        return Err(ApiError::conflict(format!(
+            "repository `{}/{}` follows config_from and its settings cannot be edited directly; edit the source repository instead",
+            org.name, repo.name
+        )));
+    }
+    if let Some(name) = new_name.as_deref()
+        && name != repo.name
+    {
+        let referrers = config_files::config_from_referrers(&files, &repo.name)?;
+        if !referrers.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "repository `{}/{}` is a config_from source for {}; cannot rename it while referenced",
+                org.name,
+                repo.name,
+                referrers.join(", ")
+            )));
+        }
+    }
     if let Some(branch) = body.default_branch {
         repo_file.repo.default_branch = Some(normalize_branch(&branch)?);
     }
@@ -1837,6 +2030,15 @@ async fn delete_repo(
         ));
     }
     let (config_repo, head, mut files) = load_org_config(&state, &org).await?;
+    let referrers = config_files::config_from_referrers(&files, &repo.name)?;
+    if !referrers.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "repository `{}/{}` is a config_from source for {}; cannot delete it while referenced",
+            org.name,
+            repo.name,
+            referrers.join(", ")
+        )));
+    }
     files.remove(&config_files::repo_file_path(&repo.name));
     commit_org_config(
         &state,
@@ -1886,6 +2088,12 @@ async fn set_visibility(
         .get(&path)
         .ok_or_else(|| ApiError::internal(format!("missing configuration for {path}")))?;
     let mut repo_file = config_files::parse_repo_file(&path, text)?;
+    if repo_file.repo.config_from.is_some() {
+        return Err(ApiError::conflict(format!(
+            "repository `{}/{}` follows config_from and its visibility cannot be set directly",
+            org.name, repo.name
+        )));
+    }
     repo_file.repo.visibility = Some(body.preset.as_str().to_string());
     files.insert(path, config_files::render_repo_file(&repo_file)?);
     commit_org_config(
@@ -2006,6 +2214,12 @@ async fn add_repo_binding(
         .get(&path)
         .ok_or_else(|| ApiError::internal(format!("missing configuration for {path}")))?;
     let mut repo_file = config_files::parse_repo_file(&path, text)?;
+    if repo_file.repo.config_from.is_some() {
+        return Err(ApiError::conflict(format!(
+            "repository `{}/{}` follows config_from and cannot declare bindings directly",
+            org.name, repo.name
+        )));
+    }
     if repo_file.bindings.iter().any(|binding| binding == &spec) {
         return Err(ApiError::conflict("binding already exists"));
     }
@@ -2069,6 +2283,12 @@ async fn delete_repo_binding(
         .get(&path)
         .ok_or_else(|| ApiError::internal(format!("missing configuration for {path}")))?;
     let mut repo_file = config_files::parse_repo_file(&path, text)?;
+    if repo_file.repo.config_from.is_some() {
+        return Err(ApiError::conflict(format!(
+            "repository `{}/{}` follows config_from and its bindings cannot be edited directly",
+            org.name, repo.name
+        )));
+    }
     repo_file.bindings.retain(|spec| {
         !(spec.subject == binding.subject
             && spec.action == binding.action
@@ -4160,7 +4380,11 @@ fn doc_create_repo(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
         .summary("Create repository")
         .description(
             "Create a repository registry entry and its Enroute storage. \
-             Requires `repo:create`.",
+             Requires `repo:create`; selecting a template also requires \
+             `contents:read` on the template repository. The optional \
+             `template` object can snapshot configuration (`copy`), track it \
+             live via `config_from` (`sync`), skip configuration (`none`) and \
+             copy default-branch content into one initial commit.",
         );
     op = required_auth(op);
     op = response::<201, Json<RepoRecord>>(op, "Repository created.");

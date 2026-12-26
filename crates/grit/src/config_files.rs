@@ -174,6 +174,11 @@ pub struct RepoSection {
     /// bindings are inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extends: Option<String>,
+    /// Live configuration source repository in the same organisation. When
+    /// set, this repository resolves all configuration from the source and
+    /// cannot declare other settings, bindings or rules of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,7 +311,94 @@ pub fn render_repo_defaults(defaults: &RepoDefaultsFile) -> Result<String, Strin
 }
 
 pub fn render_repo_file(repo: &RepoFile) -> Result<String, String> {
+    if repo.repo.config_from.is_some() && repo.repo.description.is_empty() {
+        let mut value = toml::Value::try_from(repo)
+            .map_err(|error| format!("render repository config: {error}"))?;
+        if let Some(table) = value.get_mut("repo").and_then(toml::Value::as_table_mut) {
+            table.remove("description");
+        }
+        return toml::to_string_pretty(&value)
+            .map_err(|error| format!("render repository config: {error}"));
+    }
     toml::to_string_pretty(repo).map_err(|error| format!("render repository config: {error}"))
+}
+
+/// Copy a source repository's resolved configuration into an independent
+/// repository file (and optional rules file) for a new snapshot repository.
+///
+/// The new repository gets its own name and storage key but no `extends` or
+/// `config_from` relationship. Destructuring `ResolvedRepo` here makes new
+/// resolved configuration fields fail to compile until snapshot handling is
+/// updated.
+pub fn snapshot_repo_config(
+    storage_key: String,
+    source: &ResolvedRepo,
+) -> (RepoFile, Option<RuleFile>) {
+    let ResolvedRepo {
+        name: _,
+        description,
+        storage_key: _,
+        visibility,
+        default_branch,
+        archived,
+        immutable_releases,
+        bindings,
+        rules,
+        hidden: _,
+    } = source;
+    let repo_file = RepoFile {
+        repo: RepoSection {
+            description: description.clone(),
+            storage_key: Some(storage_key),
+            extends: None,
+            config_from: None,
+            visibility: Some(visibility.as_str().to_string()),
+            default_branch: Some(default_branch.clone()),
+            archived: Some(*archived),
+            immutable_releases: Some(*immutable_releases),
+        },
+        bindings: bindings
+            .iter()
+            .map(|binding| BindingSpec {
+                subject: binding.subject.clone(),
+                action: binding.action.as_str().to_string(),
+                ref_pattern: binding.ref_pattern.clone(),
+            })
+            .collect(),
+    };
+    let rule_file = if rules.is_empty() {
+        None
+    } else {
+        Some(RuleFile {
+            rules: rules.clone(),
+        })
+    };
+    (repo_file, rule_file)
+}
+
+/// Names of repositories in `files` whose `config_from` points at `source`.
+pub fn config_from_referrers(
+    files: &BTreeMap<String, String>,
+    source: &str,
+) -> Result<Vec<String>, String> {
+    let mut referrers = Vec::new();
+    for (path, text) in files {
+        let Some(rest) = path.strip_prefix("repos/") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(".toml") else {
+            continue;
+        };
+        if name == source {
+            continue;
+        }
+        let repo = parse_repo_file(path, text)?;
+        if repo.repo.config_from.as_deref() == Some(source) {
+            referrers.push(name.to_string());
+        }
+    }
+    referrers.sort();
+    Ok(referrers)
 }
 
 pub fn render_orgs_file(orgs: &[String]) -> Result<String, String> {
@@ -565,6 +657,27 @@ fn resolve_repo(
     let file = repo_files
         .get(name)
         .ok_or_else(|| format!("repository `{name}` is not defined"))?;
+    if let Some(source_name) = file.repo.config_from.as_deref() {
+        if source_name == name {
+            return Err(format!(
+                "repository `{name}` cannot use itself as config_from"
+            ));
+        }
+        let source = resolve_repo(source_name, repo_files, rule_files, defaults, stack)?;
+        stack.remove(name);
+        return Ok(ResolvedRepo {
+            name: name.to_string(),
+            description: source.description,
+            storage_key: file.repo.storage_key.clone(),
+            visibility: source.visibility,
+            default_branch: source.default_branch,
+            archived: source.archived,
+            immutable_releases: source.immutable_releases,
+            bindings: source.bindings,
+            rules: source.rules,
+            hidden: is_hidden_repo_name(name),
+        });
+    }
     let own_bindings = file
         .bindings
         .iter()
@@ -932,5 +1045,150 @@ immutable_releases = true
             parsed.repo_defaults.repo.visibility.as_deref(),
             Some("internal")
         );
+    }
+
+    #[test]
+    fn resolves_config_from_source_settings_bindings_rules_and_own_storage_key() {
+        let mut files = org_files();
+        files.insert(
+            repo_file_path("widget").to_string(),
+            r#"
+[repo]
+description = "Template widget"
+storage_key = "repo-widget"
+extends = "base"
+default_branch = "trunk"
+immutable_releases = true
+
+[[binding]]
+subject = "user:bob"
+action = "contents:write"
+"#
+            .to_string(),
+        );
+        files.insert(
+            rule_file_path("widget").to_string(),
+            r#"
+[[rule]]
+name = "protect-trunk"
+enforcement = "active"
+default_branch = true
+restrict_deletions = true
+"#
+            .to_string(),
+        );
+        files.insert(
+            repo_file_path("child").to_string(),
+            r#"
+[repo]
+config_from = "widget"
+storage_key = "repo-child"
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("config_from should resolve");
+        let source = &resolved.repos["widget"];
+        let child = &resolved.repos["child"];
+        assert_eq!(child.name, "child");
+        assert_eq!(child.description, "Template widget");
+        assert_eq!(child.storage_key.as_deref(), Some("repo-child"));
+        assert_eq!(child.visibility, source.visibility);
+        assert_eq!(child.default_branch, "refs/heads/trunk");
+        assert_eq!(child.archived, source.archived);
+        assert!(child.immutable_releases);
+        assert_eq!(child.bindings, source.bindings);
+        assert_eq!(child.rules, source.rules);
+        assert_eq!(child.rules.len(), 1);
+        assert!(!child.hidden);
+    }
+
+    #[test]
+    fn resolves_config_from_chains() {
+        let mut files = org_files();
+        files.insert(
+            repo_file_path("first").to_string(),
+            r#"
+[repo]
+config_from = "base"
+storage_key = "repo-first"
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("chain should resolve");
+        assert_eq!(resolved.repos["first"].visibility, VisibilityPreset::Public);
+        assert_eq!(
+            resolved.repos["first"].storage_key.as_deref(),
+            Some("repo-first")
+        );
+    }
+
+    #[test]
+    fn config_from_file_renders_without_other_settings() {
+        let rendered = render_repo_file(&RepoFile {
+            repo: RepoSection {
+                config_from: Some("widget".to_string()),
+                storage_key: Some("repo-child".to_string()),
+                ..RepoSection::default()
+            },
+            bindings: Vec::new(),
+        })
+        .expect("render config_from file");
+        assert!(rendered.contains("config_from = \"widget\""));
+        assert!(rendered.contains("storage_key = \"repo-child\""));
+        assert!(!rendered.contains("description"));
+        let parsed = parse_repo_file("repos/child.toml", &rendered).expect("parse rendered");
+        assert_eq!(parsed.repo.config_from.as_deref(), Some("widget"));
+        assert_eq!(parsed.repo.storage_key.as_deref(), Some("repo-child"));
+    }
+
+    #[test]
+    fn snapshot_repo_config_copies_resolved_config_independently() {
+        let mut files = org_files();
+        files.insert(
+            repo_file_path("widget").to_string(),
+            r#"
+[repo]
+description = "Snapshot source"
+storage_key = "repo-widget"
+visibility = "public"
+default_branch = "trunk"
+archived = true
+immutable_releases = true
+
+[[binding]]
+subject = "user:bob"
+action = "contents:write"
+"#
+            .to_string(),
+        );
+        files.insert(
+            rule_file_path("widget").to_string(),
+            r#"
+[[rule]]
+name = "protect-trunk"
+enforcement = "active"
+default_branch = true
+restrict_deletions = true
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("source config");
+        let source = &resolved.repos["widget"];
+        let (repo_file, rule_file) = snapshot_repo_config("repo-copy".to_string(), source);
+        assert_eq!(repo_file.repo.description, "Snapshot source");
+        assert_eq!(repo_file.repo.storage_key.as_deref(), Some("repo-copy"));
+        assert_eq!(repo_file.repo.visibility.as_deref(), Some("public"));
+        assert_eq!(
+            repo_file.repo.default_branch.as_deref(),
+            Some("refs/heads/trunk")
+        );
+        assert_eq!(repo_file.repo.archived, Some(true));
+        assert_eq!(repo_file.repo.immutable_releases, Some(true));
+        assert!(repo_file.repo.extends.is_none());
+        assert!(repo_file.repo.config_from.is_none());
+        assert_eq!(repo_file.bindings.len(), 1);
+        let rules = rule_file.expect("rules snapshot");
+        assert_eq!(rules.rules.len(), 1);
+        assert_eq!(rules.rules[0].name, "protect-trunk");
     }
 }

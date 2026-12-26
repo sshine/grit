@@ -107,6 +107,7 @@ default_branch = "main"
 description = ""
 storage_key = "repo-..."   # stable Enroute key, maintained by Grit
 extends = "base"           # optional: inherit settings and bindings from repos/base.toml
+# config_from = "base"     # optional alternative: follow base's configuration live
 visibility = "public"
 default_branch = "main"
 archived = false
@@ -128,6 +129,40 @@ file or removing `[repo]`) is invalid. Deleting a repository is an API
 operation, not a GitOps edit; setting `archived = true` is the GitOps way to
 retire one.
 
+### Templates and `config_from`
+
+Any repository can act as a repository template. Selecting a template when
+creating a repository supports two configuration modes and optional content
+copy:
+
+- **Configuration snapshot (`copy`)**: copies the template's resolved settings
+  (including visibility, default branch, archived and `immutable_releases`),
+  bindings and `rules/<template>.toml` into the new repository's own
+  `repos/<name>.toml` and `rules/<name>.toml`. Later template edits do not
+  affect the new repository.
+- **Live configuration sync (`sync`)**: writes only
+  `config_from = "<template>"` plus the new repository's own `storage_key` into
+  `repos/<name>.toml`. A repository file with `config_from` may not declare any
+  other `[repo]` fields (`description`, `extends`, `visibility`,
+  `default_branch`, `archived`, `immutable_releases`), `[[binding]]` entries, or
+  its own `rules/<name>.toml`; Grit validates these conflicts. The child
+  resolves the template's resolved settings, bindings, rules and immutable
+  release setting, so template changes reconcile onto the child. Self
+  references, cycles and unknown/dangling sources are rejected, and a repository
+  referenced as a `config_from` source cannot be renamed or deleted until
+  references are removed. Every child keeps its own `storage_key`, Git storage
+  and content. `archived` is synced like every other setting.
+- **Content snapshot (`content`)**: copies the template's default-branch tree
+  into a single new initial commit in the new empty repository with the caller's
+  identity and the message `Create repository from template <source>`. No
+  history is copied. Regular, executable and symlink file modes are preserved;
+  missing/empty template branches and blobs over the 8 MiB limit fail clearly
+  without a partial copy. Using a template requires `contents:read` on the
+  template and `repo:create` on the organisation; underscore-prefixed templates
+  use the normal hidden repository rules (`show_hidden`/`--show-hidden`). API
+  requests that select `copy` or `sync` while also sending explicit
+  `description`, `visibility` or `default_branch` values are rejected.
+
 ## Local validation
 
 `grit config validate [PATH]` validates a working tree without contacting the
@@ -146,7 +181,8 @@ it can find, with file/line/column locations, source snippets and caret spans:
    nearest-field suggestion.
 4. **Semantics**: actions, subjects, ref patterns, duplicate bindings, branch
    normalisation, repository inheritance cycles and unknown `extends` targets,
-   visibility presets, storage keys, reserved names and defaults.
+   `config_from` cycles/targets/conflicts, visibility presets, storage keys,
+   reserved names and defaults.
 
 Each diagnostic has a stable namespaced code such as `config::syntax`,
 `config::unknown-field`, `config::unknown-action`, `config::duplicate-binding`

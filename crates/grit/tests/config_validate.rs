@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use common::{Harness, authorize_context, grant_org_repo_admin, pre_receive, ref_command};
 use grit::config_files::{self, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE};
-use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, GitBackend};
+use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, FileMode, GitBackend};
 use serde_json::Value;
 
 fn write_tree(root: &Path, files: &[(&str, &str)]) -> Result<()> {
@@ -303,6 +303,7 @@ async fn hook_rejection_report_matches_cli_report() -> Result<()> {
             vec![FileChange::Put {
                 path: ORG_FILE.to_string(),
                 content: invalid_org.as_bytes().to_vec(),
+                mode: FileMode::Regular,
             }],
         )
         .await?;

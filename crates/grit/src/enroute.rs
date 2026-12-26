@@ -127,11 +127,29 @@ pub enum ExpectedOld {
     Absent,
 }
 
+/// Git file mode for a blob written by an application commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileMode {
+    /// Regular non-executable file (`100644`).
+    #[default]
+    Regular,
+    /// Executable regular file (`100755`).
+    Executable,
+    /// Symbolic link (`120000`); the content is the link target.
+    Symlink,
+}
+
 /// One path change in an application-created commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileChange {
-    Put { path: String, content: Vec<u8> },
-    Delete { path: String },
+    Put {
+        path: String,
+        content: Vec<u8>,
+        mode: FileMode,
+    },
+    Delete {
+        path: String,
+    },
 }
 
 /// Result of creating a commit through the Git backend.
@@ -573,11 +591,19 @@ impl GitBackend for EnrouteBackend {
         let changes = changes
             .into_iter()
             .map(|change| match change {
-                FileChange::Put { path, content } => api::PathChange {
+                FileChange::Put {
+                    path,
+                    content,
+                    mode,
+                } => api::PathChange {
                     path,
                     change: Some(api::path_change::Change::Put(api::PutFile {
                         content,
-                        mode: api::FileMode::Regular as i32,
+                        mode: match mode {
+                            FileMode::Regular => api::FileMode::Regular as i32,
+                            FileMode::Executable => api::FileMode::Executable as i32,
+                            FileMode::Symlink => api::FileMode::Symlink as i32,
+                        },
                     })),
                 },
                 FileChange::Delete { path } => api::PathChange {

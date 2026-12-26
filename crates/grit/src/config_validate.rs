@@ -825,6 +825,30 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
 
     for (name, path) in &rule_file_names {
         let source = files.get(path).map(String::as_str).unwrap_or("");
+        if let Some(repo) = repo_files.get(name)
+            && let Some(config_from) = repo.repo.config_from.as_deref()
+        {
+            let repo_path = repo_file_path(name);
+            let repo_source = files.get(&repo_path).map(String::as_str).unwrap_or("");
+            let repo_meta = metas.get(&repo_path).cloned().unwrap_or_default();
+            let range = repo_meta.fields.get("repo.config_from").cloned();
+            let mut diagnostic = Diagnostic::error(
+                Stage::Semantic,
+                "config::config-from-rules",
+                format!(
+                    "rules file `{path}` is not allowed because repository `{name}` uses config_from `{config_from}`"
+                ),
+            );
+            diagnostic.location = Some(Location::file_start(path));
+            diagnostic.help = Some(format!(
+                "edit the source repository's `rules/{config_from}.toml` or remove `{path}`"
+            ));
+            diagnostic.related.push(RelatedLocation {
+                location: location_at(&repo_path, repo_source, range),
+                message: format!("`{name}` inherits configuration from `{config_from}`"),
+            });
+            diagnostics.push(diagnostic);
+        }
         let Ok(document) = DeTable::parse(source) else {
             continue;
         };
@@ -869,6 +893,10 @@ fn effective_default_branch(
             return None;
         }
         let repo = repo_files.get(current)?;
+        if let Some(source) = &repo.repo.config_from {
+            current = source;
+            continue;
+        }
         if let Some(branch) = &repo.repo.default_branch {
             return normalize_branch(branch).ok();
         }
@@ -1348,6 +1376,7 @@ fn schema_check_repo_file(
                 "description",
                 "storage_key",
                 "extends",
+                "config_from",
                 "visibility",
                 "default_branch",
                 "archived",
@@ -1358,6 +1387,7 @@ fn schema_check_repo_file(
         let _ = string_field(&mut check, repo, "description", false, "repo", None);
         let _ = string_field(&mut check, repo, "storage_key", false, "repo", None);
         let _ = string_field(&mut check, repo, "extends", false, "repo", None);
+        let _ = string_field(&mut check, repo, "config_from", false, "repo", None);
         let _ = string_field(&mut check, repo, "visibility", false, "repo", None);
         let _ = string_field(&mut check, repo, "default_branch", false, "repo", None);
         let _ = bool_field(&mut check, repo, "archived", false, "repo", None);
@@ -2432,7 +2462,67 @@ fn validate_repo(
             meta.fields.get("repo.default_branch").cloned(),
         );
     }
-    if let Some(base) = repo.repo.extends.as_deref() {
+    if let Some(source) = repo.repo.config_from.as_deref() {
+        let range = meta.fields.get("repo.config_from").cloned();
+        if source == name {
+            check.push(
+                "config::config-from-cycle",
+                format!("repository `{name}` cannot use itself as config_from"),
+                range,
+                Some("remove `config_from` or point it at another repository".to_string()),
+            );
+        } else if !known_repos.contains(source) {
+            check.push(
+                "config::unknown-config-from",
+                format!("repository `{name}` has config_from unknown repository `{source}`"),
+                range,
+                Some(format!(
+                    "add `repos/{source}.toml` or change/remove `config_from`"
+                )),
+            );
+        }
+        for (field, key) in [
+            ("description", "repo.description"),
+            ("extends", "repo.extends"),
+            ("visibility", "repo.visibility"),
+            ("default_branch", "repo.default_branch"),
+            ("archived", "repo.archived"),
+            ("immutable_releases", "repo.immutable_releases"),
+        ] {
+            if let Some(range) = meta.fields.get(key).cloned() {
+                check.push(
+                    "config::config-from-conflict",
+                    format!(
+                        "repository `{name}` uses config_from `{source}` and cannot also set `{field}`"
+                    ),
+                    Some(range),
+                    Some(format!(
+                        "remove `{field}` from this repository file; edit `repos/{source}.toml` instead"
+                    )),
+                );
+            }
+        }
+        if meta.fields.contains_key("binding")
+            || !repo.bindings.is_empty()
+            || !meta.bindings.is_empty()
+        {
+            let range = meta.fields.get("binding").cloned().or_else(|| {
+                meta.bindings
+                    .first()
+                    .and_then(|binding| binding.item.clone())
+            });
+            check.push(
+                "config::config-from-conflict",
+                format!(
+                    "repository `{name}` uses config_from `{source}` and cannot declare bindings"
+                ),
+                range,
+                Some(format!(
+                    "remove `[[binding]]` entries from this repository file; edit `repos/{source}.toml` instead"
+                )),
+            );
+        }
+    } else if let Some(base) = repo.repo.extends.as_deref() {
         let range = meta.fields.get("repo.extends").cloned();
         if base == name {
             check.push(
@@ -2554,6 +2644,20 @@ fn validate_orgs(check: &mut SemanticCheck<'_>, orgs: &[String], meta: &FileMeta
     }
 }
 
+fn repo_config_edge(repo: &RepoFile) -> Option<(&'static str, &'static str, &str)> {
+    if let Some(source) = repo.repo.config_from.as_deref() {
+        Some(("config_from", "repo.config_from", source))
+    } else {
+        repo.repo
+            .extends
+            .as_deref()
+            .map(|base| ("extends", "repo.extends", base))
+    }
+}
+
+/// Detect cycles across both `extends` and `config_from` edges. A cycle made
+/// only of `extends` edges keeps the historical `config::template-cycle` code;
+/// cycles involving `config_from` use `config::config-from-cycle`.
 fn detect_inheritance_cycles(
     repos: &BTreeMap<String, RepoFile>,
     files: &BTreeMap<String, String>,
@@ -2562,67 +2666,88 @@ fn detect_inheritance_cycles(
 ) {
     let mut reported = BTreeSet::new();
     for start in repos.keys() {
-        let mut chain = Vec::new();
+        let mut chain: Vec<(String, String, &'static str, &'static str)> = Vec::new();
         let mut current = start.clone();
         loop {
-            if let Some(position) = chain.iter().position(|name| name == &current) {
-                let cycle = chain[position..].to_vec();
-                let mut canonical = cycle.clone();
+            if let Some(position) = chain.iter().position(|(name, _, _, _)| name == &current) {
+                let cycle_edges = chain[position..].to_vec();
+                let cycle_nodes = cycle_edges
+                    .iter()
+                    .map(|(node, _, _, _)| node.clone())
+                    .collect::<Vec<_>>();
+                let mut canonical = cycle_nodes.clone();
                 canonical.sort();
                 if reported.insert(canonical) {
-                    let mut shown = cycle.clone();
+                    let mut shown = cycle_nodes.clone();
                     shown.push(current.clone());
                     let path = repo_file_path(&current);
                     let source = files.get(&path).map(String::as_str).unwrap_or("");
+                    let repeated = repos.get(&current);
+                    let (repeated_field, repeated_kind) = repeated
+                        .and_then(repo_config_edge)
+                        .map(|(kind, field, _)| (field, kind))
+                        .unwrap_or((cycle_edges[0].3, cycle_edges[0].2));
                     let range = metas
                         .get(&path)
-                        .and_then(|meta| meta.fields.get("repo.extends").cloned());
+                        .and_then(|meta| meta.fields.get(repeated_field).cloned());
+                    let includes_config_from = cycle_edges
+                        .iter()
+                        .any(|(_, _, kind, _)| *kind == "config_from");
+                    let (code, label, help) = if includes_config_from {
+                        (
+                            "config::config-from-cycle",
+                            "config_from cycle",
+                            format!(
+                                "remove one `{repeated_kind}` edge so config_from references are acyclic"
+                            ),
+                        )
+                    } else {
+                        (
+                            "config::template-cycle",
+                            "config inheritance cycle",
+                            format!(
+                                "remove one `{repeated_kind}` edge so repository inheritance is acyclic"
+                            ),
+                        )
+                    };
                     let mut diagnostic = diagnostic_at(
                         Stage::Semantic,
-                        "config::template-cycle",
-                        format!(
-                            "repository config inheritance cycle: {}",
-                            shown.join(" -> ")
-                        ),
+                        code,
+                        format!("repository {label}: {}", shown.join(" -> ")),
                         &path,
                         source,
                         range,
                     );
-                    diagnostic.help = Some(
-                        "remove one `extends` edge so repository inheritance is acyclic"
-                            .to_string(),
-                    );
-                    for node in &cycle {
+                    diagnostic.help = Some(help);
+                    for (node, target, kind, field) in &cycle_edges {
+                        if !cycle_nodes.contains(target) {
+                            continue;
+                        }
                         let node_path = repo_file_path(node);
                         let node_source = files.get(&node_path).map(String::as_str).unwrap_or("");
-                        if let Some(base) =
-                            repos.get(node).and_then(|repo| repo.repo.extends.as_ref())
-                            && cycle.contains(base)
-                        {
-                            let node_range = metas
-                                .get(&node_path)
-                                .and_then(|meta| meta.fields.get("repo.extends").cloned());
-                            diagnostic.related.push(RelatedLocation {
-                                location: location_at(&node_path, node_source, node_range),
-                                message: format!("`{node}` extends `{base}`"),
-                            });
-                        }
+                        let node_range = metas
+                            .get(&node_path)
+                            .and_then(|meta| meta.fields.get(*field).cloned());
+                        diagnostic.related.push(RelatedLocation {
+                            location: location_at(&node_path, node_source, node_range),
+                            message: format!("`{node}` {kind} `{target}`"),
+                        });
                     }
                     diagnostics.push(diagnostic);
                 }
                 break;
             }
-            chain.push(current.clone());
             let Some(repo) = repos.get(&current) else {
                 break;
             };
-            let Some(base) = repo.repo.extends.as_ref() else {
+            let Some((kind, field, target)) = repo_config_edge(repo) else {
                 break;
             };
-            if base == &current {
+            if target == current {
                 break;
             }
-            current = base.clone();
+            chain.push((current.clone(), target.to_string(), kind, field));
+            current = target.to_string();
         }
     }
 }
@@ -3029,6 +3154,143 @@ title = "grit"
                 .as_array()
                 .expect("diagnostics")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn valid_config_from_repository_passes() {
+        let mut config = org_files();
+        config.insert(
+            "repos/child.toml".to_string(),
+            "[repo]\nconfig_from = \"widget\"\nstorage_key = \"repo-child\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &config);
+        assert!(report.is_valid(), "{}", report.render_human());
+    }
+
+    #[test]
+    fn config_from_unknown_self_cycle_and_conflicts_are_reported() {
+        let mut config = org_files();
+        config.insert(
+            "repos/missing.toml".to_string(),
+            "[repo]\nconfig_from = \"nowhere\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &config);
+        let missing = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::unknown-config-from")
+            .expect("unknown config_from diagnostic");
+        assert_eq!(missing.stage, Stage::Semantic);
+        assert!(missing.context.is_some());
+        assert!(missing.message.contains("nowhere"));
+        assert!(
+            missing
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("repos/nowhere.toml"))
+        );
+
+        let mut self_ref = org_files();
+        self_ref.insert(
+            "repos/self.toml".to_string(),
+            "[repo]\nconfig_from = \"self\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &self_ref);
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "config::config-from-cycle"
+                && diagnostic.message.contains("cannot use itself")
+        }));
+
+        let mut cycle = org_files();
+        cycle.insert(
+            "repos/one.toml".to_string(),
+            "[repo]\nconfig_from = \"two\"\n".to_string(),
+        );
+        cycle.insert(
+            "repos/two.toml".to_string(),
+            "[repo]\nconfig_from = \"one\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &cycle);
+        let cycles = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::config-from-cycle")
+            .collect::<Vec<_>>();
+        assert_eq!(cycles.len(), 1);
+        assert!(cycles[0].message.contains("one"));
+        assert!(cycles[0].message.contains("two"));
+        assert!(cycles[0].related.len() >= 2);
+
+        let mut conflicts = org_files();
+        conflicts.insert(
+            "repos/child.toml".to_string(),
+            r#"# ignored
+[repo]
+config_from = "widget"
+storage_key = "repo-child"
+description = "not allowed"
+visibility = "public"
+archived = true
+
+[[binding]]
+subject = "user:bob"
+action = "contents:read"
+"#
+            .to_string(),
+        );
+        conflicts.insert(
+            "rules/child.toml".to_string(),
+            r#"
+[[rule]]
+name = "child-rule"
+enforcement = "active"
+default_branch = true
+restrict_deletions = true
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &conflicts);
+        let conflict_diagnostics = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::config-from-conflict")
+            .collect::<Vec<_>>();
+        assert!(conflict_diagnostics.len() >= 4, "{}", report.render_human());
+        assert!(
+            conflict_diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.context.is_some())
+        );
+        let rules = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::config-from-rules")
+            .expect("config_from rules diagnostic");
+        assert!(rules.message.contains("rules/child.toml"));
+        assert!(!rules.related.is_empty());
+    }
+
+    #[test]
+    fn unknown_config_from_field_typo_suggests_config_from() {
+        let mut config = org_files();
+        config.insert(
+            "repos/child.toml".to_string(),
+            "[repo]\nconfig_form = \"widget\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &config);
+        let unknown = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::unknown-field")
+            .expect("unknown field diagnostic");
+        assert!(
+            unknown
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("config_from")),
+            "help: {:?}",
+            unknown.help
         );
     }
 

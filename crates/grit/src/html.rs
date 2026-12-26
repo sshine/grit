@@ -16,12 +16,13 @@ use crate::model::{Action, Identity, OrgRecord, ReleaseRecord, RepoRecord, Visib
 use crate::releases::format_bytes;
 use crate::rules::{CommitMetadataRule, RuleEnforcement, RuleSpec};
 use crate::server::{
-    AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read,
-    authorize_rules_manage, authorize_rules_read, config_settings_editable, config_write_allowed,
-    create_repo_for_org, evaluate_access, identity_manages_any_org, load_repo_rules_doc,
-    map_access_error, policy_allows, repo_creatable_orgs, require_any_org_manage,
-    require_config_settings_manage, require_mutations_enabled, resolve_revision, save_repo_rules,
-    verify_identity, visible_release_by_tag, visible_release_count, visible_releases_for,
+    AppState, CreateRepoOptions, CreateRepoTemplate, RevisionTarget, SESSION_COOKIE,
+    TemplateConfigMode, authenticate_html, authorize_read, authorize_rules_manage,
+    authorize_rules_read, config_settings_editable, config_write_allowed, create_repo_for_org,
+    evaluate_access, identity_manages_any_org, load_repo_rules_doc, map_access_error, policy_allows,
+    repo_creatable_orgs, require_any_org_manage, require_config_settings_manage,
+    require_mutations_enabled, resolve_revision, save_repo_rules, verify_identity,
+    visible_release_by_tag, visible_release_count, visible_releases_for,
 };
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
@@ -2399,6 +2400,10 @@ fn visibility_descriptions_html() -> &'static str {
 pub struct NewRepoQuery {
     #[serde(default)]
     org: Option<String>,
+    #[serde(default)]
+    show_hidden: Option<bool>,
+    #[serde(default, alias = "show-hidden")]
+    show_hidden_dash: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -2408,6 +2413,27 @@ struct NewRepoFormValues {
     description: String,
     visibility: String,
     default_branch: String,
+    template_repo: String,
+    template_config: String,
+    template_content: bool,
+    show_hidden: bool,
+}
+
+fn readable_template_repos(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    show_hidden: bool,
+) -> Vec<RepoRecord> {
+    let hide_underscores = state.gitops.hide_underscore_repos().unwrap_or(true);
+    let mut repos = state.store.list_repos(org.id).unwrap_or_default();
+    repos.retain(|repo| {
+        if repo.hidden && hide_underscores && !show_hidden {
+            return false;
+        }
+        evaluate_access(state, identity, org, Some(repo), Action::ContentsRead, None).is_ok()
+    });
+    repos
 }
 
 pub async fn new_repo_page(
@@ -2450,12 +2476,20 @@ pub async fn new_repo_page(
         .org
         .filter(|name| orgs.iter().any(|org| &org.name == name))
         .unwrap_or_else(|| orgs[0].name.clone());
+    let show_hidden = query
+        .show_hidden
+        .or(query.show_hidden_dash)
+        .unwrap_or(false);
     let values = NewRepoFormValues {
         owner,
         name: String::new(),
         description: String::new(),
         visibility: "private".to_string(),
         default_branch: "main".to_string(),
+        template_repo: String::new(),
+        template_config: "copy".to_string(),
+        template_content: false,
+        show_hidden,
     };
     render_new_repo_page(&state, &identity, &orgs, &values, None)
 }
@@ -2495,11 +2529,67 @@ fn render_new_repo_page(
         ));
     }
     let description_count = values.description.chars().count();
+    let template_repos = orgs
+        .iter()
+        .find(|org| org.name == values.owner)
+        .map(|org| readable_template_repos(state, identity, org, values.show_hidden))
+        .unwrap_or_default();
+    let mut template_options = String::from("<option value=\"\">None</option>");
+    for repo in &template_repos {
+        let selected = if repo.name == values.template_repo {
+            " selected"
+        } else {
+            ""
+        };
+        template_options.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            escape(&repo.name),
+            selected,
+            escape(&repo.name)
+        ));
+    }
+    let mut template_config_options = String::new();
+    for (value, label) in [
+        ("copy", "Copy configuration snapshot"),
+        ("sync", "Sync configuration live"),
+        ("none", "Do not copy configuration"),
+    ] {
+        let selected = if values.template_config == value {
+            " selected"
+        } else {
+            ""
+        };
+        template_config_options.push_str(&format!(
+            "<option value=\"{value}\"{selected}>{label}</option>"
+        ));
+    }
+    let template_content_checked = if values.template_content {
+        " checked"
+    } else {
+        ""
+    };
+    let hidden_template_link = if values.show_hidden {
+        format!(
+            "<a class=\"btn btn-sm\" href=\"/new?org={}\">Hide hidden templates</a>",
+            escape_url(&values.owner)
+        )
+    } else {
+        format!(
+            "<a class=\"btn btn-sm\" href=\"/new?org={}&show_hidden=true\">Show hidden templates</a>",
+            escape_url(&values.owner)
+        )
+    };
+    let hidden_show_input = if values.show_hidden {
+        "<input type=\"hidden\" name=\"show_hidden\" value=\"true\">"
+    } else {
+        ""
+    };
     let body = format!(
         r#"<div class="creation-page">
 <h1>Create a new repository</h1>
 <form class="creation-form" method="post" action="/new">
 {error_html}
+{hidden_show_input}
 <section class="creation-card">
 <h2><span class="step-number">1</span> General</h2>
 <div class="form-field">
@@ -2530,6 +2620,17 @@ fn render_new_repo_page(
 <input class="form-control" id="new-repo-branch" name="default_branch" type="text" value="{branch}" placeholder="main" required>
 <span class="field-hint">Defaults to <code>main</code> and is stored as <code>refs/heads/main</code>.</span>
 </div>
+<div class="form-field">
+<label class="field-label" for="new-repo-template">Template repository</label>
+<select class="form-control" id="new-repo-template" name="template_repo">{template_options}</select>
+<div class="field-hint">Templates are ordinary repositories in the selected organisation. {hidden_template_link}</div>
+</div>
+<div class="form-field">
+<label class="field-label" for="new-repo-template-config">Template configuration</label>
+<select class="form-control" id="new-repo-template-config" name="template_config">{template_config_options}</select>
+<span class="field-hint">Copy takes a snapshot of the template configuration; sync follows it live with <code>config_from</code>. When copying or syncing configuration, the template supplies visibility, default branch and description.</span>
+</div>
+<label class="checkbox-field"><input type="checkbox" id="new-repo-template-content" name="template_content" value="true"{template_content_checked}><span>Copy template content into the initial commit</span></label>
 </section>
 <div class="form-actions"><button type="submit" class="btn btn-primary">Create repository</button></div>
 </form>
@@ -2543,6 +2644,11 @@ fn render_new_repo_page(
         visibility_options = visibility_options_html(&values.visibility),
         visibility_descriptions = visibility_descriptions_html(),
         branch = escape(&values.default_branch),
+        template_options = template_options,
+        hidden_template_link = hidden_template_link,
+        template_config_options = template_config_options,
+        template_content_checked = template_content_checked,
+        hidden_show_input = hidden_show_input,
     );
     html_response(
         status,
@@ -2577,6 +2683,10 @@ pub async fn create_repo_form(
         Err(error) => return internal_page_response(&state, &identity, &error.message),
     };
     let pairs = parse_form_pairs(&body);
+    let show_hidden = matches!(
+        form_value(&pairs, "show_hidden").as_deref(),
+        Some("true" | "on" | "1")
+    );
     let values = NewRepoFormValues {
         owner: form_value(&pairs, "org")
             .or_else(|| form_value(&pairs, "owner"))
@@ -2585,6 +2695,14 @@ pub async fn create_repo_form(
         description: form_value(&pairs, "description").unwrap_or_default(),
         visibility: form_value(&pairs, "visibility").unwrap_or_else(|| "private".to_string()),
         default_branch: form_value(&pairs, "default_branch").unwrap_or_default(),
+        template_repo: form_value(&pairs, "template_repo").unwrap_or_default(),
+        template_config: form_value(&pairs, "template_config")
+            .unwrap_or_else(|| "copy".to_string()),
+        template_content: matches!(
+            form_value(&pairs, "template_content").as_deref(),
+            Some("true" | "on" | "1")
+        ),
+        show_hidden,
     };
     if orgs.is_empty() {
         return access_denied_page(
@@ -2621,30 +2739,65 @@ pub async fn create_repo_form(
             );
         }
     };
-    let visibility = match values.visibility.parse::<VisibilityPreset>() {
-        Ok(visibility) => visibility,
-        Err(error) => {
-            return render_new_repo_page(
-                &state,
-                &identity,
-                &orgs,
-                &values,
-                Some((StatusCode::BAD_REQUEST, error)),
-            );
+    let template = if values.template_repo.is_empty() {
+        None
+    } else {
+        match TemplateConfigMode::parse(&values.template_config) {
+            Ok(config) => Some(CreateRepoTemplate {
+                repo: values.template_repo.clone(),
+                config,
+                content: values.template_content,
+            }),
+            Err(error) => {
+                return render_new_repo_page(
+                    &state,
+                    &identity,
+                    &orgs,
+                    &values,
+                    Some((StatusCode::BAD_REQUEST, error)),
+                );
+            }
         }
     };
-    match create_repo_for_org(
-        &state,
-        &identity,
-        &org,
-        &values.name,
-        &values.description,
-        visibility,
-        &values.default_branch,
-        &headers,
-    )
-    .await
-    {
+    let template_supplies_config = template
+        .as_ref()
+        .is_some_and(|template| template.config != TemplateConfigMode::None);
+    let visibility = if template_supplies_config {
+        VisibilityPreset::Private
+    } else {
+        match values.visibility.parse::<VisibilityPreset>() {
+            Ok(visibility) => visibility,
+            Err(error) => {
+                return render_new_repo_page(
+                    &state,
+                    &identity,
+                    &orgs,
+                    &values,
+                    Some((StatusCode::BAD_REQUEST, error)),
+                );
+            }
+        }
+    };
+    let options = CreateRepoOptions {
+        name: values.name.clone(),
+        description: if template_supplies_config {
+            None
+        } else {
+            Some(values.description.clone())
+        },
+        visibility: if template_supplies_config {
+            None
+        } else {
+            Some(visibility)
+        },
+        default_branch: if template_supplies_config {
+            None
+        } else {
+            Some(values.default_branch.clone())
+        },
+        template,
+    };
+    match create_repo_for_org(&state, &identity, &org, options, &headers).await {
         Ok(repo) => {
             let location = format!("/r/{}/{}", escape_url(&org.name), escape_url(&repo.name));
             redirect_response(&location, None)

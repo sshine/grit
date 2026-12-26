@@ -15,8 +15,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use grit::auth::{AuthError, TokenVerifier};
 use grit::enroute::{
     BackendError, BlobView, CommitIdentity, CommitView, CommitsView, CreatedCommit, DiffView,
-    ExpectedOld, FileChange, FileChangeView, GitBackend, IdentityView, RefUpdate, RefUpdateOutcome,
-    RefView, RefsView, TreeEntryView, TreeView,
+    ExpectedOld, FileChange, FileChangeView, FileMode, GitBackend, IdentityView, RefUpdate,
+    RefUpdateOutcome, RefView, RefsView, TreeEntryView, TreeView,
 };
 use grit::hook_sig::{self, HookVerifyingKey};
 use grit::model::{
@@ -356,6 +356,7 @@ pub struct StoredCommit {
     pub message: String,
     pub author: CommitIdentity,
     pub files: BTreeMap<String, Vec<u8>>,
+    pub modes: BTreeMap<String, FileMode>,
 }
 
 pub struct FakeBackend {
@@ -792,15 +793,16 @@ impl GitBackend for FakeBackend {
             } else {
                 format!("{}/", path.trim_end_matches('/'))
             };
+            let modes = commit.modes.clone();
             let entries = commit
                 .files
                 .into_iter()
                 .filter(|(file, _)| file.starts_with(&prefix))
                 .map(|(file, bytes)| TreeEntryView {
-                    path: file,
+                    path: file.clone(),
                     kind: "blob".to_string(),
                     object_id: "0".repeat(40),
-                    file_mode: "regular".to_string(),
+                    file_mode: file_mode_name(modes.get(&file).copied().unwrap_or_default()),
                     size: bytes.len() as u64,
                 })
                 .collect();
@@ -947,13 +949,23 @@ impl GitBackend for FakeBackend {
             .as_ref()
             .map(|commit| commit.files.clone())
             .unwrap_or_default();
+        let mut modes = tip
+            .as_ref()
+            .map(|commit| commit.modes.clone())
+            .unwrap_or_default();
         for change in changes {
             match change {
-                FileChange::Put { path, content } => {
-                    files.insert(path, content);
+                FileChange::Put {
+                    path,
+                    content,
+                    mode,
+                } => {
+                    files.insert(path.clone(), content);
+                    modes.insert(path, mode);
                 }
                 FileChange::Delete { path } => {
                     files.remove(&path);
+                    modes.remove(&path);
                 }
             }
         }
@@ -976,12 +988,22 @@ impl GitBackend for FakeBackend {
             message: message.to_string(),
             author: author.clone(),
             files,
+            modes,
         });
         Ok(CreatedCommit {
             commit_id: id,
             parent_id: parent,
         })
     }
+}
+
+fn file_mode_name(mode: FileMode) -> String {
+    match mode {
+        FileMode::Regular => "regular",
+        FileMode::Executable => "executable",
+        FileMode::Symlink => "symlink",
+    }
+    .to_string()
 }
 
 #[derive(Clone)]

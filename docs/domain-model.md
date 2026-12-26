@@ -52,11 +52,16 @@ prefer the canonical term below and treat the other word as a bug.
   instance settings, the organisation list and templates for new organisations.
 - **template** — A configuration file in `_root/_config` used to seed a new
   organisation's `_config` repository (`org-template.toml` and
-  `repo-defaults.toml`). A new organisation receives a **snapshot template
-  copy**: a one-time copy that then evolves independently. A **synced config**
-  (**`config_from`**) refers to configuration inherited or tracked from another
-  source rather than copied; use `config_from` for that relationship, not
-  "template".
+  `repo-defaults.toml`), or any ordinary repository selected when creating a
+  new repository. A new organisation or a template-selected repository receives
+  a **snapshot template copy**: a one-time copy that then evolves
+  independently. A repository template may optionally also copy the template's
+  default-branch content into the new repository's initial commit (no history
+  is copied). Underscore-prefixed template repository names are merely hidden
+  like any other hidden repository; there is no magic `_template` name. A
+  **synced config** (**`config_from`**) refers to configuration inherited or
+  tracked live from another repository in the same organisation rather than
+  copied; use `config_from` for that relationship, not "template".
 - **validation diagnostic** — A structured error produced when validating
   `_config` files or a direct push, identifying the offending file/path and
   what is invalid (for example malformed TOML, a removed settings section, a

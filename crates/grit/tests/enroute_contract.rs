@@ -18,7 +18,7 @@ use ed25519_dalek::pkcs8::EncodePublicKey as _;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use futures_util::stream::{self, BoxStream};
 use grit::enroute::{
-    BackendError, CommitIdentity, EnrouteBackend, ExpectedOld, FileChange, GitBackend,
+    BackendError, CommitIdentity, EnrouteBackend, ExpectedOld, FileChange, FileMode, GitBackend,
     RefUpdate as BackendRefUpdate,
 };
 use grit::hook_sig::{self, Covered, HookSigError, HookVerifyingKey};
@@ -2798,6 +2798,7 @@ async fn enroute_backend_create_commit_sends_author_committer_and_changes() -> R
                 FileChange::Put {
                     path: "grit.toml".to_string(),
                     content: b"title = \"grit\"\n".to_vec(),
+                    mode: FileMode::Regular,
                 },
                 FileChange::Delete {
                     path: "old.toml".to_string(),
@@ -2865,6 +2866,7 @@ async fn enroute_backend_create_commit_sends_author_committer_and_changes() -> R
             vec![FileChange::Put {
                 path: "README.md".to_string(),
                 content: b"hello\n".to_vec(),
+                mode: FileMode::Regular,
             }],
         )
         .await?;

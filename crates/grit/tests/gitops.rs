@@ -10,7 +10,7 @@ use common::{
     identity, post_form, post_json, post_receive, pre_receive, put_json, ref_command,
 };
 use grit::config_files::{self, CONFIG_REPO, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG, repo_file_path};
-use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, GitBackend};
+use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, FileMode, GitBackend};
 use grit::model::{Action, VisibilityPreset};
 use grit::profile::ProfileClaims;
 use grit::store::{BootstrapBinding, BootstrapConfig, ProfileRecord};
@@ -922,6 +922,7 @@ async fn config_push_hook_validates_and_applies_commits() -> Result<()> {
             vec![FileChange::Put {
                 path: repo_file_path("widget"),
                 content: new_content.as_bytes().to_vec(),
+                mode: FileMode::Regular,
             }],
         )
         .await?;
@@ -1014,6 +1015,7 @@ async fn config_push_hook_validates_and_applies_commits() -> Result<()> {
             vec![FileChange::Put {
                 path: ORG_FILE.to_string(),
                 content: org_content.as_bytes().to_vec(),
+                mode: FileMode::Regular,
             }],
         )
         .await?;
@@ -1059,6 +1061,7 @@ async fn config_push_hook_validates_and_applies_commits() -> Result<()> {
             vec![FileChange::Put {
                 path: repo_file_path("widget"),
                 content: b"".to_vec(),
+                mode: FileMode::Regular,
             }],
         )
         .await?;
@@ -1121,6 +1124,7 @@ async fn root_config_force_push_is_allowed_for_an_org_manager() -> Result<()> {
             vec![FileChange::Put {
                 path: ROOT_CONFIG_FILE.to_string(),
                 content: rewritten.into_bytes(),
+                mode: FileMode::Regular,
             }],
         )
         .await?;
