@@ -139,6 +139,79 @@
     });
   }
 
+  let mermaidLoader = null;
+
+  function loadMermaid() {
+    if (window.mermaid) {
+      return Promise.resolve(window.mermaid);
+    }
+    if (!mermaidLoader) {
+      mermaidLoader = new Promise(function (resolve, reject) {
+        const script = document.createElement("script");
+        script.src = "/ui/mermaid.min.js";
+        script.async = true;
+        script.addEventListener("load", function () {
+          if (window.mermaid) {
+            resolve(window.mermaid);
+          } else {
+            reject(new Error("Mermaid failed to initialize"));
+          }
+        });
+        script.addEventListener("error", function () {
+          reject(new Error("Mermaid failed to load"));
+        });
+        document.head.appendChild(script);
+      });
+    }
+    return mermaidLoader;
+  }
+
+  function initMermaidDiagrams() {
+    const blocks = Array.from(document.querySelectorAll(".markdown-body pre > code"))
+      .filter(function (code) {
+        return Array.from(code.classList).some(function (name) {
+          return name.toLowerCase() === "language-mermaid";
+        });
+      });
+    if (!blocks.length) {
+      return;
+    }
+    loadMermaid().then(function (mermaid) {
+      const theme = document.documentElement.getAttribute("data-theme") || "light";
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: theme.indexOf("dark") === 0 ? "dark" : "default",
+        suppressErrorRendering: true,
+      });
+      let diagramIndex = 0;
+      return blocks.reduce(function (chain, code) {
+        return chain.then(function () {
+          const pre = code.parentElement;
+          const source = code.textContent || "";
+          const id = "grit-mermaid-" + ++diagramIndex;
+          return mermaid.render(id, source).then(function (result) {
+            const diagram = document.createElement("div");
+            diagram.className = "mermaid-diagram";
+            diagram.innerHTML = result.svg;
+            if (result.bindFunctions) {
+              result.bindFunctions(diagram);
+            }
+            pre.replaceWith(diagram);
+          }).catch(function (error) {
+            pre.classList.add("mermaid-error");
+            const note = document.createElement("div");
+            note.className = "mermaid-error-message";
+            note.textContent =
+              "Mermaid diagram could not be rendered: " +
+              (error && error.message ? error.message : String(error));
+            pre.after(note);
+          });
+        });
+      }, Promise.resolve());
+    }).catch(function () {});
+  }
+
   function copyText(text, button) {
     const original = button.getAttribute("data-label") || button.textContent;
     button.setAttribute("data-label", original);
@@ -358,6 +431,7 @@
     applyCurrentPreference();
     initSettings();
     initUploadlessCopyButtons();
+    initMermaidDiagrams();
     initFileFilter();
     initRepoFilter();
     initReleaseFilter();

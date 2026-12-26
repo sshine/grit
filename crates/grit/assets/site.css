@@ -1844,6 +1844,34 @@ button.readme-tab {
   font-weight: 600;
 }
 
+.markdown-body .mermaid-diagram {
+  margin-top: 0;
+  margin-bottom: 16px;
+  padding: 16px;
+  overflow-x: auto;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-muted);
+  border-radius: 6px;
+}
+
+.markdown-body .mermaid-diagram svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+.markdown-body .mermaid-error {
+  margin-bottom: 4px;
+}
+
+.markdown-body .mermaid-error-message {
+  margin-bottom: 16px;
+  padding: 8px 16px;
+  color: var(--danger);
+  border-left: 0.25em solid var(--danger);
+}
+
 /* Command line sidebar card */
 .command-line pre {
   margin: 8px 0 12px;
