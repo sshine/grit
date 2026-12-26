@@ -599,6 +599,7 @@ async fn release_notes_html_releases_toc_storage_usage_and_date_grouped_commits(
     assert!(repo_html.contains("class=\"sidebar-release\""));
     assert!(repo_html.contains("sidebar-release-title"));
     assert!(repo_html.contains("v1.0.0"));
+    assert!(!repo_html.contains("<code>v1.0.0</code>"));
 
     let releases_page = get(&harness.router, "/r/acme/widget/releases", None).await?;
     assert_eq!(
@@ -620,6 +621,28 @@ async fn release_notes_html_releases_toc_storage_usage_and_date_grouped_commits(
     assert!(releases_html.contains("ref=refs/tags/v1.0.0"));
     assert!(releases_html.contains("/api/v1/orgs/acme/repos/widget/releases/"));
     assert!(!releases_html.contains("release-storage-card"));
+    assert!(releases_html.contains("<h3>What's changed</h3>"));
+    assert!(!releases_html.contains("What's Changed"));
+    let first_start = releases_html
+        .find(&format!("id=\"release-{first_id}\""))
+        .expect("first release section");
+    let first_end = releases_html[first_start..]
+        .find("</section>")
+        .map(|offset| first_start + offset)
+        .expect("first release section end");
+    let first_section = &releases_html[first_start..first_end];
+    assert!(
+        first_section
+            .find("class=\"release-assets\"")
+            .expect("assets markup")
+            < first_section
+                .find("<h3>What's changed</h3>")
+                .expect("changes heading")
+    );
+    assert!(releases_html.contains("<span class=\"release-toc-tag\"><code>v2.0.0</code></span>"));
+    assert!(!releases_html.contains("<span class=\"release-toc-tag\"><code>v1.0.0</code></span>"));
+    assert!(releases_html.contains("data-relative-time"));
+    assert!(releases_html.contains("data-timestamp="));
 
     let alice_releases = get(
         &harness.router,
@@ -640,6 +663,10 @@ async fn release_notes_html_releases_toc_storage_usage_and_date_grouped_commits(
     assert!(dedicated_html.contains(&format!("id=\"release-{second_id}\"")));
     assert!(dedicated_html.contains("release-toc-item active"));
     assert!(dedicated_html.contains("Version 2"));
+    assert!(dedicated_html.contains("<h3>What's changed</h3>"));
+    assert!(dedicated_html.contains("Add release feature"));
+    assert!(!dedicated_html.contains("What's Changed"));
+    assert!(dedicated_html.contains("data-relative-time"));
 
     let commits = get(
         &harness.router,

@@ -2682,9 +2682,27 @@ textarea.form-control {
 }
 
 .release-assets {
+  margin: 12px 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.release-changes {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--border-muted);
+}
+
+.release-changes > h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.relative-time {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
 }
 
 .release-assets h3 {

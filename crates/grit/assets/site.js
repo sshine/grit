@@ -417,6 +417,59 @@
     });
   }
 
+  function formatTimezoneOffset(minutes) {
+    const sign = minutes >= 0 ? "+" : "-";
+    const absolute = Math.abs(minutes);
+    const hours = Math.floor(absolute / 60);
+    const remainder = absolute % 60;
+    return (
+      "UTC" +
+      sign +
+      hours +
+      (remainder ? ":" + String(remainder).padStart(2, "0") : "")
+    );
+  }
+
+  function formatLocalTimestamp(timestamp) {
+    const date = new Date(timestamp * 1000);
+    if (Number.isNaN(date.getTime())) {
+      return "";
+    }
+    const pad = function (value, length) {
+      return String(value).padStart(length || 2, "0");
+    };
+    return (
+      pad(date.getFullYear(), 4) +
+      "-" +
+      pad(date.getMonth() + 1) +
+      "-" +
+      pad(date.getDate()) +
+      " " +
+      pad(date.getHours()) +
+      ":" +
+      pad(date.getMinutes()) +
+      " " +
+      formatTimezoneOffset(-date.getTimezoneOffset())
+    );
+  }
+
+  function initRelativeTimes() {
+    document.querySelectorAll("[data-relative-time]").forEach(function (element) {
+      const raw = element.getAttribute("data-timestamp");
+      if (!raw) {
+        return;
+      }
+      const timestamp = Number(raw);
+      if (!Number.isFinite(timestamp)) {
+        return;
+      }
+      const formatted = formatLocalTimestamp(timestamp);
+      if (formatted) {
+        element.setAttribute("title", formatted);
+      }
+    });
+  }
+
   function initDropdowns() {
     document.addEventListener("click", function (event) {
       document.querySelectorAll("details.dropdown[open]").forEach(function (details) {
@@ -438,6 +491,7 @@
     initDocTabs();
     initCharCounters();
     initBindingRows();
+    initRelativeTimes();
     initDropdowns();
   });
 })();

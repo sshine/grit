@@ -1116,9 +1116,7 @@ pub async fn commits_page(
             escape(&commit_view_url),
             escape(&commit.summary),
             escape(author),
-            escape(&relative_time(
-                commit.author.timestamp.or(commit.committer.timestamp)
-            )),
+            relative_time_html(commit.author.timestamp.or(commit.committer.timestamp)),
             escape(commit.id.get(..7).unwrap_or(&commit.id)),
             escape(&browse_url)
         ));
@@ -1292,7 +1290,7 @@ async fn refs_overview_page(
             .map(|commit| commit.summary.clone())
             .unwrap_or_else(|| "No commits yet".to_string());
         let time = latest
-            .map(|commit| relative_time(commit.author.timestamp))
+            .map(|commit| relative_time_html(commit.author.timestamp))
             .unwrap_or_else(|| "recently".to_string());
         let commit_url = latest.map_or_else(
             || ref_url.clone(),
@@ -1324,7 +1322,7 @@ async fn refs_overview_page(
                     .get(..7)
                     .unwrap_or(&reference.object_id)
             ),
-            escape(&time)
+            time
         ));
     }
     if rows.is_empty() {
@@ -1561,6 +1559,10 @@ fn release_badges_html(release: &ReleaseRecord) -> String {
     badges
 }
 
+fn release_title_equals_tag(release: &ReleaseRecord) -> bool {
+    release_display_title(release).trim() == release.tag_name.trim()
+}
+
 fn release_section_html(
     state: &AppState,
     org: &OrgRecord,
@@ -1586,6 +1588,16 @@ fn release_section_html(
     };
     let tag_ref = format!("refs/tags/{}", release.tag_name);
     let tag_url = repo_path_url(org, repo, &RevisionTarget::Ref(tag_ref.clone()), None);
+    let tag_html = if release_title_equals_tag(release) {
+        String::new()
+    } else {
+        format!(
+            "<span class=\"release-meta-item\">{}<a href=\"{}\">{}</a></span>",
+            icon("tag"),
+            escape(&tag_url),
+            escape(&release.tag_name)
+        )
+    };
     let commit_html = if release.target_commitish.is_empty() {
         String::new()
     } else {
@@ -1604,16 +1616,17 @@ fn release_section_html(
     };
     let published = release.published_at.or(Some(release.created_at));
     let time_label = if release.draft {
-        format!("created {}", relative_time(Some(release.created_at)))
+        format!("created {}", relative_time_html(Some(release.created_at)))
     } else {
-        format!("released {}", relative_time(published))
+        format!("released {}", relative_time_html(published))
     };
-    let body_html = if release.body.trim().is_empty() {
+    let body_markdown = strip_leading_whats_changed_heading(&release.body);
+    let body_html = if body_markdown.trim().is_empty() {
         String::new()
     } else {
         format!(
             "<div class=\"markdown-body release-body\">{}</div>",
-            render_markdown(&release.body)
+            render_markdown(body_markdown)
         )
     };
     let changelog_url = commits_page_url(org, repo, &tag_ref, 1);
@@ -1659,7 +1672,7 @@ fn release_section_html(
                 escape(&format_bytes(asset.size)),
                 asset.download_count,
                 if asset.download_count == 1 { "" } else { "s" },
-                escape(&relative_time(Some(asset.updated_at)))
+                relative_time_html(Some(asset.updated_at))
             ));
         }
         format!(
@@ -1685,22 +1698,20 @@ fn release_section_html(
     format!(
         "<section class=\"release-section\" id=\"release-{}\" data-release-section data-name=\"{}\">\
          <div class=\"release-head\"><h2 class=\"release-title\">{}{}</h2>\
-         <div class=\"release-meta\">{}<span class=\"release-author\">{}</span><span class=\"release-meta-item\">{}</span>{}<span class=\"release-meta-item\">{}<a href=\"{}\">{}</a></span></div></div>\
-         {}<div class=\"release-actions\">{}</div>{}</section>",
+         <div class=\"release-meta\">{}<span class=\"release-author\">{}</span><span class=\"release-meta-item\">{}</span>{}{}</div></div>\
+         {}<div class=\"release-changes\"><h3>What's changed</h3>{}<div class=\"release-actions\">{}</div></div></section>",
         release.id,
         escape(&search_text),
         title_html,
         release_badges_html(release),
         avatar_name_html(author, "gh-avatar-sm"),
         escape(author),
-        escape(&time_label),
+        time_label,
         commit_html,
-        icon("tag"),
-        escape(&tag_url),
-        escape(&release.tag_name),
+        tag_html,
+        assets_html,
         body_html,
-        changelog_html,
-        assets_html
+        changelog_html
     )
 }
 
@@ -1735,12 +1746,20 @@ fn releases_sidebar_html(
         } else {
             ""
         };
+        let tag_html = if release_title_equals_tag(release) {
+            String::new()
+        } else {
+            format!(
+                "<span class=\"release-toc-tag\"><code>{}</code></span>",
+                escape(&release.tag_name)
+            )
+        };
         items.push_str(&format!(
-            "<li class=\"release-toc-item{}\" data-release-toc data-name=\"{}\"><a href=\"{}\"><span class=\"release-toc-tag\"><code>{}</code></span><span class=\"release-toc-title\">{}</span>{}</a></li>",
+            "<li class=\"release-toc-item{}\" data-release-toc data-name=\"{}\"><a href=\"{}\">{}<span class=\"release-toc-title\">{}</span>{}</a></li>",
             active,
             escape(&format!("{} {}", release.tag_name, title).to_lowercase()),
             escape(&href),
-            escape(&release.tag_name),
+            tag_html,
             escape(&title),
             badge
         ));
@@ -1954,7 +1973,7 @@ pub async fn commit_page(
         escape(&commit.summary),
         avatar_name_html(author, "gh-avatar-sm"),
         escape(author),
-        escape(&relative_time(commit.author.timestamp)),
+        relative_time_html(commit.author.timestamp),
         escape(&commit.id),
         message,
         diff.changes.len(),
@@ -4041,19 +4060,71 @@ fn relative_time(timestamp: Option<i64>) -> String {
     }
 }
 
-fn format_commit_date(timestamp: Option<i64>) -> String {
-    fn civil_from_days(days: i64) -> (i64, u32, u32) {
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe as i64 + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+/// Wrap a relative duration in a `<time>` element carrying its epoch timestamp
+/// so the browser can replace the title with a local-timezone tooltip.
+fn relative_time_html(timestamp: Option<i64>) -> String {
+    let Some(timestamp) = timestamp else {
+        return escape(&relative_time(None));
+    };
+    format!(
+        "<time class=\"relative-time\" data-relative-time data-timestamp=\"{timestamp}\" title=\"{}\">{}</time>",
+        escape(&format_utc_tooltip(timestamp)),
+        escape(&relative_time(Some(timestamp)))
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+fn utc_time_parts(timestamp: i64) -> (i64, u32, u32, u32, u32) {
+    let days = timestamp.div_euclid(86_400);
+    let seconds = timestamp.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = (seconds / 3_600) as u32;
+    let minute = ((seconds % 3_600) / 60) as u32;
+    (year, month, day, hour, minute)
+}
+
+fn format_utc_tooltip(timestamp: i64) -> String {
+    let (year, month, day, hour, minute) = utc_time_parts(timestamp);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC+0")
+}
+
+/// Remove a leading generated `## What's Changed` heading so the release page
+/// can render its own consistent `What's changed` section heading.
+fn strip_leading_whats_changed_heading(markdown: &str) -> &str {
+    let trimmed = markdown.trim_start();
+    let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return markdown;
     }
+    let rest = &trimmed[hashes..];
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return markdown;
+    }
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    let heading = rest[..line_end]
+        .trim()
+        .trim_end_matches(':')
+        .replace('\u{2019}', "'")
+        .to_lowercase();
+    if heading != "what's changed" && heading != "whats changed" {
+        return markdown;
+    }
+    rest[line_end..].trim_start_matches(['\r', '\n'])
+}
+
+fn format_commit_date(timestamp: Option<i64>) -> String {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -4315,7 +4386,7 @@ fn file_box_html(
         None => escape(&header_sha),
     };
     let header_time = header_commit
-        .map(|commit| relative_time(commit.author.timestamp))
+        .map(|commit| relative_time_html(commit.author.timestamp))
         .unwrap_or_else(|| "recently".to_string());
     let commit_count = if commits.len() >= 10 {
         "Recent commits".to_string()
@@ -4337,7 +4408,7 @@ fn file_box_html(
         escape(&header_author),
         header_summary_html,
         header_sha_html,
-        escape(&header_time),
+        header_time,
         escape(&commits_url),
         escape(&commit_count)
     );
@@ -4394,7 +4465,7 @@ fn file_box_html(
             .map(|commit| commit.summary.clone())
             .unwrap_or_else(|| header_summary.clone());
         let time = commit
-            .map(|commit| relative_time(commit.author.timestamp))
+            .map(|commit| relative_time_html(commit.author.timestamp))
             .unwrap_or_else(|| header_time.clone());
         output.push_str(&format!(
             "<div class=\"file-row\" data-file-row data-name=\"{}\">{}<a class=\"file-name\" href=\"{}\">{}</a><span class=\"file-commit\">{}</span><span class=\"file-time\">{}</span></div>",
@@ -4403,7 +4474,7 @@ fn file_box_html(
             escape(&link),
             label,
             escape(&summary),
-            escape(&time)
+            time
         ));
     }
     if row_count == 0 {
@@ -4530,21 +4601,26 @@ fn repo_sidebar_html(
             ""
         };
         let time = if release.draft {
-            format!("created {}", relative_time(Some(release.created_at)))
+            format!("created {}", relative_time_html(Some(release.created_at)))
         } else {
             format!(
                 "released {}",
-                relative_time(release.published_at.or(Some(release.created_at)))
+                relative_time_html(release.published_at.or(Some(release.created_at)))
             )
         };
+        let tag_html = if release_title_equals_tag(release) {
+            String::new()
+        } else {
+            format!(" <code>{}</code>", escape(&release.tag_name))
+        };
         release_card.push_str(&format!(
-            "<div class=\"sidebar-release\"><span class=\"file-icon\">{}</span><div><a class=\"sidebar-release-title\" href=\"{}\">{}</a> <code>{}</code> {}</div></div><div class=\"sidebar-release-meta\"><span class=\"sidebar-release-time\">{}</span><a href=\"{}\">All releases</a></div>",
+            "<div class=\"sidebar-release\"><span class=\"file-icon\">{}</span><div><a class=\"sidebar-release-title\" href=\"{}\">{}</a>{} {}</div></div><div class=\"sidebar-release-meta\"><span class=\"sidebar-release-time\">{}</span><a href=\"{}\">All releases</a></div>",
             icon("tag"),
             escape(&release_url),
             escape(&title),
-            escape(&release.tag_name),
+            tag_html,
             badge,
-            escape(&time),
+            time,
             escape(&releases_url)
         ));
     } else {
@@ -5132,6 +5208,36 @@ mod tests {
         assert_eq!(relative_time(Some(now - 7200)), "2 hours ago");
         assert_eq!(relative_time(Some(now - 86_400)), "1 day ago");
         assert_eq!(relative_time(Some(now - 7 * 86_400)), "1 week ago");
+    }
+
+    #[test]
+    fn relative_time_html_carries_epoch_and_utc_fallback_title() {
+        let html = relative_time_html(Some(1_700_000_000));
+        assert!(html.contains("class=\"relative-time\""));
+        assert!(html.contains("data-relative-time"));
+        assert!(html.contains("data-timestamp=\"1700000000\""));
+        assert!(html.contains("title=\"2023-11-14 22:13 UTC+0\""));
+        assert_eq!(relative_time_html(None), "recently");
+    }
+
+    #[test]
+    fn strips_leading_generated_whats_changed_heading() {
+        assert_eq!(
+            strip_leading_whats_changed_heading("## What's Changed\n\n* change\n"),
+            "* change\n"
+        );
+        assert_eq!(
+            strip_leading_whats_changed_heading("\n## What's changed\r\n\r\nNotes"),
+            "Notes"
+        );
+        assert_eq!(
+            strip_leading_whats_changed_heading("# Custom heading\n\nNotes"),
+            "# Custom heading\n\nNotes"
+        );
+        assert_eq!(
+            strip_leading_whats_changed_heading("First release notes"),
+            "First release notes"
+        );
     }
 
     #[test]
