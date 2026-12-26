@@ -75,6 +75,30 @@ const NEW_OWNER: &[Action] = &[
     Action::ReleaseWrite,
 ];
 
+const RULES_MAINTAINER: &[Action] = &[
+    Action::ContentsRead,
+    Action::ContentsWrite,
+    Action::RefForce,
+    Action::RefDelete,
+    Action::RepoManage,
+    Action::ReleaseRead,
+    Action::ReleaseWrite,
+    Action::RuleManage,
+];
+const RULES_OWNER: &[Action] = &[
+    Action::OrgRead,
+    Action::OrgManage,
+    Action::RepoCreate,
+    Action::RepoManage,
+    Action::ContentsRead,
+    Action::ContentsWrite,
+    Action::RefForce,
+    Action::RefDelete,
+    Action::ReleaseRead,
+    Action::ReleaseWrite,
+    Action::RuleManage,
+];
+
 /// Ordered role-preset migrations. Append new entries; never edit old ones.
 pub const ROLE_PRESET_MIGRATIONS: &[RolePresetMigration] = &[
     RolePresetMigration {
@@ -100,6 +124,18 @@ pub const ROLE_PRESET_MIGRATIONS: &[RolePresetMigration] = &[
         role: "owner",
         from: OLD_OWNER,
         to: NEW_OWNER,
+    },
+    RolePresetMigration {
+        id: "2026-12-rules-maintainer",
+        role: "maintainer",
+        from: NEW_MAINTAINER,
+        to: RULES_MAINTAINER,
+    },
+    RolePresetMigration {
+        id: "2026-12-rules-owner",
+        role: "owner",
+        from: NEW_OWNER,
+        to: RULES_OWNER,
     },
 ];
 
@@ -278,8 +314,8 @@ mod tests {
             actual.dedup();
             actual == set(actions)
         };
-        assert!(has_bundle("user:owner", NEW_OWNER));
-        assert!(has_bundle("user:maintainer", NEW_MAINTAINER));
+        assert!(has_bundle("user:owner", RULES_OWNER));
+        assert!(has_bundle("user:maintainer", RULES_MAINTAINER));
         assert!(has_bundle("user:writer", NEW_WRITER));
         assert!(has_bundle("user:reader", NEW_READER));
         assert!(has_bundle(
@@ -312,7 +348,7 @@ mod tests {
             .map(|binding| binding.action.clone())
             .collect::<Vec<_>>();
         assert_eq!(actual, {
-            let mut expected = sorted_actions(NEW_OWNER);
+            let mut expected = sorted_actions(RULES_OWNER);
             expected.sort();
             expected
         });

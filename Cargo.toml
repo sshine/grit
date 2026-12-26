@@ -15,6 +15,7 @@ axum = { version = "0.8", features = ["macros"] }
 base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 comrak = { version = "1.4", default-features = false }
+regex = "1"
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 futures-util = "0.3"
 http = "1"

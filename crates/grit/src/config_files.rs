@@ -10,6 +10,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Action, SubjectRef, VisibilityPreset};
+use crate::rules::{RuleFile, RuleSpec};
 
 pub const ROOT_ORG: &str = "_root";
 pub const CONFIG_REPO: &str = "_config";
@@ -23,7 +24,7 @@ pub const MAX_REPO_DESCRIPTION_CHARS: usize = 350;
 
 /// Current configuration/RBAC schema version. Increment when adding a
 /// migration in `rbac_migrations.rs` and bump it during startup migration.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 pub const DEFAULT_SITE_TITLE: &str = "grit";
 pub const DEFAULT_SITE_SUBTITLE: &str = "git forge";
@@ -32,6 +33,10 @@ pub const DEFAULT_SITE_DESCRIPTION: &str =
 
 pub fn repo_file_path(repo_name: &str) -> String {
     format!("repos/{repo_name}.toml")
+}
+
+pub fn rule_file_path(repo_name: &str) -> String {
+    format!("rules/{repo_name}.toml")
 }
 
 pub fn is_hidden_repo_name(repo_name: &str) -> bool {
@@ -226,6 +231,7 @@ pub struct ResolvedRepo {
     pub archived: bool,
     pub immutable_releases: bool,
     pub bindings: Vec<ValidatedBinding>,
+    pub rules: Vec<RuleSpec>,
     pub hidden: bool,
 }
 
@@ -458,11 +464,38 @@ fn parse_repo_files(
             repos.insert(name.to_string(), repo);
             continue;
         }
+        if path.starts_with("rules/") && path.ends_with(".toml") {
+            continue;
+        }
         if path.ends_with(".toml") && !matches!(path.as_str(), ORG_FILE | DEFAULTS_FILE) {
             return Err(format!("unexpected configuration file `{path}`"));
         }
     }
     Ok(repos)
+}
+
+fn parse_rule_files(
+    files: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, RuleFile>, String> {
+    let mut rules = BTreeMap::new();
+    for (path, text) in files {
+        let Some(rest) = path.strip_prefix("rules/") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(".toml") else {
+            if path.ends_with(".toml") || path.contains('/') {
+                return Err(format!("invalid rules configuration path `{path}`"));
+            }
+            continue;
+        };
+        if name.is_empty() || name.contains('/') {
+            return Err(format!("invalid rules configuration path `{path}`"));
+        }
+        validate_repo_name(name)?;
+        let file = crate::rules::parse_rule_file(path, text)?;
+        rules.insert(name.to_string(), file);
+    }
+    Ok(rules)
 }
 
 pub fn validate_org_files(files: &BTreeMap<String, String>) -> Result<ResolvedOrgConfig, String> {
@@ -488,17 +521,26 @@ fn resolve_org_files(files: &BTreeMap<String, String>) -> Result<ResolvedOrgConf
     let defaults = parse_repo_defaults(defaults_text)?;
     validate_repo_defaults(&defaults)?;
     let repo_files = parse_repo_files(files)?;
+    let rule_files = parse_rule_files(files)?;
     if !repo_files.contains_key(CONFIG_REPO) {
         return Err(format!(
             "{} is required to configure the reserved `{CONFIG_REPO}` repository",
             repo_file_path(CONFIG_REPO)
         ));
     }
+    for name in rule_files.keys() {
+        if !repo_files.contains_key(name) {
+            return Err(format!(
+                "{}: rules file references undefined repository `{name}`",
+                rule_file_path(name)
+            ));
+        }
+    }
 
     let mut resolved = BTreeMap::new();
     for name in repo_files.keys() {
         let mut stack = BTreeSet::new();
-        let repo = resolve_repo(name, &repo_files, &defaults, &mut stack)?;
+        let repo = resolve_repo(name, &repo_files, &rule_files, &defaults, &mut stack)?;
         resolved.insert(name.clone(), repo);
     }
     Ok(ResolvedOrgConfig {
@@ -511,6 +553,7 @@ fn resolve_org_files(files: &BTreeMap<String, String>) -> Result<ResolvedOrgConf
 fn resolve_repo(
     name: &str,
     repo_files: &BTreeMap<String, RepoFile>,
+    rule_files: &BTreeMap<String, RuleFile>,
     defaults: &RepoDefaultsFile,
     stack: &mut BTreeSet<String>,
 ) -> Result<ResolvedRepo, String> {
@@ -534,7 +577,7 @@ fn resolve_repo(
             if base_name == name {
                 return Err(format!("repository `{name}` cannot extend itself"));
             }
-            let base = resolve_repo(base_name, repo_files, defaults, stack)?;
+            let base = resolve_repo(base_name, repo_files, rule_files, defaults, stack)?;
             (
                 Some(base.visibility),
                 Some(base.default_branch),
@@ -595,6 +638,13 @@ fn resolve_repo(
         .or(defaults.repo.immutable_releases)
         .unwrap_or(false);
 
+    let rules = rule_files
+        .get(name)
+        .map(|rule_file| rule_file.rules.clone())
+        .unwrap_or_default();
+    for rule in &rules {
+        rule.validate_for_repo(name, &default_branch)?;
+    }
     stack.remove(name);
     Ok(ResolvedRepo {
         name: name.to_string(),
@@ -605,6 +655,7 @@ fn resolve_repo(
         archived,
         immutable_releases,
         bindings,
+        rules,
         hidden: is_hidden_repo_name(name),
     })
 }
@@ -706,6 +757,56 @@ visibility = "private"
             "[repo]\nvisibility = \"world\"\n".to_string(),
         );
         assert!(validate_org_files(&files).is_err());
+    }
+
+    #[test]
+    fn parses_and_projects_rules_files() {
+        let mut files = org_files();
+        files.insert(
+            rule_file_path("widget").to_string(),
+            r#"
+[[rule]]
+name = "protect-default"
+enforcement = "active"
+default_branch = true
+block_force_push = true
+restrict_deletions = true
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid org config with rules");
+        assert_eq!(resolved.repos["widget"].rules.len(), 1);
+        assert_eq!(resolved.repos["widget"].rules[0].name, "protect-default");
+        assert!(resolved.repos["base"].rules.is_empty());
+
+        let mut orphan = files.clone();
+        orphan.insert(
+            rule_file_path("missing").to_string(),
+            files[&rule_file_path("widget")].clone(),
+        );
+        assert!(
+            validate_org_files(&orphan)
+                .expect_err("orphan rules file")
+                .contains("undefined repository")
+        );
+
+        let mut bad_default = files.clone();
+        bad_default.insert(
+            rule_file_path("widget").to_string(),
+            r#"
+[[rule]]
+name = "wrong-name"
+enforcement = "active"
+default_branch = true
+branch_name_patterns = ["^not-trunk$"]
+"#
+            .to_string(),
+        );
+        assert!(
+            validate_org_files(&bad_default)
+                .expect_err("default branch does not match")
+                .contains("default branch")
+        );
     }
 
     #[test]

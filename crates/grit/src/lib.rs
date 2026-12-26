@@ -14,6 +14,7 @@ pub mod profile;
 pub mod proto;
 pub mod rbac_migrations;
 pub mod releases;
+pub mod rules;
 pub mod server;
 pub mod store;
 pub mod webauth;

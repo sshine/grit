@@ -111,6 +111,7 @@ async fn startup_role_migration_upgrades_old_preset_bundles_and_bumps_schema_ver
     let alice = org_actions("user:alice")?;
     assert!(alice.contains(&"release:read".to_string()));
     assert!(alice.contains(&"release:write".to_string()));
+    assert!(alice.contains(&"rule:manage".to_string()));
     let bob = org_actions("user:bob")?;
     assert!(bob.contains(&"release:read".to_string()));
     assert!(bob.contains(&"release:write".to_string()));

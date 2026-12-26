@@ -9,6 +9,7 @@ use crate::model::{
     RepoRecord, SubjectRef, VisibilityPreset,
 };
 use crate::policy::visibility_bindings;
+use crate::rules::RuleSpec;
 use std::str::FromStr;
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +84,7 @@ impl Store {
                 description TEXT NOT NULL DEFAULT '',
                 archived INTEGER NOT NULL DEFAULT 0,
                 immutable_releases INTEGER NOT NULL DEFAULT 0,
+                rules_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(org_id, name)
             );
@@ -191,6 +193,12 @@ impl Store {
             "repos",
             "immutable_releases",
             "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &connection,
+            "repos",
+            "rules_json",
+            "TEXT NOT NULL DEFAULT '[]'",
         )?;
         Ok(())
     }
@@ -498,6 +506,7 @@ impl Store {
             hidden: name.starts_with('_'),
             archived: false,
             immutable_releases: false,
+            rules: Vec::new(),
         };
         Ok(record)
     }
@@ -510,7 +519,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE o.name = ?1 AND r.name = ?2",
                 params![org_name, repo_name],
@@ -524,7 +533,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.storage_key = ?1",
                 params![storage_key],
@@ -538,7 +547,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.id = ?1",
                 params![repo_id],
@@ -551,7 +560,7 @@ impl Store {
     pub fn list_repos(&self, org_id: i64) -> Result<Vec<RepoRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases
+            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
              FROM repos r JOIN orgs o ON o.id = r.org_id
              WHERE r.org_id = ?1 ORDER BY r.name",
         )?;
@@ -621,6 +630,17 @@ impl Store {
         connection.execute(
             "UPDATE repos SET immutable_releases = ?1 WHERE id = ?2",
             params![i64::from(immutable_releases), repo_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_repo_rules(&self, repo_id: i64, rules: &[RuleSpec]) -> Result<(), StoreError> {
+        let encoded = serde_json::to_string(rules)
+            .map_err(|error| StoreError::Invalid(format!("encode rules: {error}")))?;
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET rules_json = ?1 WHERE id = ?2",
+            params![encoded, repo_id],
         )?;
         Ok(())
     }
@@ -1323,6 +1343,10 @@ fn map_repo(row: &rusqlite::Row<'_>) -> Result<RepoRecord, rusqlite::Error> {
         archived: row.get::<_, i64>(7)? != 0,
         description: row.get(8)?,
         immutable_releases: row.get::<_, i64>(9)? != 0,
+        rules: {
+            let raw: String = row.get(10)?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        },
     })
 }
 

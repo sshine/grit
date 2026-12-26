@@ -501,6 +501,13 @@ impl FakeBackend {
         data.commits.commits = commits;
     }
 
+    pub fn set_repo_commits(&self, key: &str, commits: Vec<StoredCommit>) {
+        self.commits
+            .lock()
+            .expect("fake backend commits lock poisoned")
+            .insert(key.to_string(), commits);
+    }
+
     pub fn commits(&self, key: &str) -> Vec<StoredCommit> {
         self.commits
             .lock()
@@ -694,36 +701,43 @@ impl GitBackend for FakeBackend {
             .unwrap_or(0);
         let commits = self.commits(key);
         if !commits.is_empty() {
+            let to_view = |commit: &StoredCommit| CommitView {
+                id: commit.id.clone(),
+                parent_ids: commit.parent.clone().into_iter().collect(),
+                tree_id: String::new(),
+                author: IdentityView {
+                    name: commit.author.name.clone(),
+                    email: commit.author.email.clone(),
+                    timestamp: None,
+                    utc_offset_seconds: 0,
+                },
+                committer: IdentityView {
+                    name: commit.author.name.clone(),
+                    email: commit.author.email.clone(),
+                    timestamp: None,
+                    utc_offset_seconds: 0,
+                },
+                summary: commit
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                body: commit.message.clone(),
+            };
+            if let Some(commit) = commits.iter().find(|commit| commit.id == revision) {
+                return Ok(CommitsView {
+                    commits: vec![to_view(commit)],
+                    next_page_token: String::new(),
+                });
+            }
             let total = commits.len();
             let view = commits
-                .into_iter()
+                .iter()
                 .rev()
                 .skip(offset)
                 .take(page_size)
-                .map(|commit| CommitView {
-                    id: commit.id,
-                    parent_ids: commit.parent.into_iter().collect(),
-                    tree_id: String::new(),
-                    author: IdentityView {
-                        name: commit.author.name.clone(),
-                        email: commit.author.email.clone(),
-                        timestamp: None,
-                        utc_offset_seconds: 0,
-                    },
-                    committer: IdentityView {
-                        name: commit.author.name,
-                        email: commit.author.email,
-                        timestamp: None,
-                        utc_offset_seconds: 0,
-                    },
-                    summary: commit
-                        .message
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .to_string(),
-                    body: commit.message,
-                })
+                .map(to_view)
                 .collect();
             let next_page_token = if offset + page_size < total {
                 (offset + page_size).to_string()

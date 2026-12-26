@@ -224,10 +224,14 @@ fn single_scope_allows(
                     | Action::RefDelete
                     | Action::ReleaseRead
                     | Action::ReleaseWrite
+                    | Action::RuleManage
             ),
             "manage" => matches!(
                 action,
-                Action::RepoManage | Action::ContentsRead | Action::ReleaseRead
+                Action::RepoManage
+                    | Action::ContentsRead
+                    | Action::ReleaseRead
+                    | Action::RuleManage
             ),
             _ => false,
         };
@@ -270,10 +274,11 @@ fn capability_grants(capability: &str, action: Action) -> bool {
                 | Action::RefDelete
                 | Action::ReleaseRead
                 | Action::ReleaseWrite
+                | Action::RuleManage
         ),
         "manage" => matches!(
             action,
-            Action::RepoManage | Action::ContentsRead | Action::ReleaseRead
+            Action::RepoManage | Action::ContentsRead | Action::ReleaseRead | Action::RuleManage
         ),
         other => Action::from_str(other).is_ok_and(|parsed| parsed == action),
     }
@@ -372,6 +377,7 @@ mod tests {
             hidden: false,
             archived: false,
             immutable_releases: false,
+            rules: Vec::new(),
         }
     }
 

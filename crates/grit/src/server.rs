@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,7 @@ use crate::profile::ProfileService;
 use crate::proto::enroute::common::v1alpha1::RepoKey;
 use crate::proto::enroute::hook::v1alpha1 as hook;
 use crate::releases::{AssetStore, AssetStoreError};
+use crate::rules::RuleSpec;
 use crate::store::{ReleaseUpdate, Store, StoreError};
 use crate::webauth::WebAuth;
 
@@ -1078,6 +1080,31 @@ fn config_file_editable(
     if path == ORG_FILE || path == DEFAULTS_FILE {
         return identity_manages_org(state, identity, org);
     }
+    if let Some(name) = path
+        .strip_prefix("rules/")
+        .and_then(|rest| rest.strip_suffix(".toml"))
+    {
+        if name.is_empty() || name.contains('/') {
+            return Ok(false);
+        }
+        if identity_manages_org(state, identity, org)? {
+            return Ok(true);
+        }
+        if policy_allows(
+            state,
+            identity,
+            org,
+            Some(config_repo),
+            Action::RuleManage,
+            None,
+        )? {
+            return Ok(true);
+        }
+        if let Some(repo) = state.store.find_repo(&org.name, name)? {
+            return policy_allows(state, identity, org, Some(&repo), Action::RuleManage, None);
+        }
+        return Ok(false);
+    }
     if let Some(rest) = path.strip_prefix("repos/")
         && let Some(name) = rest.strip_suffix(".toml")
     {
@@ -1110,14 +1137,35 @@ pub(crate) fn config_write_allowed(
     if org.name == ROOT_ORG {
         return identity_manages_any_org(state, identity);
     }
-    policy_allows(
+    if policy_allows(
         state,
         identity,
         org,
         Some(config_repo),
         Action::ContentsWrite,
         None,
-    )
+    )? {
+        return Ok(true);
+    }
+    if identity_manages_org(state, identity, org)? {
+        return Ok(true);
+    }
+    if policy_allows(
+        state,
+        identity,
+        org,
+        Some(config_repo),
+        Action::RuleManage,
+        None,
+    )? {
+        return Ok(true);
+    }
+    for repo in state.store.list_repos(org.id)? {
+        if policy_allows(state, identity, org, Some(&repo), Action::RuleManage, None)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn config_doc(
@@ -2168,14 +2216,6 @@ async fn update_repo_config(
 ) -> Result<Json<ConfigDocView>, ApiError> {
     let identity = authenticate_required(&state, &headers).await?;
     let (org, repo) = find_config_repo_for_route(&state, &org_name, &repo_name).await?;
-    require_allowed(
-        &state,
-        &identity,
-        &org,
-        Some(&repo),
-        Action::ContentsWrite,
-        None,
-    )?;
     require_mutations_enabled(&state, &headers)?;
     let (head, mut new_files) = state.gitops.load_files(&repo).await?;
     for file in &body.files {
@@ -3257,6 +3297,125 @@ async fn delete_release(
         }
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn evaluate_rules_for_command(
+    state: &AppState,
+    repo: &RepoRecord,
+    command: &hook::RefCommand,
+) -> Result<(), String> {
+    let matching: Vec<&RuleSpec> = repo
+        .rules
+        .iter()
+        .filter(|rule| rule.is_active() && rule.matches_ref(&repo.default_branch, &command.refname))
+        .collect();
+    if matching.is_empty() {
+        return Ok(());
+    }
+    let is_delete = command.new_object_id.is_none();
+    let is_create = command.old_object_id.is_none() && !is_delete;
+    let is_update = command.old_object_id.is_some() && !is_delete;
+    for rule in &matching {
+        if rule.restrict_deletions && is_delete {
+            return Err(format!(
+                "{} is blocked by rule `{}`: deletions are not allowed",
+                command.refname, rule.name
+            ));
+        }
+        if rule.restrict_creations && is_create {
+            return Err(format!(
+                "{} is blocked by rule `{}`: creations are not allowed",
+                command.refname, rule.name
+            ));
+        }
+        if rule.restrict_updates && is_update {
+            return Err(format!(
+                "{} is blocked by rule `{}`: updates are not allowed",
+                command.refname, rule.name
+            ));
+        }
+        if rule.block_force_push && command.force {
+            return Err(format!(
+                "{} is blocked by rule `{}`: force pushes are not allowed",
+                command.refname, rule.name
+            ));
+        }
+        if is_create
+            && command.refname.starts_with("refs/heads/")
+            && let Err(reason) = rule.check_branch_name(&command.refname)
+        {
+            return Err(format!(
+                "{} is blocked by rule `{}`: {reason}",
+                command.refname, rule.name
+            ));
+        }
+    }
+    if command.refname.starts_with("refs/heads/")
+        && !is_delete
+        && let Some(new_id) = &command.new_object_id
+    {
+        let metadata_rules: Vec<&RuleSpec> = matching
+            .iter()
+            .copied()
+            .filter(|rule| rule.commit_metadata.is_some())
+            .collect();
+        if !metadata_rules.is_empty() {
+            let commits = introduced_commits(
+                state,
+                repo,
+                command.old_object_id.as_ref().map(|id| id.hex.as_str()),
+                &new_id.hex,
+            )
+            .await?;
+            for rule in metadata_rules {
+                let Some(metadata) = &rule.commit_metadata else {
+                    continue;
+                };
+                for commit in &commits {
+                    if let Err(reason) = metadata.check(commit) {
+                        return Err(format!(
+                            "{} is blocked by rule `{}`: {reason}",
+                            command.refname, rule.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn introduced_commits(
+    state: &AppState,
+    repo: &RepoRecord,
+    old_id: Option<&str>,
+    new_id: &str,
+) -> Result<Vec<crate::enroute::CommitView>, String> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![new_id.to_string()];
+    let mut commits = Vec::new();
+    while let Some(id) = stack.pop() {
+        if Some(id.as_str()) == old_id || !seen.insert(id.clone()) {
+            continue;
+        }
+        let view = state
+            .backend
+            .list_commits(&repo.storage_key, &id, 1, None, None)
+            .await
+            .map_err(|error| format!("cannot inspect commit `{id}` for rules: {error}"))?;
+        let Some(commit) = view.commits.iter().find(|commit| commit.id == id) else {
+            return Err(format!(
+                "cannot inspect commit `{id}` for rules: backend returned no matching commit"
+            ));
+        };
+        for parent in &commit.parent_ids {
+            if Some(parent.as_str()) != old_id {
+                stack.push(parent.clone());
+            }
+        }
+        commits.push(commit.clone());
+    }
+    Ok(commits)
 }
 
 async fn generate_release_notes(
@@ -4645,6 +4804,12 @@ async fn handle_pre_receive(
             && let Some(reason) = tag_ref_immutability_refusal(state, &repo, command)?
         {
             refusal = Some(reason);
+        }
+        if refusal.is_none() {
+            match evaluate_rules_for_command(state, &repo, command).await {
+                Ok(()) => {}
+                Err(reason) => refusal = Some(reason),
+            }
         }
         if refusal.is_none() && repo.name == CONFIG_REPO {
             let config_check: Result<(), String> = async {

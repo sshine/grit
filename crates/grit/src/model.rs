@@ -30,10 +30,12 @@ pub enum Action {
     ReleaseRead,
     #[serde(rename = "release:write")]
     ReleaseWrite,
+    #[serde(rename = "rule:manage")]
+    RuleManage,
 }
 
 impl Action {
-    pub const ALL: [Action; 10] = [
+    pub const ALL: [Action; 11] = [
         Action::OrgRead,
         Action::OrgManage,
         Action::RepoCreate,
@@ -44,6 +46,7 @@ impl Action {
         Action::RefDelete,
         Action::ReleaseRead,
         Action::ReleaseWrite,
+        Action::RuleManage,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -58,6 +61,7 @@ impl Action {
             Action::RefDelete => "ref:delete",
             Action::ReleaseRead => "release:read",
             Action::ReleaseWrite => "release:write",
+            Action::RuleManage => "rule:manage",
         }
     }
 
@@ -95,6 +99,7 @@ impl FromStr for Action {
             "ref:delete" => Ok(Action::RefDelete),
             "release:read" => Ok(Action::ReleaseRead),
             "release:write" => Ok(Action::ReleaseWrite),
+            "rule:manage" => Ok(Action::RuleManage),
             other => Err(format!("unknown action `{other}`")),
         }
     }
@@ -119,6 +124,7 @@ pub fn role_actions(role: &str) -> Option<&'static [Action]> {
             Action::RepoManage,
             Action::ReleaseRead,
             Action::ReleaseWrite,
+            Action::RuleManage,
         ]),
         "owner" => Some(&Action::ALL),
         _ => None,
@@ -379,6 +385,9 @@ pub struct RepoRecord {
     /// Whether published releases are immutable.
     #[serde(default)]
     pub immutable_releases: bool,
+    /// Rules projected from `rules/<name>.toml`.
+    #[serde(default)]
+    pub rules: Vec<crate::rules::RuleSpec>,
 }
 
 impl RepoRecord {

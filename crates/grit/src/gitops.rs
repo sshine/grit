@@ -869,6 +869,10 @@ impl GitOps {
                             .set_repo_description(repo.id, &wanted.description)?;
                         repo.description = wanted.description.clone();
                     }
+                    if repo.rules != wanted.rules {
+                        self.store.set_repo_rules(repo.id, &wanted.rules)?;
+                        repo.rules = wanted.rules.clone();
+                    }
                     repo
                 }
                 None => {
@@ -905,6 +909,9 @@ impl GitOps {
                     if !wanted.description.is_empty() {
                         self.store
                             .set_repo_description(repo.id, &wanted.description)?;
+                    }
+                    if !wanted.rules.is_empty() {
+                        self.store.set_repo_rules(repo.id, &wanted.rules)?;
                     }
                     self.store
                         .find_repo_by_id(repo.id)?

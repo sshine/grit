@@ -53,20 +53,19 @@ Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md
 ## Configuration repositories
 
 Settings are managed GitOps-style through reserved `_config` repositories:
-`_root/_config` holds instance settings, organisation templates and the
-organisation list, and every organisation has its own `org/_config` repository
-containing `org.toml`, `defaults.toml` and one `repos/<name>.toml` per
+
+- `_root/_config` holds instance settings, organisation templates and the organisation list
+- every organisation has its own `org/_config` repository containing `org.toml`, `defaults.toml` and
+  one `repos/<name>.toml` per
 repository. The configuration format is Grit-specific TOML (not HCL); see
-[docs/config-repos.md](docs/config-repos.md) for the schema, inheritance and
-permissions. The `_config` repositories in Enroute are the source of truth and
-SQLite is a rebuildable projection; API/CLI mutations create one commit per
-operation and direct git pushes to `_config` are validated by hooks and applied
-automatically. Repository names starting with `_` are hidden from default
-listings and can be listed with `show_hidden=true` or `--show-hidden`;
-`_root/_config/config.toml` can toggle that default. The Helm chart defaults
-`gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to `true` while
-leaving them commented out in `values.yaml`, and applies a changed value through
-a checksum-named `apply-defaults` Job.
+[docs/config-repos.md](docs/config-repos.md) for the schema, inheritance and permissions. The
+`_config` repositories in Enroute are the source of truth and SQLite is a rebuildable projection;
+API/CLI mutations create one commit per operation and direct git pushes to `_config` are validated
+by hooks and applied automatically. Repository names starting with `_` are hidden from default
+listings and can be listed with `show_hidden=true` or `--show-hidden`; `_root/_config/config.toml`
+can toggle that default. The Helm chart defaults `gitops.allowConfigMutations` and
+`gitops.hideUnderscoreRepos` to `true` while leaving them commented out in `values.yaml`, and
+applies a changed value through a checksum-named `apply-defaults` Job.
 
 A Leptos web editor is available at `/r/{org}/_config` (and
 `/r/_root/_config`), with read-only/greyed rendering for callers who can read
