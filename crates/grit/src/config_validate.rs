@@ -373,7 +373,12 @@ pub fn detect_kind(files: &BTreeMap<String, String>) -> ConfigKind {
             | ROOT_ORG_TEMPLATE_FILE
             | ROOT_REPO_DEFAULTS_FILE => root_markers += 1,
             ORG_FILE | DEFAULTS_FILE => org_markers += 1,
-            other if other.starts_with("repos/") && other.ends_with(".toml") => org_markers += 1,
+            other
+                if (other.starts_with("repos/") || other.starts_with("rules/"))
+                    && other.ends_with(".toml") =>
+            {
+                org_markers += 1;
+            }
             _ => {}
         }
     }
@@ -605,6 +610,7 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
     }
 
     let mut known_repos = BTreeSet::new();
+    let mut known_rule_repos = BTreeSet::new();
     for path in files.keys().filter(|path| path.ends_with(".toml")) {
         if path == ORG_FILE || path == DEFAULTS_FILE {
             continue;
@@ -639,6 +645,34 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
             }
             continue;
         }
+        if let Some(rest) = path.strip_prefix("rules/") {
+            if let Some(name) = rest.strip_suffix(".toml")
+                && !name.is_empty()
+                && !name.contains('/')
+            {
+                if let Err(error) = validate_repo_name(name) {
+                    let mut diagnostic =
+                        Diagnostic::error(Stage::Layout, "config::invalid-repo-name", error);
+                    diagnostic.location = Some(Location::file_only(path));
+                    diagnostics.push(diagnostic);
+                } else {
+                    known_rule_repos.insert(name.to_string());
+                }
+                continue;
+            }
+            let mut diagnostic = Diagnostic::error(
+                Stage::Layout,
+                "config::invalid-rule-path",
+                format!("invalid rules configuration path `{path}`"),
+            );
+            diagnostic.location = Some(Location::file_only(path));
+            diagnostic.help = Some(
+                "rules files must be named `rules/<name>.toml` without nested directories"
+                    .to_string(),
+            );
+            diagnostics.push(diagnostic);
+            continue;
+        }
         let mut diagnostic = Diagnostic::error(
             Stage::Layout,
             "config::unexpected-file",
@@ -646,10 +680,23 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
         );
         diagnostic.location = Some(Location::file_only(path));
         diagnostic.help = Some(
-            "organisation `_config` allows `org.toml`, `defaults.toml` and `repos/<name>.toml`"
+            "organisation `_config` allows `org.toml`, `defaults.toml`, `repos/<name>.toml` and `rules/<name>.toml`"
                 .to_string(),
         );
         diagnostics.push(diagnostic);
+    }
+    for name in &known_rule_repos {
+        if !known_repos.contains(name) {
+            let path = format!("rules/{name}.toml");
+            let mut diagnostic = Diagnostic::error(
+                Stage::Semantic,
+                "config::unknown-rule-repository",
+                format!("rules file references undefined repository `{name}`"),
+            );
+            diagnostic.location = Some(Location::file_only(path));
+            diagnostic.help = Some(format!("add `repos/{name}.toml` or remove the rules file"));
+            diagnostics.push(diagnostic);
+        }
     }
 
     let syntax_ok = syntax_stage(files, diagnostics);
@@ -657,6 +704,7 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
     let mut org_file: Option<OrgFile> = None;
     let mut defaults_file: Option<RepoDefaultsFile> = None;
     let mut repo_files: BTreeMap<String, RepoFile> = BTreeMap::new();
+    let mut rule_file_names: BTreeMap<String, String> = BTreeMap::new();
 
     for path in files.keys() {
         if !syntax_ok.contains(path) {
@@ -676,6 +724,7 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
             OrgFileKind::Org => schema_check_org_file(path, source, table, diagnostics),
             OrgFileKind::Defaults => schema_check_repo_defaults(path, source, table, diagnostics),
             OrgFileKind::Repo(_) => schema_check_repo_file(path, source, table, diagnostics),
+            OrgFileKind::Rules(_) => schema_check_rule_file(path, source, table, diagnostics),
         }
         let mut meta = FileMeta::default();
         collect_table_meta(table, "", &mut meta);
@@ -694,6 +743,9 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
                 if let Some(repo) = parse_typed_schema::<RepoFile>(path, source, diagnostics) {
                     repo_files.insert(name, repo);
                 }
+            }
+            OrgFileKind::Rules(name) => {
+                rule_file_names.insert(name, path.clone());
             }
         }
     }
@@ -762,12 +814,75 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
         }
     }
     detect_inheritance_cycles(&repo_files, files, &metas, diagnostics);
+
+    for (name, path) in &rule_file_names {
+        let source = files.get(path).map(String::as_str).unwrap_or("");
+        let rule_file = match crate::rules::parse_rule_file(path, source) {
+            Ok(rule_file) => rule_file,
+            Err(error) => {
+                let mut diagnostic =
+                    Diagnostic::error(Stage::Semantic, "config::invalid-rule", error);
+                diagnostic.location = Some(Location::file_start(path));
+                diagnostic.help = Some(
+                    "rules require a name, a target, at least one restriction, valid regexes and unique names"
+                        .to_string(),
+                );
+                diagnostics.push(diagnostic);
+                continue;
+            }
+        };
+        let branch = repo_files
+            .contains_key(name)
+            .then(|| effective_default_branch(name, &repo_files, defaults_file.as_ref()))
+            .flatten();
+        if let Some(branch) = branch {
+            for rule in &rule_file.rules {
+                if let Err(error) = rule.validate_for_repo(name, &branch) {
+                    let mut diagnostic =
+                        Diagnostic::error(Stage::Semantic, "config::invalid-rule", error);
+                    diagnostic.location = Some(Location::file_start(path));
+                    diagnostic.help = Some(
+                        "update the rule's branch_name_patterns or the repository's default branch"
+                            .to_string(),
+                    );
+                    diagnostics.push(diagnostic);
+                }
+            }
+        }
+    }
+}
+
+fn effective_default_branch(
+    name: &str,
+    repo_files: &BTreeMap<String, RepoFile>,
+    defaults: Option<&RepoDefaultsFile>,
+) -> Option<String> {
+    let mut current = name;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(current.to_string()) {
+            return None;
+        }
+        let repo = repo_files.get(current)?;
+        if let Some(branch) = &repo.repo.default_branch {
+            return normalize_branch(branch).ok();
+        }
+        if let Some(base) = &repo.repo.extends {
+            current = base;
+            continue;
+        }
+        return defaults
+            .and_then(|defaults| defaults.repo.default_branch.as_deref())
+            .and_then(|branch| normalize_branch(branch).ok())
+            .or_else(|| Some("refs/heads/main".to_string()));
+    }
 }
 
 enum OrgFileKind {
     Org,
     Defaults,
     Repo(String),
+    Rules(String),
 }
 
 fn classify_org_file(path: &str) -> Option<OrgFileKind> {
@@ -782,6 +897,13 @@ fn classify_org_file(path: &str) -> Option<OrgFileKind> {
         && !name.contains('/')
     {
         Some(OrgFileKind::Repo(name.to_string()))
+    } else if let Some(name) = path
+        .strip_prefix("rules/")
+        .and_then(|rest| rest.strip_suffix(".toml"))
+        && !name.is_empty()
+        && !name.contains('/')
+    {
+        Some(OrgFileKind::Rules(name.to_string()))
     } else {
         None
     }
@@ -1187,12 +1309,18 @@ fn schema_check_repo_defaults(
     if let Some(repo) = table_field(&mut check, table, "repo", true, "root", true) {
         check.unknown_fields(
             repo,
-            &["visibility", "default_branch", "archived"],
+            &[
+                "visibility",
+                "default_branch",
+                "archived",
+                "immutable_releases",
+            ],
             Some("repo"),
         );
         let _ = string_field(&mut check, repo, "visibility", false, "repo", None);
         let _ = string_field(&mut check, repo, "default_branch", false, "repo", None);
         let _ = bool_field(&mut check, repo, "archived", false, "repo", None);
+        let _ = bool_field(&mut check, repo, "immutable_releases", false, "repo", None);
     }
 }
 
@@ -1218,6 +1346,7 @@ fn schema_check_repo_file(
                 "visibility",
                 "default_branch",
                 "archived",
+                "immutable_releases",
             ],
             Some("repo"),
         );
@@ -1227,8 +1356,181 @@ fn schema_check_repo_file(
         let _ = string_field(&mut check, repo, "visibility", false, "repo", None);
         let _ = string_field(&mut check, repo, "default_branch", false, "repo", None);
         let _ = bool_field(&mut check, repo, "archived", false, "repo", None);
+        let _ = bool_field(&mut check, repo, "immutable_releases", false, "repo", None);
     }
     schema_check_bindings(&mut check, table);
+}
+
+fn schema_check_rule_file(
+    file: &str,
+    source: &str,
+    table: &DeTable<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut check = SchemaCheck {
+        file,
+        source,
+        diagnostics,
+    };
+    check.unknown_fields(table, &["rule"], None);
+    let Some(entry) = table.get("rule") else {
+        check.missing_field("rule", "root", None, "add one or more `[[rule]]` tables");
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        check.push(
+            "config::wrong-type",
+            format!(
+                "`rule` must be an array of tables, found {}",
+                entry.get_ref().type_str()
+            ),
+            Some(entry.span()),
+            Some("declare rules with `[[rule]]`".to_string()),
+        );
+        return;
+    };
+    for (index, item) in array.iter().enumerate() {
+        let parent = format!("rule[{index}]");
+        let Some(rule_table) = item.get_ref().as_table() else {
+            check.push(
+                "config::wrong-type",
+                format!(
+                    "`{parent}` must be a table, found {}",
+                    item.get_ref().type_str()
+                ),
+                Some(item.span()),
+                Some("declare each rule as a `[[rule]]` table".to_string()),
+            );
+            continue;
+        };
+        check.unknown_fields(
+            rule_table,
+            &[
+                "name",
+                "enforcement",
+                "default_branch",
+                "branch_patterns",
+                "tag_patterns",
+                "exclude",
+                "block_force_push",
+                "restrict_creations",
+                "restrict_updates",
+                "restrict_deletions",
+                "branch_name_patterns",
+                "commit_metadata",
+            ],
+            Some(&parent),
+        );
+        let anchor = Some(item.span());
+        let _ = string_field(
+            &mut check,
+            rule_table,
+            "name",
+            true,
+            &parent,
+            anchor.clone(),
+        );
+        let _ = string_field(&mut check, rule_table, "enforcement", false, &parent, None);
+        for field in [
+            "default_branch",
+            "block_force_push",
+            "restrict_creations",
+            "restrict_updates",
+            "restrict_deletions",
+        ] {
+            let _ = bool_field(&mut check, rule_table, field, false, &parent, None);
+        }
+        for field in [
+            "branch_patterns",
+            "tag_patterns",
+            "exclude",
+            "branch_name_patterns",
+        ] {
+            let _ = string_array_field(&mut check, rule_table, field, false, &parent);
+        }
+        if let Some(metadata) = table_field(
+            &mut check,
+            rule_table,
+            "commit_metadata",
+            false,
+            &parent,
+            true,
+        ) {
+            let metadata_parent = format!("{parent}.commit_metadata");
+            check.unknown_fields(
+                metadata,
+                &[
+                    "author_email",
+                    "committer_email",
+                    "author_name",
+                    "committer_name",
+                    "message_subject",
+                    "message_body",
+                ],
+                Some(&metadata_parent),
+            );
+            for field in [
+                "author_email",
+                "committer_email",
+                "author_name",
+                "committer_name",
+                "message_subject",
+                "message_body",
+            ] {
+                let _ = string_array_field(&mut check, metadata, field, false, &metadata_parent);
+            }
+        }
+    }
+}
+
+fn string_array_field(
+    check: &mut SchemaCheck<'_>,
+    table: &DeTable<'_>,
+    key: &str,
+    required: bool,
+    parent: &str,
+) -> Option<Vec<String>> {
+    match table.get(key) {
+        Some(entry) => {
+            let Some(array) = entry.get_ref().as_array() else {
+                check.push(
+                    "config::wrong-type",
+                    format!(
+                        "`{}` must be an array of strings, found {}",
+                        field_path(parent, key),
+                        entry.get_ref().type_str()
+                    ),
+                    Some(entry.span()),
+                    Some(format!("write `{key} = [\"...\"]`")),
+                );
+                return None;
+            };
+            let mut values = Vec::new();
+            for (index, item) in array.iter().enumerate() {
+                if let Some(value) = item.get_ref().as_str() {
+                    values.push(value.to_string());
+                } else {
+                    check.push(
+                        "config::wrong-type",
+                        format!(
+                            "`{}[{index}]` must be a string, found {}",
+                            field_path(parent, key),
+                            item.get_ref().type_str()
+                        ),
+                        Some(item.span()),
+                        Some(format!("`{key}` entries must be strings")),
+                    );
+                }
+            }
+            Some(values)
+        }
+        None => {
+            if required {
+                check.missing_field(key, parent, None, format!("add `{key} = [\"...\"]`"));
+            }
+            None
+        }
+    }
 }
 
 fn schema_check_orgs(
