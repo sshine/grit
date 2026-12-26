@@ -17,6 +17,8 @@ SQLite tables in Grit:
 - `orgs` — organisation id and unique name.
 - `repos` — organisation, name, unique `storage_key`, visibility preset, default branch.
 - `bindings` — organisation id, optional repository id, subject, action, optional ref pattern, origin (`manual`, `bootstrap` or `preset:<name>`). Organisation rows have a null repository id and are inherited by every repository in the organisation.
+- `releases` — release id, repository id, tag name, title, body, draft/prerelease flags, resolved target commit, author subject/name and timestamps.
+- `release_assets` — release id, name, label, content type, size, SHA-256, internal storage file name, download count and timestamps. Asset bytes live in an `assets/` directory beside the SQLite database (`GRIT_DATABASE` parent) and are streamed on upload/download; deleting a repository, release or asset removes its files.
 - `audit_events` — issuer, subject, client id, scopes, `jti`, delegator, resource, action, refname, decision and reason.
 
 Enroute stores Git objects and refs. Grit requests `RepositoryService` create/delete/set-default-branch, `RefService` list refs, and `ObjectService` list commits, list tree, get object and diff commit. Blob reads are capped at 8 MiB.
@@ -56,6 +58,7 @@ An API or HTML request arrives at Grit:
 3. `evaluate_access` writes an audit row and returns allow or deny. Denials for anonymous callers become `401` with a `WWW-Authenticate: Bearer` challenge; denials for authenticated callers become `403`.
 4. On a write to repository metadata, Grit updates SQLite and calls the matching Enroute gRPC method. On a repository create, Grit allocates `repo-<uuid>` and rolls back the SQLite row if Enroute creation fails.
 5. Read handlers resolve `ref` (default branch, `HEAD`, full `refs/...`, or a short branch/tag name), check `contents:read` for that ref where the route is ref-aware, and return JSON, raw blob bytes or HTML.
+6. Release routes check `release:read`/`release:write` against `refs/tags/<tag>`. Creating a release requires the tag to already exist; tag deletion for `cleanup_tag=true` uses Enroute `RefService.UpdateRefs`. Asset uploads stream the raw request body to an atomic temporary file under `assets/` beside SQLite while hashing SHA-256, enforce `GRIT_ASSET_MAX_BYTES` (default 256 MiB), then insert the metadata row. Downloads stream files and increment their download count.
 
 Revision resolution: an omitted `ref` or `HEAD` uses the repository default branch; a value beginning with `refs/` is used directly; another value is matched against `refs/tags/<value>`, `refs/heads/<value>` and the literal value, so a tag wins over a branch with the same short name as in Git. Unknown strings are passed to Enroute as a revision. Because there is no ref name to match against, ref-patterned bindings count as a possible grant at repository level for that read.
 

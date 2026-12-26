@@ -61,6 +61,8 @@ spec:
               value: {{ printf "0.0.0.0:%v" .Values.grit.port | quote }}
             - name: GRIT_DATABASE
               value: {{ .Values.grit.databasePath | quote }}
+            - name: GRIT_ASSET_MAX_BYTES
+              value: {{ .Values.grit.releaseAssetMaxBytes | quote }}
             - name: GRIT_PUBLIC_URL
               value: {{ required "grit.publicUrl is required" .Values.grit.publicUrl | quote }}
             - name: GRIT_HOOK_ENDPOINT_URL

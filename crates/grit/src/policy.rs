@@ -187,6 +187,9 @@ fn single_scope_allows(
     if scope == "repo:create" {
         return action == Action::RepoCreate;
     }
+    if let Ok(parsed) = Action::from_str(scope) {
+        return parsed == action;
+    }
 
     if let Some(org_scope) = scope.strip_prefix("org:") {
         let Some((name, capability)) = org_scope.rsplit_once(':') else {
@@ -205,13 +208,27 @@ fn single_scope_allows(
     let Some((resource, capability)) = repo_scope.split_once(':') else {
         // Global repository scopes.
         return match repo_scope {
-            "read" => action == Action::ContentsRead,
-            "write" => matches!(action, Action::ContentsRead | Action::ContentsWrite),
+            "read" => matches!(action, Action::ContentsRead | Action::ReleaseRead),
+            "write" => matches!(
+                action,
+                Action::ContentsRead
+                    | Action::ContentsWrite
+                    | Action::ReleaseRead
+                    | Action::ReleaseWrite
+            ),
             "maintain" => matches!(
                 action,
-                Action::ContentsRead | Action::ContentsWrite | Action::RefForce | Action::RefDelete
+                Action::ContentsRead
+                    | Action::ContentsWrite
+                    | Action::RefForce
+                    | Action::RefDelete
+                    | Action::ReleaseRead
+                    | Action::ReleaseWrite
             ),
-            "manage" => matches!(action, Action::RepoManage | Action::ContentsRead),
+            "manage" => matches!(
+                action,
+                Action::RepoManage | Action::ContentsRead | Action::ReleaseRead
+            ),
             _ => false,
         };
     };
@@ -235,15 +252,29 @@ fn single_scope_allows(
 
 fn capability_grants(capability: &str, action: Action) -> bool {
     match capability {
-        "read" | "contents:read" => action == Action::ContentsRead,
-        "write" | "contents:write" => {
-            matches!(action, Action::ContentsRead | Action::ContentsWrite)
+        "read" | "contents:read" => {
+            matches!(action, Action::ContentsRead | Action::ReleaseRead)
         }
+        "write" | "contents:write" => matches!(
+            action,
+            Action::ContentsRead
+                | Action::ContentsWrite
+                | Action::ReleaseRead
+                | Action::ReleaseWrite
+        ),
         "maintain" => matches!(
             action,
-            Action::ContentsRead | Action::ContentsWrite | Action::RefForce | Action::RefDelete
+            Action::ContentsRead
+                | Action::ContentsWrite
+                | Action::RefForce
+                | Action::RefDelete
+                | Action::ReleaseRead
+                | Action::ReleaseWrite
         ),
-        "manage" => matches!(action, Action::RepoManage | Action::ContentsRead),
+        "manage" => matches!(
+            action,
+            Action::RepoManage | Action::ContentsRead | Action::ReleaseRead
+        ),
         other => Action::from_str(other).is_ok_and(|parsed| parsed == action),
     }
 }
@@ -279,9 +310,14 @@ pub fn visibility_bindings(preset: &VisibilityPreset) -> Vec<(&'static str, Acti
     match preset {
         VisibilityPreset::Public => vec![
             ("anonymous", Action::ContentsRead),
+            ("anonymous", Action::ReleaseRead),
             ("authenticated", Action::ContentsRead),
+            ("authenticated", Action::ReleaseRead),
         ],
-        VisibilityPreset::Internal => vec![("authenticated", Action::ContentsRead)],
+        VisibilityPreset::Internal => vec![
+            ("authenticated", Action::ContentsRead),
+            ("authenticated", Action::ReleaseRead),
+        ],
         VisibilityPreset::Private => Vec::new(),
     }
 }
@@ -496,11 +532,19 @@ mod tests {
             public,
             vec![
                 ("anonymous", Action::ContentsRead),
-                ("authenticated", Action::ContentsRead)
+                ("anonymous", Action::ReleaseRead),
+                ("authenticated", Action::ContentsRead),
+                ("authenticated", Action::ReleaseRead)
             ]
         );
         let internal = visibility_bindings(&VisibilityPreset::Internal);
-        assert_eq!(internal, vec![("authenticated", Action::ContentsRead)]);
+        assert_eq!(
+            internal,
+            vec![
+                ("authenticated", Action::ContentsRead),
+                ("authenticated", Action::ReleaseRead)
+            ]
+        );
         assert!(visibility_bindings(&VisibilityPreset::Private).is_empty());
 
         let anonymous = Identity::anonymous();

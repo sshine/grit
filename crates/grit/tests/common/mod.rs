@@ -15,8 +15,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use grit::auth::{AuthError, TokenVerifier};
 use grit::enroute::{
     BackendError, BlobView, CommitIdentity, CommitView, CommitsView, CreatedCommit, DiffView,
-    ExpectedOld, FileChange, FileChangeView, GitBackend, IdentityView, RefView, RefsView,
-    TreeEntryView, TreeView,
+    ExpectedOld, FileChange, FileChangeView, GitBackend, IdentityView, RefUpdate, RefUpdateOutcome,
+    RefView, RefsView, TreeEntryView, TreeView,
 };
 use grit::hook_sig::{self, HookVerifyingKey};
 use grit::model::{
@@ -306,6 +306,7 @@ pub struct BackendCalls {
     pub created: Vec<(String, String)>,
     pub deleted: Vec<String>,
     pub default_branches: Vec<(String, String)>,
+    pub ref_updates: Vec<Vec<RefUpdate>>,
 }
 
 pub struct BackendData {
@@ -451,6 +452,14 @@ impl FakeBackend {
         data.blob_missing = missing;
     }
 
+    pub fn set_refs(&self, refs: Vec<RefView>, default_branch: &str) {
+        let mut data = self.data.lock().expect("fake backend data lock poisoned");
+        data.refs = RefsView {
+            default_branch: default_branch.to_string(),
+            refs,
+        };
+    }
+
     pub fn set_tree_entries(&self, entries: Vec<TreeEntryView>) {
         let mut data = self.data.lock().expect("fake backend data lock poisoned");
         data.tree.entries = entries;
@@ -570,6 +579,74 @@ impl GitBackend for FakeBackend {
             .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?
             .refs
             .clone())
+    }
+
+    async fn update_refs(
+        &self,
+        _key: &str,
+        updates: Vec<RefUpdate>,
+        _atomic: bool,
+    ) -> Result<Vec<RefUpdateOutcome>, BackendError> {
+        self.calls
+            .lock()
+            .map_err(|_| BackendError::Invalid("calls lock poisoned".to_string()))?
+            .ref_updates
+            .push(updates.clone());
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| BackendError::Invalid("data lock poisoned".to_string()))?;
+        let mut outcomes = Vec::with_capacity(updates.len());
+        for update in updates {
+            let existing = data
+                .refs
+                .refs
+                .iter()
+                .position(|reference| reference.name == update.refname);
+            let rejection = match (existing, update.new_object_id.as_deref()) {
+                (None, None) => Some("not found".to_string()),
+                (None, Some(_)) if update.old_object_id.is_some() => {
+                    Some("old object does not match".to_string())
+                }
+                (None, Some(new_object_id)) => {
+                    data.refs.refs.push(RefView {
+                        name: update.refname.clone(),
+                        object_id: new_object_id.to_string(),
+                        updated_at: Some(1_700_000_100),
+                    });
+                    None
+                }
+                (Some(_), None) => {
+                    let index = existing.expect("existing index");
+                    if data.refs.refs[index].object_id
+                        == update.old_object_id.clone().unwrap_or_default()
+                    {
+                        data.refs.refs.remove(index);
+                        None
+                    } else {
+                        Some("old object does not match".to_string())
+                    }
+                }
+                (Some(index), Some(new_object_id)) => {
+                    if update
+                        .old_object_id
+                        .as_deref()
+                        .is_some_and(|old| old != data.refs.refs[index].object_id)
+                    {
+                        Some("old object does not match".to_string())
+                    } else {
+                        data.refs.refs[index].object_id = new_object_id.to_string();
+                        data.refs.refs[index].updated_at = Some(1_700_000_100);
+                        None
+                    }
+                }
+            };
+            outcomes.push(RefUpdateOutcome {
+                refname: update.refname,
+                rejection,
+            });
+        }
+        Ok(outcomes)
     }
 
     async fn list_commits(
@@ -970,6 +1047,7 @@ pub struct Harness {
     pub backend: Arc<FakeBackend>,
     pub verifier: Arc<TestVerifier>,
     pub signer: HookSigner,
+    _asset_dir: tempfile::TempDir,
 }
 
 impl Harness {
@@ -978,12 +1056,25 @@ impl Harness {
         Self::from_store(Arc::new(store))
     }
 
+    pub fn new_with_asset_limit(asset_max_bytes: u64) -> Result<Self> {
+        let store = Store::open_in_memory().context("open in-memory store")?;
+        Self::from_store_with_asset_limit(Arc::new(store), asset_max_bytes)
+    }
+
     pub fn from_store(store: Arc<Store>) -> Result<Self> {
+        Self::from_store_with_asset_limit(store, grit::releases::DEFAULT_ASSET_MAX_BYTES)
+    }
+
+    pub fn from_store_with_asset_limit(store: Arc<Store>, asset_max_bytes: u64) -> Result<Self> {
         let verifier = Arc::new(TestVerifier::with_defaults());
         let backend = Arc::new(FakeBackend::new());
         let (signer, key) = HookSigner::new([7u8; 32])?;
         let token_verifier: Arc<dyn TokenVerifier> = verifier.clone();
         let git_backend: Arc<dyn GitBackend> = backend.clone();
+        let asset_dir = tempfile::tempdir()?;
+        let assets =
+            grit::releases::AssetStore::new(asset_dir.path().join("assets"), asset_max_bytes)
+                .map_err(|error| anyhow!(error))?;
         let state = AppState::new(
             store.clone(),
             token_verifier,
@@ -997,6 +1088,7 @@ impl Harness {
                 audience: "grit".to_string(),
             },
             grit::config_files::RootConfigFile::default(),
+            assets,
         )
         .map_err(|error| anyhow!(error))?;
         let router = state.clone().router();
@@ -1007,6 +1099,7 @@ impl Harness {
             backend,
             verifier,
             signer,
+            _asset_dir: asset_dir,
         })
     }
 
@@ -1207,6 +1300,8 @@ pub fn grant_repo_owner(
         Action::RefForce,
         Action::RefDelete,
         Action::RepoManage,
+        Action::ReleaseRead,
+        Action::ReleaseWrite,
     ] {
         add_binding(store, org, Some(repo), subject, action, None)?;
     }
@@ -1219,6 +1314,8 @@ pub fn grant_org_repo_admin(store: &Store, org: &OrgRecord, subject: &str) -> Re
         Action::RepoManage,
         Action::OrgRead,
         Action::OrgManage,
+        Action::ReleaseRead,
+        Action::ReleaseWrite,
     ] {
         add_binding(store, org, None, subject, action, None)?;
     }

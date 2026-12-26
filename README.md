@@ -1,12 +1,24 @@
-# grit
+# Grit
 
-Grit is a minimal OIDC-first Git forge. ZITADEL authenticates humans, services and agents; Enroute stores and serves Git over HTTPS smart HTTP; and Grit owns the organisation and repository registry, RBAC bindings, policy decisions, audit records, JSON API and a small read-only HTML view. Grit is written in Rust, runs as a single service with SQLite, uses HTTPS only (no SSH), and treats tokens as an upper bound on permissions that repository bindings can narrow.
+Grit is a minimal OIDC-first git forge (HTTPS only, no SSH). [ZITADEL][ZITADEL] authenticates
+humans, services and agents; [Enroute][Enroute] stores and serves git over HTTPS [Smart
+HTTP][SHTTP]. Grit owns the organisation and repository registry, RBAC bindings, policy decisions,
+audit records, JSON API and a small HTML view resembling Forgejo, but with strict GitOps forge
+configuration enforced (think "GitHub's Terraform-provider, but you embedded, and you can't switch
+it off"). Grit is written in Rust, runs as a single service with SQLite, but depends on ZITADEL,
+Enroute and disk space.
+
+[ZITADEL]: https://github.com/zitadel/zitadel
+[Enroute]: https://enroute.sh/
+[SHTTP]: https://git-scm.com/book/en/v2/Git-on-the-Server-Smart-HTTP
 
 ## Core model
 
+TODO: Draw a Mermaid diagram describing the service architecture.
+
 - **ZITADEL** is the identity provider. Grit is an OIDC resource server: it validates access tokens and has no user directory of its own. There are no personal access tokens, passwords or SSH keys.
-- **Enroute** stores Git objects and refs and terminates Git smart HTTP connections. Every repository is stored under a stable key `repo-<uuid>`; Grit maps the `org/repo` name to that key so renaming a repository never changes the storage key.
-- **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md`), and a private gRPC client to Enroute.
+- **Enroute** stores git objects and refs and terminates git smart HTTP connections. Every repository is stored under a stable key `repo-<uuid>`; Grit maps the `org/repo` name to that key so renaming a repository never changes the storage key.
+- **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, release metadata in SQLite with release asset files in an `assets/` directory beside the database, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md`), and a private gRPC client to Enroute.
 - **Scopes and bindings** combine by intersection. Token scopes cap what a call may do; policy bindings grant actions to subjects; ref patterns narrow both. Visibility presets expand into ordinary bindings rather than a separate visibility check.
 
 Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md](docs/rbac.md) and [docs/config-repos.md](docs/config-repos.md).
@@ -21,7 +33,7 @@ repository. The configuration format is Grit-specific TOML (not HCL); see
 [docs/config-repos.md](docs/config-repos.md) for the schema, inheritance and
 permissions. The `_config` repositories in Enroute are the source of truth and
 SQLite is a rebuildable projection; API/CLI mutations create one commit per
-operation and direct Git pushes to `_config` are validated by hooks and applied
+operation and direct git pushes to `_config` are validated by hooks and applied
 automatically. Repository names starting with `_` are hidden from default
 listings and can be listed with `show_hidden=true` or `--show-hidden`;
 `_root/_config/config.toml` can toggle that default. The Helm chart defaults
@@ -34,50 +46,67 @@ A Leptos web editor is available at `/r/{org}/_config` (and
 but not write, a pinned save bar showing unapplied changes, and a leave-page
 warning for unsaved edits.
 
+## Releases
+
+Releases attach Markdown notes, a title, draft/prerelease state and uploaded asset
+files to an existing git tag. They are managed through the REST API under
+`/api/v1/orgs/{org}/repos/{repo}/releases` and through `grit release create`,
+`list`, `view`, `edit`, `upload`, `delete`, `delete-asset` and `download`.
+Release creation requires the tag to already exist in git; `--generate-notes`
+(API `generate_release_notes`) builds notes from commits reachable from the tag
+back to the previous release. Assets are streamed to files beside SQLite
+(`assets/` next to `GRIT_DATABASE`) with SHA-256 digests; uploads are bounded by
+`GRIT_ASSET_MAX_BYTES` (default 256 MiB, chart value
+`grit.releaseAssetMaxBytes`). The HTML release index at
+`/r/{org}/{repo}/releases` has anchored sections, a right-hand release TOC and
+search, plus per-tag pages. Full Changelog links to the date-grouped commits
+view for that tag. Maintainers with `repo:manage` or `org:manage` also see PVC
+storage usage on release pages.
+
 ## Out of scope and later iterations
 
 - Pull requests and merge requests are **not** a feature.
 - A merge queue is a later feature where anyone with the right RBAC can enqueue a branch.
-- Issues, reviews, releases and wikis are out of scope.
+- Issues, reviews and wikis are out of scope.
 - Packages and a container registry, search, webhooks, CI integration, the merge queue and a richer web UI belong to subsequent iterations.
 
 ## Architecture
 
-- **Git transport:** clients speak Git smart HTTP over HTTPS to Enroute. Enroute asks Grit four hook calls by signing protobuf `HookRequest` messages and posting them to `POST /api/enroute/hooks`: `authorize`, `visible_refs`, `pre_receive` and `post_receive`. The hook endpoint verifies the Ed25519 RFC 9421 signature over `@method`, `@authority`, `@path` and `content-digest` before decoding the request.
+- **Git transport:** clients speak git smart HTTP over HTTPS to Enroute. Enroute asks Grit four hook calls by signing protobuf `HookRequest` messages and posting them to `POST /api/enroute/hooks`: `authorize`, `visible_refs`, `pre_receive` and `post_receive`. The hook endpoint verifies the Ed25519 RFC 9421 signature over `@method`, `@authority`, `@path` and `content-digest` before decoding the request.
 - **Hook key configuration:** Grit loads Ed25519 public keys in PEM form from the files named by `GRIT_HOOK_SIGNING_KEYS`. The signature timestamp must be within 300 seconds of the current time and the `keyid` must match a loaded key.
-- **Private Enroute API:** Grit calls Enroute's gRPC API, configured by `GRIT_ENROUTE_URL`, to create and delete repositories, set default branches, list refs and objects, read blobs and diff commits. Git clients never receive credentials or network access to the Enroute gRPC listener.
+- **Private Enroute API:** Grit calls Enroute's gRPC API, configured by `GRIT_ENROUTE_URL`, to create and delete repositories, set default branches, list refs and objects, read blobs and diff commits. git clients never receive credentials or network access to the Enroute gRPC listener.
 - **OIDC validation:** Grit validates the token issuer, audience, signature against JWKS (an explicit URL or JWKS discovery, cached for 300 seconds and refreshed on key mismatch), `exp` and `nbf` with 60 seconds of leeway, allowed algorithms (RS/PS/ES/EdDSA), `typ` values `jwt`, `at+jwt` or `application/at+jwt`, and required `exp`, `iss`, `aud`, `sub` claims. It reads scopes, `jti`, `client_id`/`azp`, org, groups and roles (claim names configurable for roles and groups), and the `act` claim for delegation. A delegated token must pass the binding check for both the actor and the delegator. Browser and CLI logins also request `profile email`; Grit enriches a validated identity from the OIDC UserInfo endpoint (display name, preferred username, email and `picture`), caches it in SQLite for 15 minutes, downloads the avatar into SQLite and serves it from `/ui/avatar/{key}` with an initials fallback.
-- **Git authentication:** Git clients send the OIDC access token as the Basic auth password (the username is ignored), which is what `grit git-credential` supplies to Git. API clients may use `Authorization: Bearer <token>`. Basic auth carries nothing but the OIDC JWT.
+- **Git authentication:** git clients send the OIDC access token as the Basic auth password (the username is ignored), which is what `grit git-credential` supplies to git. API clients may use `Authorization: Bearer <token>`. Basic auth carries nothing but the OIDC JWT.
 - **Authorization:** the same policy engine checks API requests and hook decisions. For non-anonymous callers, all of these must hold: the token scope allows the action on that resource/ref, a binding for the subject allows the action/ref, and if an `act` delegator is present, a binding for the delegator also allows it.
 
 See [docs/architecture.md](docs/architecture.md) for request flows and Enroute details.
 
 ## RBAC summary
 
-Actions are the only permissions: `org:read`, `org:manage`, `repo:create`, `repo:manage`, `contents:read`, `contents:write`, `ref:force`, `ref:delete`. Role presets are bundles of those actions and carry no rank or bypass. There is no admin role.
+Actions are the only permissions: `org:read`, `org:manage`, `repo:create`, `repo:manage`, `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read` and `release:write`. Role presets are bundles of those actions and carry no rank or bypass. There is no admin role.
 
 | Preset | Actions |
 |---|---|
-| `reader` | `contents:read` |
-| `writer` | `contents:read`, `contents:write` |
-| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage` |
-| `owner` | all eight actions |
+| `reader` | `contents:read`, `release:read` |
+| `writer` | `contents:read`, `contents:write`, `release:read`, `release:write` |
+| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write` |
+| `owner` | all ten actions |
 
 - **Bindings** attach an action to a subject, optionally scoped to one repository and optionally to a ref pattern. Organisation bindings (`repo: null`) apply to every repository in the organisation; repository listings return both scopes.
 - **Subject grammar:** `anonymous`, `authenticated`, `user:<sub>` (or `sub:<sub>`), `group:<name>`, `org:<name>`, `role:<name>`, `client:<id>`. Subjects match claims in the validated token.
 - **Ref patterns:** `*` matches any run of characters including `/`; `?` matches one character. Ref patterns apply to ref-scoped actions only.
 - **Force and delete:** a normal push needs `contents:write`; a force push needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`.
-- **Visibility presets:** `public` adds `anonymous` and `authenticated` `contents:read` bindings, `internal` adds an `authenticated` `contents:read` binding, and `private` adds none. Changing visibility replaces only bindings created by the previous preset.
+- **Visibility presets:** `public` adds `anonymous` and `authenticated` `contents:read` and `release:read` bindings, `internal` adds `authenticated` `contents:read` and `release:read` bindings, and `private` adds none. Changing visibility replaces only bindings created by the previous preset.
 - **Bootstrap:** `GRIT_BOOTSTRAP` points at a JSON file of initial organisations and bindings applied idempotently at startup. It fails loudly if a referenced organisation or repository is missing.
 
 Token scopes are checked as an upper bound and intersected with bindings:
 
 | Scope | Grants |
 |---|---|
-| `repo:read` | `contents:read` on any repository |
-| `repo:write` | `contents:read`, `contents:write` (not force or delete) |
-| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete` |
-| `repo:manage` | `repo:manage`, `contents:read` |
+| `repo:read` | `contents:read`, `release:read` on any repository |
+| `repo:write` | `contents:read`, `contents:write`, `release:read`, `release:write` (not force or delete) |
+| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` |
+| `repo:manage` | `repo:manage`, `contents:read`, `release:read` |
 | `repo:create` | `repo:create` |
 | `org:read` | `org:read` |
 | `org:manage` | `org:manage` |
@@ -111,6 +140,15 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET .../repos/{repo}/tree?ref=&path=&depth=` | Tree entries; `depth` defaults to 1 |
 | `GET .../repos/{repo}/blob?ref=&path=` | Raw blob bytes (up to 8 MiB) |
 | `GET .../repos/{repo}/diff?commit=` | File changes for a commit |
+| `GET/POST .../repos/{repo}/releases` | List visible releases or create a release for an existing tag |
+| `GET .../repos/{repo}/releases/{latest,tags/{tag},{id}}` | Read latest, by-tag or by-id release |
+| `PATCH/DELETE .../repos/{repo}/releases/{id}` | Edit a release or delete it (optional `cleanup_tag=true`) |
+| `POST .../repos/{repo}/releases/generate-notes` | Generate Markdown notes from commits |
+| `GET .../repos/{repo}/releases/{id}/assets` | List release assets |
+| `POST .../repos/{repo}/releases/{id}/assets?name=&label=` | Upload raw asset bytes (default 256 MiB limit) |
+| `GET .../repos/{repo}/releases/{id}/assets/{asset_id}` | Read release asset metadata |
+| `GET .../repos/{repo}/releases/{id}/assets/{asset_id}/download` | Stream raw asset bytes and count download |
+| `DELETE .../repos/{repo}/releases/{id}/assets/{asset_id}` | Delete a release asset |
 | `GET/PUT .../repos/{repo}/config` | Read or commit a `_config` repository document with `base_commit` CAS |
 | `POST /api/enroute/hooks` | Signed protobuf hook calls from Enroute |
 | `POST /internal/defaults` | Signed Helm defaults update from the chart Job |
@@ -124,11 +162,13 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /r/{org}/{repo}/commit/{commit}` | Commit message and rendered diff page |
 | `GET /r/{org}/{repo}/branches` | Branches overview |
 | `GET /r/{org}/{repo}/tags` | Tags overview |
+| `GET /r/{org}/{repo}/releases` | Releases page with sections, right-hand TOC, search and storage usage |
+| `GET /r/{org}/{repo}/releases/{tag}` | Dedicated release page with the same release section |
 | `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
 | `GET /ui/site.css`, `GET /ui/site.js` | Shared GitHub-like site styles and small interaction helpers |
 | `GET /ui/logo/{16,32,64,128,256,512,1024}.png` | Grit logo resizes with transparent background |
 
-`GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus Git and API commands for that repository. Request bodies for creation and bindings:
+`GET /api/v1/openapi.json` is unauthenticated metadata describing the public JSON API routes; it intentionally excludes the internal Enroute hook endpoint and the HTML routes. Repository HTML pages include a Command line section with explicit `--server`, issuer, client ID and audience login examples for read-write and read-only access, plus git and API commands for that repository. Request bodies for creation and bindings:
 
 - Create organisation: `{"name":"beta","description":"","visibility":"internal","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; requires `org:manage` on an existing organisation).
 - Create repository: `{"name":"widget","description":"","visibility":"private","default_branch":"main"}` (`description`, `visibility` and `default_branch` optional; descriptions are limited to 350 characters; default branch defaults to `main` and is stored as `refs/heads/main`).
@@ -155,14 +195,15 @@ The `grit` binary provides server and client commands:
   - `GRIT_ENROUTE_URL` — private Enroute gRPC endpoint
   - `GRIT_BOOTSTRAP` — optional path to the bootstrap JSON file
   - `GRIT_DEFAULTS` — optional path to a root `defaults.toml` used to seed `_root/_config/config.toml` when it does not exist yet
+  - `GRIT_ASSET_MAX_BYTES` — maximum size of a single release asset upload in bytes (default 256 MiB; Helm value `grit.releaseAssetMaxBytes`)
 - `grit --allow-config-mutations <command>` explicitly enables configuration mutations for one request when `gitops.allow_mutations` is `false`.
 - `grit config apply-defaults --server <url> --key signing-key.pem --file defaults.toml` sends a signed defaults update to `POST /internal/defaults`; the Helm chart runs this from its apply-defaults Job.
 - `grit repo list --org <org> --show-hidden` includes hidden underscore-prefixed repositories such as `_config`.
 - `grit login` runs OIDC login as a ZITADEL public client using PKCE on loopback port 18090 or `--device` for headless machines. It talks to ZITADEL directly and stores its own access and refresh tokens locally; no token files or helper scripts are distributed between users.
-- `grit token` gets the current access token for scripts and Git.
+- `grit token` gets the current access token for scripts and git.
 - `grit logout` removes stored tokens.
-- `grit git-credential` implements a Git credential helper using the stored OIDC access token as the Basic password. Configure it for the forge host, for example `git config --global credential.https://grit.example.com.helper '!grit git-credential'`. When no valid stored login exists, the helper answers `quit=1` so Git fails immediately instead of opening a desktop askpass window. Grit and Enroute have no SSH transport; Git only uses HTTPS. A desktop askpass window on a Git HTTPS URL is Git prompting for Basic-auth credentials, not an SSH connection.
-- API client commands: `whoami`, `org` (including `org create`, `org rename` and `org delete`), `repo`, `config`, `bindings`, `refs`, `commits`, `tree`, `blob` and `diff`.
+- `grit git-credential` implements a git credential helper using the stored OIDC access token as the Basic password. Configure it for the forge host, for example `git config --global credential.https://grit.example.com.helper '!grit git-credential'`. When no valid stored login exists, the helper answers `quit=1` so git fails immediately instead of opening a desktop askpass window. Grit and Enroute have no SSH transport; git only uses HTTPS. A desktop askpass window on a git HTTPS URL is git prompting for Basic-auth credentials, not an SSH connection.
+- API client commands: `whoami`, `org` (including `org create`, `org rename` and `org delete`), `repo`, `config`, `bindings`, `refs`, `commits`, `tree`, `blob`, `diff` and `release` (`create`, `list`, `view`, `edit`, `upload`, `delete`, `delete-asset` and `download`).
 
 Tokens are stored in a protected file with mode `0600`. The location is `$GRIT_TOKEN_STORE` when set, otherwise `$XDG_CONFIG_HOME/grit/tokens.json`, otherwise `$HOME/.config/grit/tokens.json`. This is a minimal protected file store, not an OS keychain yet.
 
@@ -177,7 +218,7 @@ grit login --issuer https://zitadel.shine.town \
   --scope 'org:read org:manage repo:create repo:manage repo:read repo:write repo:maintain'
 ```
 
-Use `--device` on headless machines; interactive login uses loopback port `18090`. Then configure Git:
+Use `--device` on headless machines; interactive login uses loopback port `18090`. Then configure git:
 
 ```bash
 git config --global credential.https://grit.shine.town.helper '!grit git-credential'
@@ -219,7 +260,7 @@ ZITADEL does not emit custom OAuth scopes in its JWT access tokens, so Grit maps
 
 The Helm chart lives in `charts/grit/` in this repository. It is vendored into `~/Projects/kubenix-cluster/kubenix-cluster`; this repository is the source of truth, so the cluster copy is updated from here rather than maintained separately.
 
-The chart renders Grit and Enroute, OIDC settings, bootstrap configuration, hook verification keys and persistent volume claims. Enroute's Git listener is exposed behind TLS; its gRPC API stays cluster-private and Grit reaches it over the cluster network. Enroute is 0.x, so its storage and configuration contract may change, and its gRPC listener has no TLS or authentication of its own.
+The chart renders Grit and Enroute, OIDC settings, bootstrap configuration, hook verification keys and persistent volume claims. Enroute's git listener is exposed behind TLS; its gRPC API stays cluster-private and Grit reaches it over the cluster network. Enroute is 0.x, so its storage and configuration contract may change, and its gRPC listener has no TLS or authentication of its own.
 
 The default chart layout runs a single Enroute node and a single Grit instance with SQLite on a persistent volume. The chart renders a `defaults` ConfigMap from the commented-out `gitops` values (`allowConfigMutations` and `hideUnderscoreRepos`, both defaulting to `true`) and a checksum-named post-install/post-upgrade Job that applies changes through `grit config apply-defaults`; unchanged values do not produce a new Job on redeploy.
 
@@ -229,7 +270,7 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 
 - `just build` / `cargo build --workspace` compiles the workspace.
 - `just test` / `cargo test --workspace` runs tests.
-- `just dev` runs `scripts/dev-local.sh`: it starts a local Enroute container, OIDC helper and Grit, writes a token store and helper, creates the public repository `acme/demo`, and prints the Git clone, push and pull commands. It stays in the foreground until Ctrl-C.
+- `just dev` runs `scripts/dev-local.sh`: it starts a local Enroute container, OIDC helper and Grit, writes a token store and helper, creates the public repository `acme/demo`, and prints the git clone, push and pull commands. It stays in the foreground until Ctrl-C.
 - `just e2e` runs `scripts/e2e-local.sh`: it starts a real Enroute container and Grit on localhost, uses the Rust `dev_oidc` example for local OIDC/JWKS and hook keys, and checks HTTPS push, clone, API, HTML, scope enforcement and the CLI. It needs rootless Podman, curl and git, and uses local ports `18080`-`18082` and `15051`/`17400`. The example's keys and tokens are deterministic development credentials and are not for production. Rootless Podman is enabled in `~/Projects/nixos` through `modules/podman-rootless.nix`.
 - `just run` / `cargo run -- serve` starts the server locally. Configure it with the `GRIT_*` environment variables listed above.
 - `just fmt`, `just lint` and `just check` format, run Clippy and run the format/lint/test sequence.
@@ -243,7 +284,8 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 
 - The general HTML view is still deliberately crude; the API and CLI are the primary interface, apart from the Leptos configuration editor for `_config` repositories.
 - There is no external Terraform/OpenTofu provider yet; the GitOps configuration repositories and TOML schema are the built-in interface.
-- There are no issues, pull requests, reviews, releases or wikis.
+- There are no issues, pull requests, reviews or wikis. Releases support the lean GitHub-style core without discussions, reactions, immutable release attestations or generated source archives.
+- Release assets are streamed to disk beside SQLite and default to a 256 MiB per-asset upload limit; there is no resumable upload or object storage backend yet.
 - There is no package or container registry, search, webhooks, CI integration, merge queue or rich web UI yet.
 - `visible_refs` hides ref names, not objects. A caller who already knows a hidden object id can still fetch it; use a separate repository when secrecy must cover object ids.
 - SQLite supports a single Grit instance, and the Helm chart defaults to a single Enroute node.

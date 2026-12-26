@@ -9,11 +9,14 @@ use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+use futures_util::StreamExt as _;
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener as TokioTcpListener;
+use tokio_util::io::ReaderStream;
 use url::Url;
 
 use crate::config::ServerConfig;
@@ -73,6 +76,8 @@ enum Command {
     Blob(BlobArgs),
     /// Fetch a commit diff from a repository.
     Diff(DiffArgs),
+    /// Manage releases and their assets.
+    Release(ReleaseArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -113,6 +118,13 @@ struct ServeArgs {
     bootstrap: Option<PathBuf>,
     #[arg(long, env = "GRIT_DEFAULTS")]
     defaults: Option<PathBuf>,
+    /// Maximum size of a single release asset upload in bytes.
+    #[arg(
+        long,
+        env = "GRIT_ASSET_MAX_BYTES",
+        default_value_t = crate::releases::DEFAULT_ASSET_MAX_BYTES
+    )]
+    asset_max_bytes: u64,
 }
 
 impl ServeArgs {
@@ -145,6 +157,7 @@ impl ServeArgs {
             enroute_url: self.enroute_url,
             bootstrap: self.bootstrap,
             defaults: self.defaults,
+            asset_max_bytes: self.asset_max_bytes,
         })
     }
 }
@@ -404,6 +417,127 @@ struct DiffArgs {
     repo: String,
     #[arg(long)]
     commit: String,
+}
+
+#[derive(clap::Args, Debug)]
+struct ReleaseArgs {
+    #[command(subcommand)]
+    command: ReleaseCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ReleaseCommand {
+    /// Create a release for an existing Git tag.
+    Create {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        tag: String,
+        /// Asset files to upload; append `#label` to set a display label.
+        files: Vec<String>,
+        #[arg(short = 't', long)]
+        title: Option<String>,
+        #[arg(short = 'n', long)]
+        notes: Option<String>,
+        #[arg(short = 'F', long)]
+        notes_file: Option<PathBuf>,
+        #[arg(long)]
+        generate_notes: bool,
+        #[arg(short = 'd', long)]
+        draft: bool,
+        #[arg(short = 'p', long)]
+        prerelease: bool,
+    },
+    /// List releases in a repository.
+    List {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(short = 'L', long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        exclude_drafts: bool,
+        #[arg(long)]
+        exclude_pre_releases: bool,
+    },
+    /// View a release, or the latest release when no tag is given.
+    View {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        tag: Option<String>,
+    },
+    /// Edit a release.
+    Edit {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        tag: String,
+        #[arg(long = "tag")]
+        new_tag: Option<String>,
+        #[arg(short = 't', long)]
+        title: Option<String>,
+        #[arg(short = 'n', long)]
+        notes: Option<String>,
+        #[arg(short = 'F', long)]
+        notes_file: Option<PathBuf>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+        draft: Option<bool>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+        prerelease: Option<bool>,
+    },
+    /// Upload asset files to a release.
+    Upload {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        tag: String,
+        files: Vec<String>,
+        #[arg(long)]
+        clobber: bool,
+    },
+    /// Delete a release (and optionally its Git tag).
+    Delete {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        tag: String,
+        #[arg(long)]
+        cleanup_tag: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Delete an asset from a release.
+    DeleteAsset {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        tag: String,
+        asset: String,
+    },
+    /// Download assets from a release.
+    Download {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        tag: Option<String>,
+        #[arg(short = 'D', long)]
+        dir: Option<PathBuf>,
+        #[arg(short = 'p', long = "pattern")]
+        patterns: Vec<String>,
+        #[arg(short = 'O', long = "output")]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        clobber: bool,
+    },
 }
 
 pub async fn run() -> Result<()> {
@@ -1274,6 +1408,106 @@ struct ApiClient {
 }
 
 impl ApiClient {
+    async fn request_json(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> Result<Option<Value>> {
+        let url = api_url(&self.base, segments, query)?;
+        let mut request = self.http.request(method, url).bearer_auth(&self.token);
+        if self.allow_config_mutations {
+            request = request.header("X-Grit-Allow-Mutations", "true");
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.context("send API request")?;
+        let status = response.status();
+        let bytes = response.bytes().await.context("read API response")?;
+        if !status.is_success() {
+            let body = String::from_utf8_lossy(&bytes);
+            bail!("API returned HTTP {status}: {body}");
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("decode API response: {}", String::from_utf8_lossy(&bytes)))
+            .map(Some)
+    }
+
+    async fn upload_asset(
+        &self,
+        org: &str,
+        repo: &str,
+        release_id: i64,
+        path: &Path,
+        label: Option<&str>,
+    ) -> Result<Value> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow!("invalid asset file path `{}`", path.display()))?;
+        let metadata = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("stat asset {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("asset path `{}` is not a file", path.display());
+        }
+        let file = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("open asset {}", path.display()))?;
+        let stream = ReaderStream::new(file);
+        let body = reqwest::Body::wrap_stream(stream);
+        let id_string = release_id.to_string();
+        let segments = [
+            "api", "v1", "orgs", org, "repos", repo, "releases", &id_string, "assets",
+        ];
+        let mut query = vec![("name", name.to_string())];
+        if let Some(label) = label {
+            query.push(("label", label.to_string()));
+        }
+        let url = api_url(&self.base, &segments, &query)?;
+        let mut request = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, asset_content_type(name))
+            .header(reqwest::header::CONTENT_LENGTH, metadata.len())
+            .body(body);
+        if self.allow_config_mutations {
+            request = request.header("X-Grit-Allow-Mutations", "true");
+        }
+        let response = request.send().await.context("upload asset")?;
+        let status = response.status();
+        let bytes = response.bytes().await.context("read upload response")?;
+        if !status.is_success() {
+            let body = String::from_utf8_lossy(&bytes);
+            bail!("API returned HTTP {status}: {body}");
+        }
+        serde_json::from_slice(&bytes).context("decode asset upload response")
+    }
+
+    async fn open_download(&self, download_url: &str) -> Result<reqwest::Response> {
+        let url = format!("{}{}", self.base.trim_end_matches('/'), download_url);
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("download asset")?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!("API returned HTTP {status}: {body}");
+        }
+        Ok(response)
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -1408,6 +1642,7 @@ async fn run_api(server: &str, allow_config_mutations: bool, command: Command) -
                 .send(Method::GET, &segments, &query, None, false)
                 .await
         }
+        Command::Release(args) => run_release(&client, args).await,
         Command::Serve(_)
         | Command::Login(_)
         | Command::Token(_)
@@ -1612,6 +1847,484 @@ async fn run_bindings(client: &ApiClient, args: BindingsArgs) -> Result<()> {
             client
                 .send(Method::DELETE, &segments, &[], None, false)
                 .await
+        }
+    }
+}
+
+fn print_json_value(value: &Value) -> Result<()> {
+    let pretty = serde_json::to_string_pretty(value).context("format JSON")?;
+    println!("{pretty}");
+    Ok(())
+}
+
+fn release_collection_segments<'a>(org: &'a str, repo: &'a str) -> Vec<&'a str> {
+    let mut segments = repo_segments(org, repo);
+    segments.push("releases");
+    segments
+}
+
+fn release_id_segments<'a>(org: &'a str, repo: &'a str, id: &'a str) -> Vec<&'a str> {
+    let mut segments = release_collection_segments(org, repo);
+    segments.push(id);
+    segments
+}
+
+async fn fetch_release_by_tag(
+    client: &ApiClient,
+    org: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<Value> {
+    let mut segments = release_collection_segments(org, repo);
+    segments.push("tags");
+    segments.push(tag);
+    client
+        .request_json(Method::GET, &segments, &[], None)
+        .await?
+        .ok_or_else(|| anyhow!("release for tag `{tag}` returned no body"))
+}
+
+async fn fetch_latest_release(client: &ApiClient, org: &str, repo: &str) -> Result<Value> {
+    let mut segments = release_collection_segments(org, repo);
+    segments.push("latest");
+    client
+        .request_json(Method::GET, &segments, &[], None)
+        .await?
+        .ok_or_else(|| anyhow!("latest release returned no body"))
+}
+
+async fn fetch_release_by_id(client: &ApiClient, org: &str, repo: &str, id: i64) -> Result<Value> {
+    let id_string = id.to_string();
+    let segments = release_id_segments(org, repo, &id_string);
+    client
+        .request_json(Method::GET, &segments, &[], None)
+        .await?
+        .ok_or_else(|| anyhow!("release {id} returned no body"))
+}
+
+fn parse_asset_inputs(arguments: &[String]) -> Result<Vec<(PathBuf, Option<String>)>> {
+    arguments
+        .iter()
+        .map(|argument| {
+            let (path_text, label) = match argument.find('#') {
+                Some(index) if index > 0 => {
+                    (&argument[..index], Some(argument[index + 1..].to_string()))
+                }
+                _ => (argument.as_str(), None),
+            };
+            if path_text.is_empty() {
+                bail!("empty asset file path");
+            }
+            Ok((PathBuf::from(path_text), label))
+        })
+        .collect()
+}
+
+fn read_notes(notes: Option<String>, notes_file: Option<PathBuf>) -> Result<Option<String>> {
+    let Some(path) = notes_file else {
+        return Ok(notes);
+    };
+    if path == Path::new("-") {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("read release notes from standard input")?;
+        return Ok(Some(text));
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("read release notes {}", path.display()))?;
+    Ok(Some(text))
+}
+
+fn asset_content_type(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    match extension {
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "tgz" => "application/x-gtar",
+        "gz" => "application/gzip",
+        "bz2" => "application/x-bzip2",
+        "xz" => "application/x-xz",
+        "js" => "application/javascript",
+        "json" => "application/json",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        "rpm" => "application/x-rpm",
+        "deb" => "application/x-debian-package",
+        _ => "application/octet-stream",
+    }
+}
+
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let mut previous = vec![false; name.len() + 1];
+    previous[0] = true;
+    for token in pattern {
+        let mut current = vec![false; name.len() + 1];
+        if token == '*' {
+            current[0] = previous[0];
+            for position in 1..=name.len() {
+                current[position] = previous[position] || current[position - 1];
+            }
+        } else {
+            for position in 1..=name.len() {
+                current[position] =
+                    (token == '?' || token == name[position - 1]) && previous[position - 1];
+            }
+        }
+        previous = current;
+    }
+    previous[name.len()]
+}
+
+async fn download_to_file(
+    client: &ApiClient,
+    download_url: &str,
+    path: &Path,
+    clobber: bool,
+) -> Result<()> {
+    if path.exists() && !clobber {
+        bail!(
+            "file `{}` already exists; use --clobber to overwrite",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create directory {}", parent.display()))?;
+    }
+    let response = client.open_download(download_url).await?;
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .with_context(|| format!("create {}", path.display()))?;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("read asset download chunk")?;
+        file.write_all(&chunk)
+            .await
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+async fn run_release(client: &ApiClient, args: ReleaseArgs) -> Result<()> {
+    match args.command {
+        ReleaseCommand::Create {
+            org,
+            repo,
+            tag,
+            files,
+            title,
+            notes,
+            notes_file,
+            generate_notes,
+            draft,
+            prerelease,
+        } => {
+            let notes = read_notes(notes, notes_file)?;
+            let assets = parse_asset_inputs(&files)?;
+            let has_assets = !assets.is_empty();
+            let mut body = Map::new();
+            body.insert("tag_name".to_string(), json!(tag));
+            if let Some(title) = title {
+                body.insert("title".to_string(), json!(title));
+            }
+            if let Some(notes) = notes {
+                body.insert("body".to_string(), json!(notes));
+            }
+            body.insert("draft".to_string(), json!(draft || has_assets));
+            body.insert("prerelease".to_string(), json!(prerelease));
+            if generate_notes {
+                body.insert("generate_release_notes".to_string(), json!(true));
+            }
+            let segments = release_collection_segments(&org, &repo);
+            let created = client
+                .request_json(Method::POST, &segments, &[], Some(Value::Object(body)))
+                .await?
+                .ok_or_else(|| anyhow!("release creation returned no body"))?;
+            let id = created["id"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("release creation response missing id"))?;
+            let id_string = id.to_string();
+            let id_segments = release_id_segments(&org, &repo, &id_string);
+            let finish = async {
+                for (path, label) in &assets {
+                    client
+                        .upload_asset(&org, &repo, id, path, label.as_deref())
+                        .await?;
+                }
+                if has_assets && !draft {
+                    let published = client
+                        .request_json(
+                            Method::PATCH,
+                            &id_segments,
+                            &[],
+                            Some(json!({ "draft": false })),
+                        )
+                        .await?
+                        .ok_or_else(|| anyhow!("release publish returned no body"))?;
+                    Ok::<Value, anyhow::Error>(published)
+                } else {
+                    fetch_release_by_id(client, &org, &repo, id).await
+                }
+            }
+            .await;
+            match finish {
+                Ok(release) => print_json_value(&release),
+                Err(error) => {
+                    let _ = client
+                        .request_json(Method::DELETE, &id_segments, &[], None)
+                        .await;
+                    Err(error)
+                }
+            }
+        }
+        ReleaseCommand::List {
+            org,
+            repo,
+            limit,
+            exclude_drafts,
+            exclude_pre_releases,
+        } => {
+            let segments = release_collection_segments(&org, &repo);
+            let value = client
+                .request_json(Method::GET, &segments, &[], None)
+                .await?
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            let releases = value
+                .as_array()
+                .ok_or_else(|| anyhow!("release list was not an array"))?
+                .iter()
+                .filter(|release| {
+                    !(exclude_drafts && release["draft"].as_bool().unwrap_or(false))
+                        && !(exclude_pre_releases
+                            && release["prerelease"].as_bool().unwrap_or(false))
+                })
+                .take(limit)
+                .cloned()
+                .collect::<Vec<_>>();
+            print_json_value(&Value::Array(releases))
+        }
+        ReleaseCommand::View { org, repo, tag } => {
+            let release = match tag {
+                Some(tag) => fetch_release_by_tag(client, &org, &repo, &tag).await?,
+                None => fetch_latest_release(client, &org, &repo).await?,
+            };
+            print_json_value(&release)
+        }
+        ReleaseCommand::Edit {
+            org,
+            repo,
+            tag,
+            new_tag,
+            title,
+            notes,
+            notes_file,
+            draft,
+            prerelease,
+        } => {
+            let existing = fetch_release_by_tag(client, &org, &repo, &tag).await?;
+            let id = existing["id"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("release response missing id"))?;
+            let notes = read_notes(notes, notes_file)?;
+            let mut body = Map::new();
+            if let Some(new_tag) = new_tag {
+                body.insert("tag_name".to_string(), json!(new_tag));
+            }
+            if let Some(title) = title {
+                body.insert("title".to_string(), json!(title));
+            }
+            if let Some(notes) = notes {
+                body.insert("body".to_string(), json!(notes));
+            }
+            if let Some(draft) = draft {
+                body.insert("draft".to_string(), json!(draft));
+            }
+            if let Some(prerelease) = prerelease {
+                body.insert("prerelease".to_string(), json!(prerelease));
+            }
+            if body.is_empty() {
+                bail!("no changes specified");
+            }
+            let id_string = id.to_string();
+            let segments = release_id_segments(&org, &repo, &id_string);
+            let updated = client
+                .request_json(Method::PATCH, &segments, &[], Some(Value::Object(body)))
+                .await?
+                .ok_or_else(|| anyhow!("release update returned no body"))?;
+            print_json_value(&updated)
+        }
+        ReleaseCommand::Upload {
+            org,
+            repo,
+            tag,
+            files,
+            clobber,
+        } => {
+            let existing = fetch_release_by_tag(client, &org, &repo, &tag).await?;
+            let id = existing["id"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("release response missing id"))?;
+            let assets = parse_asset_inputs(&files)?;
+            let mut existing_assets = BTreeMap::new();
+            if let Some(list) = existing["assets"].as_array() {
+                for asset in list {
+                    if let (Some(name), Some(asset_id)) =
+                        (asset["name"].as_str(), asset["id"].as_i64())
+                    {
+                        existing_assets.insert(name.to_string(), asset_id);
+                    }
+                }
+            }
+            for (path, label) in assets {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| anyhow!("invalid asset path `{}`", path.display()))?
+                    .to_string();
+                let id_string = id.to_string();
+                if let Some(existing_id) = existing_assets.get(&name).copied() {
+                    if !clobber {
+                        bail!("asset `{name}` already exists; use --clobber to replace it");
+                    }
+                    let mut segments = release_id_segments(&org, &repo, &id_string);
+                    segments.push("assets");
+                    let asset_id = existing_id.to_string();
+                    segments.push(&asset_id);
+                    client
+                        .request_json(Method::DELETE, &segments, &[], None)
+                        .await?;
+                }
+                client
+                    .upload_asset(&org, &repo, id, &path, label.as_deref())
+                    .await?;
+                existing_assets.insert(name, 0);
+            }
+            let release = fetch_release_by_id(client, &org, &repo, id).await?;
+            print_json_value(&release)
+        }
+        ReleaseCommand::Delete {
+            org,
+            repo,
+            tag,
+            cleanup_tag,
+            yes: _,
+        } => {
+            let existing = fetch_release_by_tag(client, &org, &repo, &tag).await?;
+            let id = existing["id"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("release response missing id"))?;
+            let id_string = id.to_string();
+            let segments = release_id_segments(&org, &repo, &id_string);
+            let query = if cleanup_tag {
+                vec![("cleanup_tag", "true".to_string())]
+            } else {
+                Vec::new()
+            };
+            client
+                .request_json(Method::DELETE, &segments, &query, None)
+                .await?;
+            Ok(())
+        }
+        ReleaseCommand::DeleteAsset {
+            org,
+            repo,
+            tag,
+            asset,
+        } => {
+            let existing = fetch_release_by_tag(client, &org, &repo, &tag).await?;
+            let id = existing["id"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("release response missing id"))?;
+            let assets = existing["assets"]
+                .as_array()
+                .ok_or_else(|| anyhow!("release response missing assets"))?;
+            let asset_id = assets
+                .iter()
+                .find(|candidate| candidate["name"].as_str() == Some(asset.as_str()))
+                .and_then(|candidate| candidate["id"].as_i64())
+                .ok_or_else(|| anyhow!("asset `{asset}` not found on release `{tag}`"))?;
+            let id_string = id.to_string();
+            let mut segments = release_id_segments(&org, &repo, &id_string);
+            segments.push("assets");
+            let asset_id_string = asset_id.to_string();
+            segments.push(&asset_id_string);
+            client
+                .request_json(Method::DELETE, &segments, &[], None)
+                .await?;
+            Ok(())
+        }
+        ReleaseCommand::Download {
+            org,
+            repo,
+            tag,
+            dir,
+            patterns,
+            output,
+            clobber,
+        } => {
+            let release = match tag {
+                Some(tag) => fetch_release_by_tag(client, &org, &repo, &tag).await?,
+                None => fetch_latest_release(client, &org, &repo).await?,
+            };
+            let assets = release["assets"]
+                .as_array()
+                .ok_or_else(|| anyhow!("release response missing assets"))?;
+            let selected = assets
+                .iter()
+                .filter(|asset| {
+                    let name = asset["name"].as_str().unwrap_or_default();
+                    patterns.is_empty()
+                        || patterns.iter().any(|pattern| wildcard_match(pattern, name))
+                })
+                .collect::<Vec<_>>();
+            if selected.is_empty() {
+                if assets.is_empty() {
+                    bail!("no assets to download");
+                }
+                bail!("no assets match the file pattern");
+            }
+            if output.is_some() && selected.len() > 1 {
+                bail!("cannot use --output with multiple assets");
+            }
+            for asset in selected {
+                let name = asset["name"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("release asset missing name"))?;
+                let download_url = asset["download_url"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("release asset `{name}` missing download_url"))?;
+                if let Some(output) = &output {
+                    if output == Path::new("-") {
+                        let response = client.open_download(download_url).await?;
+                        let mut stdout = std::io::stdout().lock();
+                        let mut stream = response.bytes_stream();
+                        while let Some(chunk) = stream.next().await {
+                            let chunk = chunk.context("read asset download chunk")?;
+                            stdout.write_all(&chunk)?;
+                        }
+                        stdout.flush()?;
+                    } else {
+                        download_to_file(client, download_url, output, clobber).await?;
+                    }
+                } else {
+                    let directory = dir.clone().unwrap_or_else(|| PathBuf::from("."));
+                    tokio::fs::create_dir_all(&directory).await?;
+                    let destination = directory.join(name);
+                    download_to_file(client, download_url, &destination, clobber).await?;
+                }
+            }
+            Ok(())
         }
     }
 }

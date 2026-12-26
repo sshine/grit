@@ -141,12 +141,51 @@ pub struct CreatedCommit {
     pub parent_id: Option<String>,
 }
 
+/// One ref update requested through `RefService.UpdateRefs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUpdate {
+    pub refname: String,
+    pub old_object_id: Option<String>,
+    pub new_object_id: Option<String>,
+}
+
+impl RefUpdate {
+    pub fn create(refname: &str, new_object_id: &str) -> Self {
+        Self {
+            refname: refname.to_string(),
+            old_object_id: None,
+            new_object_id: Some(new_object_id.to_string()),
+        }
+    }
+
+    pub fn delete(refname: &str, old_object_id: &str) -> Self {
+        Self {
+            refname: refname.to_string(),
+            old_object_id: Some(old_object_id.to_string()),
+            new_object_id: None,
+        }
+    }
+}
+
+/// Outcome of one ref update. `rejection` is `None` when the update landed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUpdateOutcome {
+    pub refname: String,
+    pub rejection: Option<String>,
+}
+
 #[async_trait]
 pub trait GitBackend: Send + Sync {
     async fn create_repository(&self, key: &str, default_branch: &str) -> Result<(), BackendError>;
     async fn delete_repository(&self, key: &str) -> Result<(), BackendError>;
     async fn set_default_branch(&self, key: &str, branch: &str) -> Result<(), BackendError>;
     async fn list_refs(&self, key: &str) -> Result<RefsView, BackendError>;
+    async fn update_refs(
+        &self,
+        key: &str,
+        updates: Vec<RefUpdate>,
+        atomic: bool,
+    ) -> Result<Vec<RefUpdateOutcome>, BackendError>;
     #[allow(clippy::too_many_arguments)]
     async fn list_commits(
         &self,
@@ -267,6 +306,85 @@ impl GitBackend for EnrouteBackend {
                 })
                 .collect(),
         })
+    }
+
+    async fn update_refs(
+        &self,
+        key: &str,
+        updates: Vec<RefUpdate>,
+        atomic: bool,
+    ) -> Result<Vec<RefUpdateOutcome>, BackendError> {
+        let mut client = self.refs.clone();
+        let response = client
+            .update_refs(api::UpdateRefsRequest {
+                repo: Some(RepoKey {
+                    key: key.to_string(),
+                }),
+                updates: updates
+                    .into_iter()
+                    .map(|update| api::RefUpdate {
+                        refname: update.refname,
+                        old_object_id: update.old_object_id.map(|hex| ObjectId { hex }),
+                        new_object_id: update.new_object_id.map(|hex| ObjectId { hex }),
+                    })
+                    .collect(),
+                atomic,
+            })
+            .await
+            .map_err(status_error)?
+            .into_inner();
+        Ok(response
+            .outcomes
+            .into_iter()
+            .map(|outcome| RefUpdateOutcome {
+                refname: outcome.refname,
+                rejection: outcome.rejection.map(|rejection| {
+                    let reason =
+                        api::ref_update_outcome::rejection::Reason::try_from(rejection.reason)
+                            .map(|reason| match reason {
+                                api::ref_update_outcome::rejection::Reason::MissingObjects => {
+                                    "missing objects"
+                                }
+                                api::ref_update_outcome::rejection::Reason::FunnyRefname => {
+                                    "funny refname"
+                                }
+                                api::ref_update_outcome::rejection::Reason::NonCommitObject => {
+                                    "non-commit object"
+                                }
+                                api::ref_update_outcome::rejection::Reason::Policy => {
+                                    "policy rejection"
+                                }
+                                api::ref_update_outcome::rejection::Reason::NonFastForward => {
+                                    "non-fast-forward"
+                                }
+                                api::ref_update_outcome::rejection::Reason::AlreadyExists => {
+                                    "already exists"
+                                }
+                                api::ref_update_outcome::rejection::Reason::InvalidRefname => {
+                                    "invalid refname"
+                                }
+                                api::ref_update_outcome::rejection::Reason::AtomicFailure => {
+                                    "atomic failure"
+                                }
+                                api::ref_update_outcome::rejection::Reason::RepeatedRef => {
+                                    "repeated ref"
+                                }
+                                api::ref_update_outcome::rejection::Reason::DeleteCurrent => {
+                                    "delete current branch"
+                                }
+                                api::ref_update_outcome::rejection::Reason::Unspecified => {
+                                    "unspecified rejection"
+                                }
+                            })
+                            .unwrap_or("unknown rejection");
+                    if rejection.message.is_empty() {
+                        reason.to_string()
+                    } else {
+                        format!("{reason}: {}", rejection.message)
+                    }
+                }),
+            })
+            .collect())
     }
 
     async fn list_commits(

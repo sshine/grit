@@ -24,6 +24,14 @@ const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/orgs/{org}/repos/{repo}/tree",
     "/api/v1/orgs/{org}/repos/{repo}/blob",
     "/api/v1/orgs/{org}/repos/{repo}/diff",
+    "/api/v1/orgs/{org}/repos/{repo}/releases",
+    "/api/v1/orgs/{org}/repos/{repo}/releases/latest",
+    "/api/v1/orgs/{org}/repos/{repo}/releases/tags/{*tag}",
+    "/api/v1/orgs/{org}/repos/{repo}/releases/generate-notes",
+    "/api/v1/orgs/{org}/repos/{repo}/releases/{id}",
+    "/api/v1/orgs/{org}/repos/{repo}/releases/{id}/assets",
+    "/api/v1/orgs/{org}/repos/{repo}/releases/{id}/assets/{asset_id}",
+    "/api/v1/orgs/{org}/repos/{repo}/releases/{id}/assets/{asset_id}/download",
 ];
 
 #[tokio::test]
@@ -131,6 +139,10 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
         "VisibilityPreset",
         "ConfigDocView",
         "ConfigFileView",
+        "ReleaseRecord",
+        "ReleaseAssetRecord",
+        "ReleaseAuthor",
+        "GeneratedNotes",
     ] {
         ensure!(
             schemas.contains_key(schema),
@@ -147,7 +159,9 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
             "contents:read",
             "contents:write",
             "ref:force",
-            "ref:delete"
+            "ref:delete",
+            "release:read",
+            "release:write"
         ])
     );
     let visibility_values = doc["components"]["schemas"]["VisibilityPreset"]["oneOf"]

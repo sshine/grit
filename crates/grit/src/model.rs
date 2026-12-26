@@ -26,10 +26,14 @@ pub enum Action {
     RefForce,
     #[serde(rename = "ref:delete")]
     RefDelete,
+    #[serde(rename = "release:read")]
+    ReleaseRead,
+    #[serde(rename = "release:write")]
+    ReleaseWrite,
 }
 
 impl Action {
-    pub const ALL: [Action; 8] = [
+    pub const ALL: [Action; 10] = [
         Action::OrgRead,
         Action::OrgManage,
         Action::RepoCreate,
@@ -38,6 +42,8 @@ impl Action {
         Action::ContentsWrite,
         Action::RefForce,
         Action::RefDelete,
+        Action::ReleaseRead,
+        Action::ReleaseWrite,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -50,13 +56,20 @@ impl Action {
             Action::ContentsWrite => "contents:write",
             Action::RefForce => "ref:force",
             Action::RefDelete => "ref:delete",
+            Action::ReleaseRead => "release:read",
+            Action::ReleaseWrite => "release:write",
         }
     }
 
     pub const fn is_ref_scoped(self) -> bool {
         matches!(
             self,
-            Action::ContentsRead | Action::ContentsWrite | Action::RefForce | Action::RefDelete
+            Action::ContentsRead
+                | Action::ContentsWrite
+                | Action::RefForce
+                | Action::RefDelete
+                | Action::ReleaseRead
+                | Action::ReleaseWrite
         )
     }
 }
@@ -80,6 +93,8 @@ impl FromStr for Action {
             "contents:write" => Ok(Action::ContentsWrite),
             "ref:force" => Ok(Action::RefForce),
             "ref:delete" => Ok(Action::RefDelete),
+            "release:read" => Ok(Action::ReleaseRead),
+            "release:write" => Ok(Action::ReleaseWrite),
             other => Err(format!("unknown action `{other}`")),
         }
     }
@@ -89,14 +104,21 @@ impl FromStr for Action {
 /// bypass.
 pub fn role_actions(role: &str) -> Option<&'static [Action]> {
     match role {
-        "reader" => Some(&[Action::ContentsRead]),
-        "writer" => Some(&[Action::ContentsRead, Action::ContentsWrite]),
+        "reader" => Some(&[Action::ContentsRead, Action::ReleaseRead]),
+        "writer" => Some(&[
+            Action::ContentsRead,
+            Action::ContentsWrite,
+            Action::ReleaseRead,
+            Action::ReleaseWrite,
+        ]),
         "maintainer" => Some(&[
             Action::ContentsRead,
             Action::ContentsWrite,
             Action::RefForce,
             Action::RefDelete,
             Action::RepoManage,
+            Action::ReleaseRead,
+            Action::ReleaseWrite,
         ]),
         "owner" => Some(&Action::ALL),
         _ => None,
@@ -364,6 +386,77 @@ pub struct BindingRecord {
     pub ref_pattern: Option<String>,
     /// Binding origin: `manual`, `bootstrap` or `preset:*`.
     pub origin: String,
+}
+
+/// The author recorded on a release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReleaseAuthor {
+    /// OIDC subject of the author.
+    pub subject: String,
+    /// Display name captured when the release was created.
+    pub name: String,
+}
+
+/// A downloadable artefact attached to a release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReleaseAssetRecord {
+    /// Stable asset identifier.
+    pub id: i64,
+    /// Asset file name within the release.
+    pub name: String,
+    /// Optional display label.
+    pub label: String,
+    /// MIME type recorded at upload time.
+    pub content_type: String,
+    /// Asset payload size in bytes.
+    pub size: u64,
+    /// SHA-256 digest of the asset bytes as lowercase hex.
+    pub sha256: String,
+    /// Number of downloads recorded by the API.
+    pub download_count: u64,
+    /// Unix creation timestamp.
+    pub created_at: i64,
+    /// Unix last-update timestamp.
+    pub updated_at: i64,
+    /// API download path for this asset.
+    pub download_url: String,
+    /// Internal file name under the asset directory.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub storage_name: String,
+}
+
+/// A release attached to a Git tag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReleaseRecord {
+    /// Stable release identifier.
+    pub id: i64,
+    /// Tag name without the `refs/tags/` namespace.
+    pub tag_name: String,
+    /// Release title.
+    pub title: String,
+    /// Markdown release notes.
+    pub body: String,
+    /// Whether the release is an unpublished draft.
+    pub draft: bool,
+    /// Whether the release is marked as a pre-release.
+    pub prerelease: bool,
+    /// Whether this is the repository's latest published non-prerelease release.
+    pub latest: bool,
+    /// Author recorded on the release.
+    pub author: ReleaseAuthor,
+    /// Commit SHA the release tag resolved to when the release was created or retagged.
+    pub target_commitish: String,
+    /// Unix creation timestamp.
+    pub created_at: i64,
+    /// Unix publication timestamp, `null` for drafts.
+    pub published_at: Option<i64>,
+    /// Unix last-update timestamp.
+    pub updated_at: i64,
+    /// HTML path of the release page.
+    pub html_url: String,
+    /// Assets attached to the release.
+    pub assets: Vec<ReleaseAssetRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

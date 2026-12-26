@@ -1,38 +1,42 @@
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aide::OperationOutput;
 use aide::axum::ApiRouter;
-use aide::axum::routing::{delete_with, get_with, put_with};
+use aide::axum::routing::{delete_with, get_with, post_with, put_with};
 use aide::openapi::{Info, OpenApi, SecurityScheme, Tag};
 use aide::transform::TransformOperation;
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Extension, Path, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{Extension, Path, Query, Request as AxumRequest, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, TokenVerifier};
 use crate::config_files::{
     self, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, ROOT_ORG, RepoFile, RepoSection, RootConfigFile,
 };
-use crate::enroute::{BackendError, CreatedCommit, GitBackend, RefsView, TreeView};
+use crate::enroute::{BackendError, CreatedCommit, GitBackend, RefUpdate, RefsView, TreeView};
 use crate::gitops::{ConfigDocView, ConfigFileView, GitOps, GitOpsError};
 use crate::hook_sig::{self, HookVerifyingKey};
 use crate::model::{
-    Action, AuditEvent, BindingRecord, Identity, OrgRecord, RepoRecord, VisibilityPreset,
+    Action, AuditEvent, BindingRecord, Identity, OrgRecord, ReleaseAssetRecord, ReleaseAuthor,
+    ReleaseRecord, RepoRecord, VisibilityPreset,
 };
 use crate::policy::Policy;
 use crate::profile::ProfileService;
 use crate::proto::enroute::common::v1alpha1::RepoKey;
 use crate::proto::enroute::hook::v1alpha1 as hook;
-use crate::store::{Store, StoreError};
+use crate::releases::{AssetStore, AssetStoreError};
+use crate::store::{ReleaseUpdate, Store, StoreError};
 use crate::webauth::WebAuth;
 
 pub const SESSION_COOKIE: &str = "grit_session";
@@ -64,6 +68,7 @@ pub struct AppState {
     pub oidc_audience: String,
     pub web_auth: Arc<WebAuth>,
     pub profiles: Arc<ProfileService>,
+    pub assets: AssetStore,
 }
 
 impl AppState {
@@ -77,6 +82,7 @@ impl AppState {
         public_url: String,
         oidc: OidcPublicConfig,
         defaults: RootConfigFile,
+        assets: AssetStore,
     ) -> Result<Self, String> {
         let (hook_authority, hook_path) =
             hook_sig::authority_and_path(hook_endpoint_url).map_err(|error| error.to_string())?;
@@ -85,7 +91,12 @@ impl AppState {
             oidc.client_id.clone(),
             oidc.audience.clone(),
         ));
-        let gitops = Arc::new(GitOps::new(store.clone(), backend.clone(), defaults));
+        let gitops = Arc::new(GitOps::new(
+            store.clone(),
+            backend.clone(),
+            defaults,
+            assets.clone(),
+        ));
         Ok(Self {
             store,
             verifier,
@@ -100,6 +111,7 @@ impl AppState {
             oidc_audience: oidc.audience,
             web_auth,
             profiles: Arc::new(ProfileService::new()),
+            assets,
         })
     }
 
@@ -175,6 +187,43 @@ impl AppState {
                 "/api/v1/orgs/{org}/repos/{repo}/diff",
                 get_with(get_diff, doc_get_diff),
             )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases",
+                get_with(list_releases, doc_list_releases)
+                    .post_with(create_release, doc_create_release),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases/latest",
+                get_with(get_latest_release, doc_get_latest_release),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases/tags/{*tag}",
+                get_with(get_release_by_tag, doc_get_release_by_tag),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases/generate-notes",
+                post_with(generate_release_notes, doc_generate_release_notes),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases/{id}",
+                get_with(get_release, doc_get_release)
+                    .patch_with(update_release, doc_update_release)
+                    .delete_with(delete_release, doc_delete_release),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases/{id}/assets",
+                get_with(list_release_assets, doc_list_release_assets)
+                    .post_with(upload_release_asset, doc_upload_release_asset),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases/{id}/assets/{asset_id}",
+                get_with(get_release_asset, doc_get_release_asset)
+                    .delete_with(delete_release_asset, doc_delete_release_asset),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/releases/{id}/assets/{asset_id}/download",
+                get_with(download_release_asset, doc_download_release_asset),
+            )
             .route(HOOK_PATH, axum::routing::post(enroute_hook))
             .route(
                 "/internal/defaults",
@@ -209,6 +258,14 @@ impl AppState {
             .route(
                 "/r/{org}/{repo}/tags",
                 axum::routing::get(crate::html::tags_page),
+            )
+            .route(
+                "/r/{org}/{repo}/releases",
+                axum::routing::get(crate::html::releases_page),
+            )
+            .route(
+                "/r/{org}/{repo}/releases/{*tag}",
+                axum::routing::get(crate::html::release_page),
             )
             .route("/", axum::routing::get(crate::html::landing))
             .route("/orgs/{org}", axum::routing::get(crate::html::org_page))
@@ -308,6 +365,11 @@ impl ApiDoc {
                     ..Tag::default()
                 },
                 Tag {
+                    name: "releases".to_string(),
+                    description: Some("GitHub-style releases and release assets.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
                     name: "meta".to_string(),
                     description: Some("API documentation.".to_string()),
                     ..Tag::default()
@@ -383,6 +445,14 @@ impl ApiError {
     fn bad_gateway(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
+            message: message.into(),
+            www_authenticate: None,
+        }
+    }
+
+    fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
             message: message.into(),
             www_authenticate: None,
         }
@@ -2475,6 +2545,897 @@ async fn get_diff(
     Ok(Json(diff))
 }
 
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn release_author(identity: &Identity) -> ReleaseAuthor {
+    let name = identity
+        .name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            identity
+                .preferred_username
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(|| identity.subject.clone());
+    ReleaseAuthor {
+        subject: identity.subject.clone(),
+        name,
+    }
+}
+
+fn normalize_tag(tag: &str) -> Result<String, ApiError> {
+    crate::releases::normalize_tag_name(tag).map_err(ApiError::bad_request)
+}
+
+fn tag_ref(tag: &str) -> String {
+    format!("refs/tags/{tag}")
+}
+
+fn require_release_write(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    tag: &str,
+) -> Result<(), ApiError> {
+    require_allowed(
+        state,
+        identity,
+        org,
+        Some(repo),
+        Action::ReleaseWrite,
+        Some(&tag_ref(tag)),
+    )
+}
+
+fn require_release_read(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    release: &ReleaseRecord,
+) -> Result<(), ApiError> {
+    let refname = tag_ref(&release.tag_name);
+    require_allowed(
+        state,
+        identity,
+        org,
+        Some(repo),
+        Action::ReleaseRead,
+        Some(&refname),
+    )?;
+    if release.draft {
+        require_allowed(
+            state,
+            identity,
+            org,
+            Some(repo),
+            Action::ReleaseWrite,
+            Some(&refname),
+        )?;
+    }
+    Ok(())
+}
+
+/// Require an existing Git tag and resolve its target commit. Annotated tags
+/// are peeled through Enroute's commit walk.
+async fn require_existing_tag(
+    state: &AppState,
+    repo: &RepoRecord,
+    tag: &str,
+) -> Result<String, ApiError> {
+    let refs = state
+        .backend
+        .list_refs(&repo.storage_key)
+        .await
+        .map_err(map_backend_error)?;
+    let refname = tag_ref(tag);
+    if !refs.refs.iter().any(|reference| reference.name == refname) {
+        return Err(ApiError::bad_request(format!(
+            "tag `{tag}` does not exist; push the tag with Git before creating a release"
+        )));
+    }
+    let view = state
+        .backend
+        .list_commits(&repo.storage_key, &refname, 1, None, None)
+        .await
+        .map_err(|error| {
+            ApiError::bad_request(format!("tag `{tag}` does not point to a commit: {error}"))
+        })?;
+    view.commits
+        .into_iter()
+        .next()
+        .map(|commit| commit.id)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ApiError::bad_request(format!("tag `{tag}` does not point to a commit")))
+}
+
+async fn previous_release_commit(
+    state: &AppState,
+    repo: &RepoRecord,
+    exclude_tag: &str,
+    explicit_tag: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if let Some(tag) = explicit_tag {
+        let tag = normalize_tag(tag)?;
+        return require_existing_tag(state, repo, &tag).await.map(Some);
+    }
+    for release in state.store.list_releases(repo.id)? {
+        if release.tag_name == exclude_tag || release.draft {
+            continue;
+        }
+        if !release.target_commitish.is_empty() {
+            return Ok(Some(release.target_commitish));
+        }
+    }
+    Ok(None)
+}
+
+async fn generated_notes_for(
+    state: &AppState,
+    repo: &RepoRecord,
+    tag: &str,
+    previous_tag: Option<&str>,
+) -> Result<String, ApiError> {
+    let previous = previous_release_commit(state, repo, tag, previous_tag).await?;
+    crate::releases::generate_release_notes(
+        state.backend.as_ref(),
+        &repo.storage_key,
+        tag,
+        previous.as_deref(),
+    )
+    .await
+    .map_err(map_backend_error)
+}
+
+fn hydrate_asset(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    release_id: i64,
+    asset: &mut ReleaseAssetRecord,
+) {
+    asset.download_url =
+        crate::releases::release_asset_download_path(&org.name, &repo.name, release_id, asset.id);
+}
+
+fn hydrate_release_for(
+    state: &AppState,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    mut release: ReleaseRecord,
+) -> Result<ReleaseRecord, ApiError> {
+    let mut all = state.store.list_releases(repo.id)?;
+    crate::releases::apply_latest(&mut all);
+    release.latest = all
+        .iter()
+        .find(|candidate| candidate.id == release.id)
+        .is_some_and(|candidate| candidate.latest);
+    crate::releases::hydrate_release(&mut release, &org.name, &repo.name);
+    Ok(release)
+}
+
+/// Releases visible to a caller, newest first, with latest flags and URLs set.
+pub(crate) async fn visible_releases_for(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<Vec<ReleaseRecord>, ApiError> {
+    let mut records = state.store.list_releases(repo.id)?;
+    crate::releases::apply_latest(&mut records);
+    let mut visible = Vec::new();
+    for mut release in records {
+        let refname = tag_ref(&release.tag_name);
+        if evaluate_access(
+            state,
+            identity,
+            org,
+            Some(repo),
+            Action::ReleaseRead,
+            Some(&refname),
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if release.draft
+            && !policy_allows(
+                state,
+                identity,
+                org,
+                Some(repo),
+                Action::ReleaseWrite,
+                Some(&refname),
+            )?
+        {
+            continue;
+        }
+        crate::releases::hydrate_release(&mut release, &org.name, &repo.name);
+        visible.push(release);
+    }
+    Ok(visible)
+}
+
+/// Synchronous count used by the repository tab bar.
+pub(crate) fn visible_release_count(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> usize {
+    state
+        .store
+        .list_releases(repo.id)
+        .map(|releases| {
+            releases
+                .into_iter()
+                .filter(|release| {
+                    let refname = tag_ref(&release.tag_name);
+                    if !policy_allows(
+                        state,
+                        identity,
+                        org,
+                        Some(repo),
+                        Action::ReleaseRead,
+                        Some(&refname),
+                    )
+                    .unwrap_or(false)
+                    {
+                        return false;
+                    }
+                    if release.draft {
+                        policy_allows(
+                            state,
+                            identity,
+                            org,
+                            Some(repo),
+                            Action::ReleaseWrite,
+                            Some(&refname),
+                        )
+                        .unwrap_or(false)
+                    } else {
+                        true
+                    }
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// A single release looked up by tag for HTML pages, with policy applied.
+pub(crate) async fn visible_release_by_tag(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    tag: &str,
+) -> Result<Option<ReleaseRecord>, ApiError> {
+    let tag = normalize_tag(tag)?;
+    let Some(release) = state.store.find_release_by_tag(repo.id, &tag)? else {
+        return Ok(None);
+    };
+    require_release_read(state, identity, org, repo, &release)?;
+    Ok(Some(hydrate_release_for(state, org, repo, release)?))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateReleaseBody {
+    /// Tag name the release is attached to. The tag must already exist in Git.
+    tag_name: String,
+    /// Optional release title; defaults to the tag name.
+    #[serde(default, alias = "name")]
+    title: Option<String>,
+    /// Optional Markdown release notes.
+    #[serde(default)]
+    body: Option<String>,
+    /// Save as an unpublished draft.
+    #[serde(default)]
+    draft: bool,
+    /// Mark as a pre-release.
+    #[serde(default)]
+    prerelease: bool,
+    /// Generate release notes from commits since the previous release.
+    #[serde(default)]
+    generate_release_notes: bool,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+struct UpdateReleaseBody {
+    /// Optional new tag name; the tag must already exist.
+    #[serde(default)]
+    tag_name: Option<String>,
+    /// New title.
+    #[serde(default, alias = "name")]
+    title: Option<String>,
+    /// New Markdown notes.
+    #[serde(default)]
+    body: Option<String>,
+    /// Change draft state; publishing sets `published_at`.
+    #[serde(default)]
+    draft: Option<bool>,
+    /// Change pre-release state.
+    #[serde(default)]
+    prerelease: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+struct DeleteReleaseQuery {
+    /// Also delete the Git tag after deleting the release.
+    #[serde(default, alias = "cleanup-tag")]
+    cleanup_tag: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct GenerateNotesBody {
+    /// Tag whose commits should be used.
+    tag_name: String,
+    /// Optional previous tag to stop at; defaults to the previous release.
+    #[serde(default)]
+    previous_tag_name: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct GeneratedNotes {
+    name: String,
+    body: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReleaseIdPath {
+    org: String,
+    repo: String,
+    id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReleaseTagPath {
+    org: String,
+    repo: String,
+    /// Tag name, including `/` characters captured by the wildcard route.
+    tag: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReleaseAssetPath {
+    org: String,
+    repo: String,
+    id: i64,
+    asset_id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct UploadAssetQuery {
+    /// File name shown on the release.
+    name: String,
+    /// Optional display label.
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn list_releases(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+) -> Result<Json<Vec<ReleaseRecord>>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    )?;
+    Ok(Json(
+        visible_releases_for(&state, &identity, &org, &repo).await?,
+    ))
+}
+
+async fn create_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Json(body): Json<CreateReleaseBody>,
+) -> Result<(StatusCode, Json<ReleaseRecord>), ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    let tag = normalize_tag(&body.tag_name)?;
+    require_release_write(&state, &identity, &org, &repo, &tag)?;
+    let commit_id = require_existing_tag(&state, &repo, &tag).await?;
+    if state.store.find_release_by_tag(repo.id, &tag)?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "a release for tag `{tag}` already exists"
+        )));
+    }
+    let mut title = body.title.unwrap_or_default();
+    if title.trim().is_empty() {
+        title = tag.clone();
+    }
+    crate::releases::validate_title(&title).map_err(ApiError::bad_request)?;
+    let mut notes = body.body.unwrap_or_default();
+    if body.generate_release_notes {
+        let generated = generated_notes_for(&state, &repo, &tag, None).await?;
+        if !generated.trim().is_empty() {
+            notes = if notes.trim().is_empty() {
+                generated
+            } else {
+                format!("{}\n\n{}", notes.trim_end(), generated)
+            };
+        }
+    }
+    let author = release_author(&identity);
+    let now = unix_now();
+    let release = state.store.create_release(
+        repo.id,
+        &tag,
+        &title,
+        &notes,
+        body.draft,
+        body.prerelease,
+        &commit_id,
+        &author.subject,
+        &author.name,
+        now,
+    )?;
+    let release = hydrate_release_for(&state, &org, &repo, release)?;
+    Ok((StatusCode::CREATED, Json(release)))
+}
+
+async fn get_latest_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+) -> Result<Json<ReleaseRecord>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    )?;
+    let releases = visible_releases_for(&state, &identity, &org, &repo).await?;
+    let Some(latest) = releases.into_iter().find(|release| release.latest) else {
+        return Err(ApiError::not_found("no published release found"));
+    };
+    Ok(Json(latest))
+}
+
+async fn get_release_by_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseTagPath {
+        org: org_name,
+        repo: repo_name,
+        tag,
+    }): Path<ReleaseTagPath>,
+) -> Result<Json<ReleaseRecord>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    )?;
+    let tag = normalize_tag(&tag)?;
+    let Some(release) = state.store.find_release_by_tag(repo.id, &tag)? else {
+        return Err(ApiError::not_found(format!(
+            "release for tag `{tag}` not found"
+        )));
+    };
+    require_release_read(&state, &identity, &org, &repo, &release)?;
+    Ok(Json(hydrate_release_for(&state, &org, &repo, release)?))
+}
+
+async fn get_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseIdPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+    }): Path<ReleaseIdPath>,
+) -> Result<Json<ReleaseRecord>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    )?;
+    let Some(release) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_read(&state, &identity, &org, &repo, &release)?;
+    Ok(Json(hydrate_release_for(&state, &org, &repo, release)?))
+}
+
+async fn update_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseIdPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+    }): Path<ReleaseIdPath>,
+    Json(body): Json<UpdateReleaseBody>,
+) -> Result<Json<ReleaseRecord>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    let Some(existing) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_write(&state, &identity, &org, &repo, &existing.tag_name)?;
+    let mut update = ReleaseUpdate {
+        title: body.title,
+        body: body.body,
+        draft: body.draft,
+        prerelease: body.prerelease,
+        updated_at: unix_now(),
+        ..ReleaseUpdate::default()
+    };
+    if let Some(title) = &update.title {
+        crate::releases::validate_title(title).map_err(ApiError::bad_request)?;
+    }
+    if let Some(requested_tag) = body.tag_name {
+        let new_tag = normalize_tag(&requested_tag)?;
+        if new_tag != existing.tag_name {
+            let commit_id = require_existing_tag(&state, &repo, &new_tag).await?;
+            require_release_write(&state, &identity, &org, &repo, &new_tag)?;
+            update.tag_name = Some(new_tag);
+            update.target_commitish = Some(commit_id);
+        }
+    }
+    let release = state.store.update_release(repo.id, id, update)?;
+    Ok(Json(hydrate_release_for(&state, &org, &repo, release)?))
+}
+
+async fn delete_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseIdPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+    }): Path<ReleaseIdPath>,
+    Query(query): Query<DeleteReleaseQuery>,
+) -> Result<StatusCode, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    let Some(release) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_write(&state, &identity, &org, &repo, &release.tag_name)?;
+    let cleanup_tag = query.cleanup_tag.unwrap_or(false);
+    let tag_refname = tag_ref(&release.tag_name);
+    let tag_object_id = if cleanup_tag {
+        require_allowed(
+            &state,
+            &identity,
+            &org,
+            Some(&repo),
+            Action::RefDelete,
+            Some(&tag_refname),
+        )?;
+        let refs = state
+            .backend
+            .list_refs(&repo.storage_key)
+            .await
+            .map_err(map_backend_error)?;
+        refs.refs
+            .into_iter()
+            .find(|reference| reference.name == tag_refname)
+            .map(|reference| reference.object_id)
+    } else {
+        None
+    };
+    state.store.delete_release(repo.id, id)?;
+    let asset_files = release
+        .assets
+        .iter()
+        .map(|asset| asset.storage_name.clone())
+        .collect::<Vec<_>>();
+    state.assets.remove_many(&asset_files);
+    if let Some(object_id) = tag_object_id {
+        let outcomes = state
+            .backend
+            .update_refs(
+                &repo.storage_key,
+                vec![RefUpdate::delete(&tag_refname, &object_id)],
+                false,
+            )
+            .await
+            .map_err(map_backend_error)?;
+        if let Some(outcome) = outcomes
+            .into_iter()
+            .find(|outcome| outcome.rejection.is_some())
+        {
+            return Err(ApiError::bad_gateway(format!(
+                "release deleted but deleting tag `{}` failed: {}",
+                release.tag_name,
+                outcome.rejection.unwrap_or_default()
+            )));
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn generate_release_notes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Json(body): Json<GenerateNotesBody>,
+) -> Result<Json<GeneratedNotes>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    let tag = normalize_tag(&body.tag_name)?;
+    require_release_write(&state, &identity, &org, &repo, &tag)?;
+    require_existing_tag(&state, &repo, &tag).await?;
+    let notes = generated_notes_for(&state, &repo, &tag, body.previous_tag_name.as_deref()).await?;
+    Ok(Json(GeneratedNotes {
+        name: tag,
+        body: notes,
+    }))
+}
+
+async fn list_release_assets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseIdPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+    }): Path<ReleaseIdPath>,
+) -> Result<Json<Vec<ReleaseAssetRecord>>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    )?;
+    let Some(release) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_read(&state, &identity, &org, &repo, &release)?;
+    let mut assets = state.store.list_assets_for_release(release.id)?;
+    for asset in &mut assets {
+        hydrate_asset(&org, &repo, release.id, asset);
+    }
+    Ok(Json(assets))
+}
+
+async fn get_release_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseAssetPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+        asset_id,
+    }): Path<ReleaseAssetPath>,
+) -> Result<Json<ReleaseAssetRecord>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    )?;
+    let Some(release) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_read(&state, &identity, &org, &repo, &release)?;
+    let Some(mut asset) = state.store.find_asset(release.id, asset_id)? else {
+        return Err(ApiError::not_found(format!("asset {asset_id} not found")));
+    };
+    hydrate_asset(&org, &repo, release.id, &mut asset);
+    Ok(Json(asset))
+}
+
+async fn upload_release_asset(
+    State(state): State<AppState>,
+    Path(ReleaseIdPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+    }): Path<ReleaseIdPath>,
+    Query(query): Query<UploadAssetQuery>,
+    request: AxumRequest,
+) -> Result<(StatusCode, Json<ReleaseAssetRecord>), ApiError> {
+    let identity = authenticate_required(&state, request.headers()).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    let Some(release) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_write(&state, &identity, &org, &repo, &release.tag_name)?;
+    let name = crate::releases::validate_asset_name(&query.name).map_err(ApiError::bad_request)?;
+    let label = crate::releases::validate_asset_label(query.label.as_deref().unwrap_or(""))
+        .map_err(ApiError::bad_request)?;
+    if state.store.find_asset_by_name(release.id, &name)?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "an asset named `{name}` already exists on this release"
+        )));
+    }
+    let expected_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 255)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let stream = request.into_body().into_data_stream();
+    let stored = state
+        .assets
+        .store_stream(expected_length, Box::pin(stream))
+        .await
+        .map_err(|error| match error {
+            AssetStoreError::TooLarge(limit) => {
+                ApiError::payload_too_large(format!("asset upload exceeds the {limit} byte limit"))
+            }
+            AssetStoreError::Invalid(message) => ApiError::bad_request(message),
+            AssetStoreError::Io(error) => ApiError::internal(format!("store asset: {error}")),
+        })?;
+    let now = unix_now();
+    let created = state.store.create_asset(
+        release.id,
+        &name,
+        &label,
+        &content_type,
+        stored.size,
+        &stored.sha256,
+        &stored.storage_name,
+        now,
+    );
+    match created {
+        Ok(mut asset) => {
+            hydrate_asset(&org, &repo, release.id, &mut asset);
+            Ok((StatusCode::CREATED, Json(asset)))
+        }
+        Err(error) => {
+            state.assets.remove(&stored.storage_name);
+            Err(error.into())
+        }
+    }
+}
+
+async fn delete_release_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseAssetPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+        asset_id,
+    }): Path<ReleaseAssetPath>,
+) -> Result<StatusCode, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    let Some(release) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_write(&state, &identity, &org, &repo, &release.tag_name)?;
+    let Some(asset) = state.store.delete_asset(release.id, asset_id)? else {
+        return Err(ApiError::not_found(format!("asset {asset_id} not found")));
+    };
+    state.assets.remove(&asset.storage_name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn download_release_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ReleaseAssetPath {
+        org: org_name,
+        repo: repo_name,
+        id,
+        asset_id,
+    }): Path<ReleaseAssetPath>,
+) -> Result<Response, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    )?;
+    let Some(release) = state.store.find_release_by_id(repo.id, id)? else {
+        return Err(ApiError::not_found(format!("release {id} not found")));
+    };
+    require_release_read(&state, &identity, &org, &repo, &release)?;
+    let Some(asset) = state.store.find_asset(release.id, asset_id)? else {
+        return Err(ApiError::not_found(format!("asset {asset_id} not found")));
+    };
+    let path = state.assets.path_for(&asset.storage_name);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::not_found("asset file is missing"));
+        }
+        Err(error) => {
+            return Err(ApiError::internal(format!("open asset file: {error}")));
+        }
+    };
+    state.store.increment_asset_download(release.id, asset.id)?;
+    let mut response_headers = HeaderMap::new();
+    let content_type = HeaderValue::from_str(&asset.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    response_headers.insert(header::CONTENT_TYPE, content_type);
+    if let Ok(value) = HeaderValue::from_str(&asset.size.to_string()) {
+        response_headers.insert(header::CONTENT_LENGTH, value);
+    }
+    let safe_name = asset
+        .name
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' | '\r' | '\n' => '_',
+            other if other.is_control() => '_',
+            other => other,
+        })
+        .collect::<String>();
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
+        response_headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    let stream = ReaderStream::new(file);
+    Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
+}
+
 pub fn map_backend_error(error: BackendError) -> ApiError {
     match error {
         BackendError::TooLarge(_) => ApiError {
@@ -3016,6 +3977,228 @@ fn doc_get_diff(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
     op = error::<404>(op, "Organisation, repository or commit not found.");
     op = error::<500>(op, "Internal server or storage error.");
     error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_list_releases(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listReleases")
+        .tag("releases")
+        .summary("List releases")
+        .description(
+            "List GitHub-style releases for a repository, newest first. Draft releases \
+             are returned only to callers with `release:write` on the release tag.",
+        );
+    op = optional_auth(op);
+    op = response::<200, Json<Vec<ReleaseRecord>>>(op, "Visible releases.");
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(op, "Authenticated caller lacks `release:read`.");
+    op = error::<404>(op, "Organisation or repository not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_create_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("createRelease")
+        .tag("releases")
+        .summary("Create release")
+        .description(
+            "Create a release attached to an existing Git tag. Requires `release:write` \
+             for `refs/tags/<tag_name>`.",
+        );
+    op = required_auth(op);
+    op = response::<201, Json<ReleaseRecord>>(op, "Release created.");
+    op = error::<400>(
+        op,
+        "Invalid tag, title or request body; the tag must exist.",
+    );
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `release:write` for the tag.");
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<409>(op, "A release for this tag already exists.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_get_latest_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getLatestRelease")
+        .tag("releases")
+        .summary("Get latest release")
+        .description("Return the latest published non-draft, non-prerelease release.");
+    op = optional_auth(op);
+    op = response::<200, Json<ReleaseRecord>>(op, "Latest release.");
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(op, "Authenticated caller lacks `release:read`.");
+    op = error::<404>(op, "Organisation, repository or latest release not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_get_release_by_tag(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getReleaseByTag")
+        .tag("releases")
+        .summary("Get release by tag")
+        .description("Return one release by its Git tag name.");
+    op = optional_auth(op);
+    op = response::<200, Json<ReleaseRecord>>(op, "Release.");
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(op, "Authenticated caller lacks `release:read`.");
+    op = error::<404>(op, "Organisation, repository or release not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_generate_release_notes(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("generateReleaseNotes")
+        .tag("releases")
+        .summary("Generate release notes")
+        .description(
+            "Generate Markdown release notes from commits reachable from the tag, \
+             stopping at the previous release or an explicit previous tag. Requires \
+             `release:write` for the tag.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<GeneratedNotes>>(op, "Generated name and Markdown body.");
+    op = error::<400>(op, "Invalid or missing tag.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `release:write` for the tag.");
+    op = error::<404>(op, "Organisation or repository not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_get_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getRelease")
+        .tag("releases")
+        .summary("Get release")
+        .description("Return one release by numeric identifier.");
+    op = optional_auth(op);
+    op = response::<200, Json<ReleaseRecord>>(op, "Release.");
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(op, "Authenticated caller lacks `release:read`.");
+    op = error::<404>(op, "Organisation, repository or release not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_update_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("updateRelease")
+        .tag("releases")
+        .summary("Update release")
+        .description(
+            "Edit a release's tag, title, notes, draft or prerelease state. Requires \
+             `release:write` for the release tag.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<ReleaseRecord>>(op, "Updated release.");
+    op = error::<400>(op, "Invalid tag, title or request body.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `release:write` for the release tag.");
+    op = error::<404>(op, "Organisation, repository or release not found.");
+    op = error::<409>(op, "Tag is already attached to another release.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_delete_release(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("deleteRelease")
+        .tag("releases")
+        .summary("Delete release")
+        .description(
+            "Delete a release and its asset files. `cleanup_tag=true` also deletes the \
+             Git tag and requires `ref:delete`.",
+        );
+    op = required_auth(op);
+    op = response::<204, ()>(op, "Release deleted.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `release:write` or `ref:delete`.");
+    op = error::<404>(op, "Organisation, repository or release not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_list_release_assets(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("listReleaseAssets")
+        .tag("releases")
+        .summary("List release assets")
+        .description("List assets attached to a release.");
+    op = optional_auth(op);
+    op = response::<200, Json<Vec<ReleaseAssetRecord>>>(op, "Release assets.");
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(op, "Authenticated caller lacks `release:read`.");
+    op = error::<404>(op, "Organisation, repository or release not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_upload_release_asset(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("uploadReleaseAsset")
+        .tag("releases")
+        .summary("Upload release asset")
+        .description(
+            "Upload raw asset bytes as the request body with `name` and optional \
+             `label` query parameters. Requires `release:write` for the release tag. \
+             Uploads are limited by the configured asset limit (default 256 MiB).",
+        );
+    op = required_auth(op);
+    op = response::<201, Json<ReleaseAssetRecord>>(op, "Asset uploaded.");
+    op = error::<400>(op, "Invalid asset name or label.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `release:write` for the release tag.");
+    op = error::<404>(op, "Organisation, repository or release not found.");
+    op = error::<409>(op, "An asset with this name already exists on the release.");
+    op = error::<413>(op, "Asset upload exceeds the configured limit.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_get_release_asset(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getReleaseAsset")
+        .tag("releases")
+        .summary("Get release asset")
+        .description("Return metadata for one release asset.");
+    op = optional_auth(op);
+    op = response::<200, Json<ReleaseAssetRecord>>(op, "Release asset metadata.");
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(op, "Authenticated caller lacks `release:read`.");
+    op = error::<404>(op, "Organisation, repository, release or asset not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_delete_release_asset(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("deleteReleaseAsset")
+        .tag("releases")
+        .summary("Delete release asset")
+        .description(
+            "Delete a release asset and its stored file. Requires `release:write` for \
+             the release tag.",
+        );
+    op = required_auth(op);
+    op = response::<204, ()>(op, "Asset deleted.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(op, "Caller lacks `release:write` for the release tag.");
+    op = error::<404>(op, "Organisation, repository, release or asset not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_download_release_asset(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("downloadReleaseAsset")
+        .tag("releases")
+        .summary("Download release asset")
+        .description("Stream the raw asset bytes and increment the download count.");
+    op = optional_auth(op);
+    op = op.response_with::<200, Bytes, _>(|res| {
+        let mut res = res.description("Raw asset bytes.");
+        res.inner()
+            .content
+            .insert("application/octet-stream".to_string(), Default::default());
+        res
+    });
+    op = error::<401>(op, "Malformed token or authentication required.");
+    op = error::<403>(op, "Authenticated caller lacks `release:read`.");
+    op = error::<404>(op, "Organisation, repository, release or asset not found.");
+    error::<500>(op, "Internal server or storage error.")
 }
 
 /// Shape of the generated OpenAPI document.

@@ -5,7 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::model::{
-    Action, AuditEvent, BindingRecord, OrgRecord, RepoRecord, SubjectRef, VisibilityPreset,
+    Action, AuditEvent, BindingRecord, OrgRecord, ReleaseAssetRecord, ReleaseAuthor, ReleaseRecord,
+    RepoRecord, SubjectRef, VisibilityPreset,
 };
 use crate::policy::visibility_bindings;
 use std::str::FromStr;
@@ -130,6 +131,40 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS oidc_profiles_avatar_key
                 ON oidc_profiles(avatar_key);
+            CREATE TABLE IF NOT EXISTS releases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                tag_name TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                draft INTEGER NOT NULL DEFAULT 0,
+                prerelease INTEGER NOT NULL DEFAULT 0,
+                target_commitish TEXT NOT NULL DEFAULT '',
+                author_subject TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                published_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(repo_id, tag_name)
+            );
+            CREATE INDEX IF NOT EXISTS releases_repo_id
+                ON releases(repo_id);
+            CREATE TABLE IF NOT EXISTS release_assets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                release_id INTEGER NOT NULL REFERENCES releases(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                storage_name TEXT NOT NULL UNIQUE,
+                download_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(release_id, name)
+            );
+            CREATE INDEX IF NOT EXISTS release_assets_release_id
+                ON release_assets(release_id);
             ",
         )?;
         ensure_column(
@@ -622,6 +657,376 @@ impl Store {
         Ok(Some(repo))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_release(
+        &self,
+        repo_id: i64,
+        tag_name: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+        prerelease: bool,
+        target_commitish: &str,
+        author_subject: &str,
+        author_name: &str,
+        now: i64,
+    ) -> Result<ReleaseRecord, StoreError> {
+        let connection = self.lock()?;
+        let published_at = if draft { None } else { Some(now) };
+        match connection.execute(
+            "INSERT INTO releases(
+                repo_id, tag_name, title, body, draft, prerelease, target_commitish,
+                author_subject, author_name, created_at, published_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?10)",
+            params![
+                repo_id,
+                tag_name,
+                title,
+                body,
+                i64::from(draft),
+                i64::from(prerelease),
+                target_commitish,
+                author_subject,
+                author_name,
+                now,
+                published_at
+            ],
+        ) {
+            Ok(_) => {}
+            Err(error) => {
+                return Err(match error {
+                    rusqlite::Error::SqliteFailure(_, Some(message))
+                        if message.contains("UNIQUE") =>
+                    {
+                        StoreError::Conflict(format!(
+                            "a release for tag `{tag_name}` already exists"
+                        ))
+                    }
+                    other => StoreError::Db(other),
+                });
+            }
+        }
+        let id = connection.last_insert_rowid();
+        let raw = connection.query_row(
+            "SELECT id, tag_name, title, body, draft, prerelease, target_commitish,
+                    author_subject, author_name, created_at, published_at, updated_at
+             FROM releases WHERE id = ?1",
+            params![id],
+            raw_release,
+        )?;
+        load_release(&connection, raw)
+    }
+
+    pub fn find_release_by_id(
+        &self,
+        repo_id: i64,
+        release_id: i64,
+    ) -> Result<Option<ReleaseRecord>, StoreError> {
+        let connection = self.lock()?;
+        let raw = connection
+            .query_row(
+                "SELECT id, tag_name, title, body, draft, prerelease, target_commitish,
+                        author_subject, author_name, created_at, published_at, updated_at
+                 FROM releases WHERE repo_id = ?1 AND id = ?2",
+                params![repo_id, release_id],
+                raw_release,
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(load_release(&connection, raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_release_by_tag(
+        &self,
+        repo_id: i64,
+        tag_name: &str,
+    ) -> Result<Option<ReleaseRecord>, StoreError> {
+        let connection = self.lock()?;
+        let raw = connection
+            .query_row(
+                "SELECT id, tag_name, title, body, draft, prerelease, target_commitish,
+                        author_subject, author_name, created_at, published_at, updated_at
+                 FROM releases WHERE repo_id = ?1 AND tag_name = ?2",
+                params![repo_id, tag_name],
+                raw_release,
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(load_release(&connection, raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_releases(&self, repo_id: i64) -> Result<Vec<ReleaseRecord>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, tag_name, title, body, draft, prerelease, target_commitish,
+                    author_subject, author_name, created_at, published_at, updated_at
+             FROM releases WHERE repo_id = ?1
+             ORDER BY COALESCE(published_at, created_at) DESC, id DESC",
+        )?;
+        let rows = statement.query_map(params![repo_id], raw_release)?;
+        let raws = rows.collect::<Result<Vec<_>, _>>()?;
+        raws.into_iter()
+            .map(|raw| load_release(&connection, raw))
+            .collect()
+    }
+
+    pub fn update_release(
+        &self,
+        repo_id: i64,
+        release_id: i64,
+        update: ReleaseUpdate,
+    ) -> Result<ReleaseRecord, StoreError> {
+        let connection = self.lock()?;
+        let current = connection
+            .query_row(
+                "SELECT id, tag_name, title, body, draft, prerelease, target_commitish,
+                        author_subject, author_name, created_at, published_at, updated_at
+                 FROM releases WHERE repo_id = ?1 AND id = ?2",
+                params![repo_id, release_id],
+                raw_release,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("release {release_id}")))?;
+        let tag_name = update.tag_name.unwrap_or(current.tag_name);
+        let title = update.title.unwrap_or(current.title);
+        let body = update.body.unwrap_or(current.body);
+        let draft = update.draft.unwrap_or(current.draft);
+        let prerelease = update.prerelease.unwrap_or(current.prerelease);
+        let target_commitish = update.target_commitish.unwrap_or(current.target_commitish);
+        let published_at = if draft {
+            None
+        } else if current.published_at.is_some() {
+            current.published_at
+        } else {
+            Some(update.updated_at)
+        };
+        match connection.execute(
+            "UPDATE releases
+             SET tag_name = ?1, title = ?2, body = ?3, draft = ?4, prerelease = ?5,
+                 target_commitish = ?6, published_at = ?7, updated_at = ?8
+             WHERE repo_id = ?9 AND id = ?10",
+            params![
+                tag_name,
+                title,
+                body,
+                i64::from(draft),
+                i64::from(prerelease),
+                target_commitish,
+                published_at,
+                update.updated_at,
+                repo_id,
+                release_id
+            ],
+        ) {
+            Ok(_) => {}
+            Err(error) => {
+                return Err(match error {
+                    rusqlite::Error::SqliteFailure(_, Some(message))
+                        if message.contains("UNIQUE") =>
+                    {
+                        StoreError::Conflict(format!(
+                            "a release for tag `{tag_name}` already exists"
+                        ))
+                    }
+                    other => StoreError::Db(other),
+                });
+            }
+        }
+        let raw = connection.query_row(
+            "SELECT id, tag_name, title, body, draft, prerelease, target_commitish,
+                    author_subject, author_name, created_at, published_at, updated_at
+             FROM releases WHERE repo_id = ?1 AND id = ?2",
+            params![repo_id, release_id],
+            raw_release,
+        )?;
+        load_release(&connection, raw)
+    }
+
+    pub fn delete_release(
+        &self,
+        repo_id: i64,
+        release_id: i64,
+    ) -> Result<Option<ReleaseRecord>, StoreError> {
+        let connection = self.lock()?;
+        let raw = connection
+            .query_row(
+                "SELECT id, tag_name, title, body, draft, prerelease, target_commitish,
+                        author_subject, author_name, created_at, published_at, updated_at
+                 FROM releases WHERE repo_id = ?1 AND id = ?2",
+                params![repo_id, release_id],
+                raw_release,
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let release = load_release(&connection, raw)?;
+        connection.execute(
+            "DELETE FROM releases WHERE repo_id = ?1 AND id = ?2",
+            params![repo_id, release_id],
+        )?;
+        Ok(Some(release))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_asset(
+        &self,
+        release_id: i64,
+        name: &str,
+        label: &str,
+        content_type: &str,
+        size: u64,
+        sha256: &str,
+        storage_name: &str,
+        now: i64,
+    ) -> Result<ReleaseAssetRecord, StoreError> {
+        let connection = self.lock()?;
+        match connection.execute(
+            "INSERT INTO release_assets(
+                release_id, name, label, content_type, size, sha256, storage_name,
+                download_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8)",
+            params![
+                release_id,
+                name,
+                label,
+                content_type,
+                size as i64,
+                sha256,
+                storage_name,
+                now
+            ],
+        ) {
+            Ok(_) => {}
+            Err(error) => {
+                return Err(match error {
+                    rusqlite::Error::SqliteFailure(_, Some(message))
+                        if message.contains("UNIQUE") =>
+                    {
+                        StoreError::Conflict(format!(
+                            "an asset named `{name}` already exists on this release"
+                        ))
+                    }
+                    other => StoreError::Db(other),
+                });
+            }
+        }
+        let id = connection.last_insert_rowid();
+        let raw = connection.query_row(
+            "SELECT id, name, label, content_type, size, sha256, download_count,
+                    created_at, updated_at, storage_name
+             FROM release_assets WHERE id = ?1",
+            params![id],
+            raw_asset,
+        )?;
+        Ok(map_asset(raw))
+    }
+
+    pub fn list_assets_for_release(
+        &self,
+        release_id: i64,
+    ) -> Result<Vec<ReleaseAssetRecord>, StoreError> {
+        let connection = self.lock()?;
+        load_assets(&connection, release_id)
+    }
+
+    pub fn find_asset(
+        &self,
+        release_id: i64,
+        asset_id: i64,
+    ) -> Result<Option<ReleaseAssetRecord>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT id, name, label, content_type, size, sha256, download_count,
+                        created_at, updated_at, storage_name
+                 FROM release_assets WHERE release_id = ?1 AND id = ?2",
+                params![release_id, asset_id],
+                raw_asset,
+            )
+            .optional()
+            .map(|raw| raw.map(map_asset))
+            .map_err(StoreError::from)
+    }
+
+    pub fn find_asset_by_name(
+        &self,
+        release_id: i64,
+        name: &str,
+    ) -> Result<Option<ReleaseAssetRecord>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT id, name, label, content_type, size, sha256, download_count,
+                        created_at, updated_at, storage_name
+                 FROM release_assets WHERE release_id = ?1 AND name = ?2",
+                params![release_id, name],
+                raw_asset,
+            )
+            .optional()
+            .map(|raw| raw.map(map_asset))
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_asset(
+        &self,
+        release_id: i64,
+        asset_id: i64,
+    ) -> Result<Option<ReleaseAssetRecord>, StoreError> {
+        let connection = self.lock()?;
+        let asset = connection
+            .query_row(
+                "SELECT id, name, label, content_type, size, sha256, download_count,
+                        created_at, updated_at, storage_name
+                 FROM release_assets WHERE release_id = ?1 AND id = ?2",
+                params![release_id, asset_id],
+                raw_asset,
+            )
+            .optional()?
+            .map(map_asset);
+        if asset.is_some() {
+            connection.execute(
+                "DELETE FROM release_assets WHERE release_id = ?1 AND id = ?2",
+                params![release_id, asset_id],
+            )?;
+        }
+        Ok(asset)
+    }
+
+    pub fn increment_asset_download(
+        &self,
+        release_id: i64,
+        asset_id: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE release_assets SET download_count = download_count + 1
+             WHERE release_id = ?1 AND id = ?2",
+            params![release_id, asset_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_asset_storage_names_for_repo(
+        &self,
+        repo_id: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT release_assets.storage_name
+             FROM release_assets
+             JOIN releases ON releases.id = release_assets.release_id
+             WHERE releases.repo_id = ?1",
+        )?;
+        let rows = statement.query_map(params![repo_id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn list_bindings_for_repo(
         &self,
         org_id: i64,
@@ -857,6 +1262,131 @@ fn map_binding(row: &rusqlite::Row<'_>) -> Result<BindingRecord, rusqlite::Error
         action: row.get(4)?,
         ref_pattern: row.get(5)?,
         origin: row.get(6)?,
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReleaseUpdate {
+    pub tag_name: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub draft: Option<bool>,
+    pub prerelease: Option<bool>,
+    pub target_commitish: Option<String>,
+    pub updated_at: i64,
+}
+
+struct RawRelease {
+    id: i64,
+    tag_name: String,
+    title: String,
+    body: String,
+    draft: bool,
+    prerelease: bool,
+    target_commitish: String,
+    author_subject: String,
+    author_name: String,
+    created_at: i64,
+    published_at: Option<i64>,
+    updated_at: i64,
+}
+
+struct RawAsset {
+    id: i64,
+    name: String,
+    label: String,
+    content_type: String,
+    size: u64,
+    sha256: String,
+    download_count: u64,
+    created_at: i64,
+    updated_at: i64,
+    storage_name: String,
+}
+
+fn raw_release(row: &rusqlite::Row<'_>) -> Result<RawRelease, rusqlite::Error> {
+    Ok(RawRelease {
+        id: row.get(0)?,
+        tag_name: row.get(1)?,
+        title: row.get(2)?,
+        body: row.get(3)?,
+        draft: row.get::<_, i64>(4)? != 0,
+        prerelease: row.get::<_, i64>(5)? != 0,
+        target_commitish: row.get(6)?,
+        author_subject: row.get(7)?,
+        author_name: row.get(8)?,
+        created_at: row.get(9)?,
+        published_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn raw_asset(row: &rusqlite::Row<'_>) -> Result<RawAsset, rusqlite::Error> {
+    Ok(RawAsset {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        label: row.get(2)?,
+        content_type: row.get(3)?,
+        size: row.get::<_, i64>(4)? as u64,
+        sha256: row.get(5)?,
+        download_count: row.get::<_, i64>(6)? as u64,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        storage_name: row.get(9)?,
+    })
+}
+
+fn map_asset(raw: RawAsset) -> ReleaseAssetRecord {
+    ReleaseAssetRecord {
+        id: raw.id,
+        name: raw.name,
+        label: raw.label,
+        content_type: raw.content_type,
+        size: raw.size,
+        sha256: raw.sha256,
+        download_count: raw.download_count,
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
+        download_url: String::new(),
+        storage_name: raw.storage_name,
+    }
+}
+
+fn load_assets(
+    connection: &Connection,
+    release_id: i64,
+) -> Result<Vec<ReleaseAssetRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT id, name, label, content_type, size, sha256, download_count,
+                created_at, updated_at, storage_name
+         FROM release_assets WHERE release_id = ?1 ORDER BY id",
+    )?;
+    let rows = statement.query_map(params![release_id], raw_asset)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map(|assets| assets.into_iter().map(map_asset).collect())
+        .map_err(StoreError::from)
+}
+
+fn load_release(connection: &Connection, raw: RawRelease) -> Result<ReleaseRecord, StoreError> {
+    let assets = load_assets(connection, raw.id)?;
+    Ok(ReleaseRecord {
+        id: raw.id,
+        tag_name: raw.tag_name,
+        title: raw.title,
+        body: raw.body,
+        draft: raw.draft,
+        prerelease: raw.prerelease,
+        latest: false,
+        author: ReleaseAuthor {
+            subject: raw.author_subject,
+            name: raw.author_name,
+        },
+        target_commitish: raw.target_commitish,
+        created_at: raw.created_at,
+        published_at: raw.published_at,
+        updated_at: raw.updated_at,
+        html_url: String::new(),
+        assets,
     })
 }
 

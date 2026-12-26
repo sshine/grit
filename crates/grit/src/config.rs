@@ -6,6 +6,7 @@ use crate::auth::OidcVerifier;
 use crate::config_files::RootConfigFile;
 use crate::enroute::EnrouteBackend;
 use crate::hook_sig::load_hook_keys;
+use crate::releases::AssetStore;
 use crate::server::{AppState, OidcPublicConfig};
 use crate::store::{BootstrapConfig, Store};
 
@@ -25,6 +26,7 @@ pub struct ServerConfig {
     pub enroute_url: String,
     pub bootstrap: Option<PathBuf>,
     pub defaults: Option<PathBuf>,
+    pub asset_max_bytes: u64,
 }
 
 impl ServerConfig {
@@ -53,6 +55,13 @@ impl ServerConfig {
         let store = Arc::new(
             Store::open(&self.database).map_err(|error| format!("open database: {error}"))?,
         );
+        let asset_dir = self
+            .database
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("assets");
+        let assets = AssetStore::new(asset_dir, self.asset_max_bytes)?;
         let hook_keys = load_hook_keys(&self.hook_signing_keys)
             .map_err(|error| format!("load hook verifying keys: {error}"))?;
         let verifier = Arc::new(OidcVerifier::new(
@@ -79,6 +88,7 @@ impl ServerConfig {
                 audience: self.oidc_audience.clone(),
             },
             self.defaults_config()?,
+            assets,
         )
     }
 }

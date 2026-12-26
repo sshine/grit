@@ -22,6 +22,7 @@ use crate::enroute::{
     BackendError, CommitIdentity, CreatedCommit, ExpectedOld, FileChange, GitBackend,
 };
 use crate::model::{Action, BindingRecord, OrgRecord, RepoRecord, VisibilityPreset};
+use crate::releases::AssetStore;
 use crate::store::{BootstrapConfig, Store, StoreError};
 
 const ROOT_CONFIG_MESSAGE: &str = "Apply Helm configuration defaults";
@@ -91,14 +92,21 @@ pub struct GitOps {
     pub store: Arc<Store>,
     pub backend: Arc<dyn GitBackend>,
     pub defaults: RootConfigFile,
+    pub assets: AssetStore,
 }
 
 impl GitOps {
-    pub fn new(store: Arc<Store>, backend: Arc<dyn GitBackend>, defaults: RootConfigFile) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        backend: Arc<dyn GitBackend>,
+        defaults: RootConfigFile,
+        assets: AssetStore,
+    ) -> Self {
         Self {
             store,
             backend,
             defaults,
+            assets,
         }
     }
 
@@ -932,7 +940,12 @@ impl GitOps {
                 .delete_repository(&config_repo.storage_key)
                 .await?;
         }
+        let mut asset_files = Vec::new();
+        for repo in self.store.list_repos(org.id)? {
+            asset_files.extend(self.store.list_asset_storage_names_for_repo(repo.id)?);
+        }
         self.store.delete_org(org.id)?;
+        self.assets.remove_many(&asset_files);
         Ok(())
     }
 
@@ -946,8 +959,10 @@ impl GitOps {
                 "the reserved `_config` repository cannot be deleted".to_string(),
             ));
         }
+        let asset_files = self.store.list_asset_storage_names_for_repo(repo.id)?;
         self.backend.delete_repository(&repo.storage_key).await?;
         self.store.delete_repo(org.id, repo.id)?;
+        self.assets.remove_many(&asset_files);
         Ok(())
     }
 

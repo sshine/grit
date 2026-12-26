@@ -10,6 +10,7 @@ pub mod model;
 pub mod policy;
 pub mod profile;
 pub mod proto;
+pub mod releases;
 pub mod server;
 pub mod store;
 pub mod webauth;

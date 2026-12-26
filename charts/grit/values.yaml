@@ -80,6 +80,9 @@ grit:
   hookEndpointUrl: ""
   enrouteUrl: ""
   databasePath: /var/lib/grit/grit.db
+  # Maximum size in bytes for a single release asset upload (default 256 MiB).
+  # This is separate from the 8 MiB JSON API blob read limit.
+  releaseAssetMaxBytes: 268435456
   logLevel: info
   service:
     port: 80

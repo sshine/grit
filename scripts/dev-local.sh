@@ -57,7 +57,9 @@ cat >"$DIR/bootstrap.json" <<'JSON'
     {"org": "acme", "subject": "user:alice", "action": "contents:read"},
     {"org": "acme", "subject": "user:alice", "action": "contents:write"},
     {"org": "acme", "subject": "user:alice", "action": "ref:force"},
-    {"org": "acme", "subject": "user:alice", "action": "ref:delete"}
+    {"org": "acme", "subject": "user:alice", "action": "ref:delete"},
+    {"org": "acme", "subject": "user:alice", "action": "release:read"},
+    {"org": "acme", "subject": "user:alice", "action": "release:write"}
   ]
 }
 JSON

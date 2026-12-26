@@ -12,12 +12,15 @@ use crate::config_files::{
 };
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::gitops::GitOpsError;
-use crate::model::{Action, Identity, OrgRecord, RepoRecord, VisibilityPreset};
+use crate::model::{Action, Identity, OrgRecord, ReleaseRecord, RepoRecord, VisibilityPreset};
+use crate::releases::format_bytes;
 use crate::server::{
     AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read,
     config_settings_editable, config_write_allowed, create_repo_for_org, evaluate_access,
-    identity_manages_any_org, map_access_error, repo_creatable_orgs, require_any_org_manage,
-    require_config_settings_manage, require_mutations_enabled, resolve_revision, verify_identity,
+    identity_manages_any_org, map_access_error, policy_allows, repo_creatable_orgs,
+    require_any_org_manage, require_config_settings_manage, require_mutations_enabled,
+    resolve_revision, verify_identity, visible_release_by_tag, visible_release_count,
+    visible_releases_for,
 };
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
@@ -938,7 +941,16 @@ pub async fn repo_page(
     );
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&state, &org, &repo, &target, &visible_refs, "code", ""),
+        repo_header_html(
+            &state,
+            &identity,
+            &org,
+            &repo,
+            &target,
+            &visible_refs,
+            "code",
+            "",
+        ),
         main,
         sidebar
     );
@@ -1053,7 +1065,26 @@ pub async fn commits_page(
         token = Some(fetched.next_page_token);
     }
     let mut rows = String::new();
+    let mut current_date: Option<String> = None;
+    let mut current_rows = String::new();
+    let flush_group = |date: &str, group_rows: &mut String, output: &mut String| {
+        if !group_rows.is_empty() {
+            output.push_str(&format!(
+                "<div class=\"commit-date-group\"><div class=\"commit-date-heading\">Commits on {}</div><div class=\"file-box commit-date-box\">{}</div></div>",
+                escape(date),
+                group_rows
+            ));
+            group_rows.clear();
+        }
+    };
     for commit in &view.commits {
+        let date = format_commit_date(commit.author.timestamp.or(commit.committer.timestamp));
+        if current_date.as_deref() != Some(date.as_str()) {
+            if let Some(previous) = current_date.take() {
+                flush_group(&previous, &mut current_rows, &mut rows);
+            }
+            current_date = Some(date);
+        }
         let commit_view_url = format!(
             "/r/{}/{}/commit/{}",
             escape_url(&org.name),
@@ -1067,7 +1098,7 @@ pub async fn commits_page(
             escape_url(&commit.id)
         );
         let author = commit.author.name.trim();
-        rows.push_str(&format!(
+        current_rows.push_str(&format!(
             "<div class=\"commit-page-row\">\
              {}\
              <div class=\"commit-page-main\">\
@@ -1080,10 +1111,15 @@ pub async fn commits_page(
             escape(&commit_view_url),
             escape(&commit.summary),
             escape(author),
-            escape(&relative_time(commit.author.timestamp)),
+            escape(&relative_time(
+                commit.author.timestamp.or(commit.committer.timestamp)
+            )),
             escape(commit.id.get(..7).unwrap_or(&commit.id)),
             escape(&browse_url)
         ));
+    }
+    if let Some(previous) = current_date.take() {
+        flush_group(&previous, &mut current_rows, &mut rows);
     }
     if rows.is_empty() {
         rows = "<div class=\"empty-state\">No commits found for this revision.</div>".to_string();
@@ -1135,7 +1171,16 @@ pub async fn commits_page(
     );
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&state, &org, &repo, &target, &visible_refs, "commits", ""),
+        repo_header_html(
+            &state,
+            &identity,
+            &org,
+            &repo,
+            &target,
+            &visible_refs,
+            "commits",
+            ""
+        ),
         main,
         sidebar
     );
@@ -1305,7 +1350,16 @@ async fn refs_overview_page(
     );
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(state, &org, &repo, &target, &visible_refs, kind, ""),
+        repo_header_html(
+            state,
+            &identity,
+            &org,
+            &repo,
+            &target,
+            &visible_refs,
+            kind,
+            ""
+        ),
         main,
         sidebar
     );
@@ -1322,6 +1376,406 @@ async fn refs_overview_page(
             }),
             &body,
         ),
+    )
+}
+
+pub async fn releases_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+) -> Response {
+    releases_page_response(state, headers, org_name, repo_name, None).await
+}
+
+pub async fn release_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name, tag)): Path<(String, String, String)>,
+) -> Response {
+    let tag = tag.trim_start_matches('/').to_string();
+    releases_page_response(state, headers, org_name, repo_name, Some(tag)).await
+}
+
+async fn releases_page_response(
+    state: AppState,
+    headers: HeaderMap,
+    org_name: String,
+    repo_name: String,
+    selected_tag: Option<String>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    if let Err(error) = evaluate_access(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ReleaseRead,
+        None,
+    ) {
+        return render_access_error(
+            &state,
+            map_access_error(error, identity.anonymous),
+            &identity,
+        );
+    }
+    let target = RevisionTarget::Ref(repo.default_branch.clone());
+    let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
+        .await
+        .unwrap_or_default();
+    let mut releases = match visible_releases_for(&state, &identity, &org, &repo).await {
+        Ok(releases) => releases,
+        Err(error) => {
+            return html_response(
+                error.status,
+                &page(
+                    &state,
+                    "Error",
+                    Some(&identity),
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let selected = if let Some(tag) = selected_tag {
+        match visible_release_by_tag(&state, &identity, &org, &repo, &tag).await {
+            Ok(Some(release)) => Some(release),
+            Ok(None) => return not_found_response(&state, &identity),
+            Err(error) => return render_access_error(&state, error, &identity),
+        }
+    } else {
+        None
+    };
+    if let Some(release) = &selected
+        && !releases.iter().any(|candidate| candidate.id == release.id)
+    {
+        releases.push(release.clone());
+    }
+    let main_sections = if let Some(release) = &selected {
+        release_section_html(&state, &org, &repo, release, true)
+    } else {
+        releases
+            .iter()
+            .map(|release| release_section_html(&state, &org, &repo, release, false))
+            .collect::<String>()
+    };
+    let empty_message = if releases.is_empty() {
+        "<div class=\"empty-state\">No releases yet.</div>".to_string()
+    } else {
+        String::new()
+    };
+    let main = format!(
+        "<div class=\"releases-page-header\"><h1>Releases</h1></div>\
+         <div class=\"releases-list\">{}{}<div class=\"empty-state release-filter-empty\" style=\"display:none\">No releases match this filter.</div></div>",
+        main_sections, empty_message
+    );
+    let sidebar = releases_sidebar_html(
+        &state,
+        &identity,
+        &org,
+        &repo,
+        &releases,
+        selected.as_ref().map(|release| release.id),
+    );
+    let body = format!(
+        "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
+        repo_header_html(
+            &state,
+            &identity,
+            &org,
+            &repo,
+            &target,
+            &visible_refs,
+            "releases",
+            ""
+        ),
+        main,
+        sidebar
+    );
+    let title = match &selected {
+        Some(release) => format!(
+            "{} · Releases · {}/{}",
+            release_display_title(release),
+            org.name,
+            repo.name
+        ),
+        None => format!("Releases · {}/{}", org.name, repo.name),
+    };
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &state,
+            &title,
+            &identity,
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: None,
+            }),
+            &body,
+        ),
+    )
+}
+
+fn release_display_title(release: &ReleaseRecord) -> String {
+    if release.title.trim().is_empty() {
+        release.tag_name.clone()
+    } else {
+        release.title.clone()
+    }
+}
+
+fn release_badges_html(release: &ReleaseRecord) -> String {
+    let mut badges = String::new();
+    if release.latest {
+        badges.push_str("<span class=\"badge release-badge-latest\">Latest</span>");
+    }
+    if release.draft {
+        badges.push_str("<span class=\"badge badge-warning\">Draft</span>");
+    } else if release.prerelease {
+        badges.push_str("<span class=\"badge\">Pre-release</span>");
+    }
+    badges
+}
+
+fn release_section_html(
+    state: &AppState,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    release: &ReleaseRecord,
+    dedicated: bool,
+) -> String {
+    let title = release_display_title(release);
+    let release_url = crate::releases::release_html_path(&org.name, &repo.name, &release.tag_name);
+    let title_html = if dedicated {
+        escape(&title)
+    } else {
+        format!(
+            "<a href=\"{}\">{}</a>",
+            escape(&release_url),
+            escape(&title)
+        )
+    };
+    let author = if release.author.name.trim().is_empty() {
+        release.author.subject.as_str()
+    } else {
+        release.author.name.as_str()
+    };
+    let tag_ref = format!("refs/tags/{}", release.tag_name);
+    let tag_url = repo_path_url(org, repo, &RevisionTarget::Ref(tag_ref.clone()), None);
+    let commit_html = if release.target_commitish.is_empty() {
+        String::new()
+    } else {
+        let short = release
+            .target_commitish
+            .get(..7)
+            .unwrap_or(&release.target_commitish);
+        format!(
+            "<span class=\"release-meta-item\">{} <a href=\"/r/{}/{}/commit/{}\"><code>{}</code></a></span>",
+            icon("code"),
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            escape_url(&release.target_commitish),
+            escape(short)
+        )
+    };
+    let published = release.published_at.or(Some(release.created_at));
+    let time_label = if release.draft {
+        format!("created {}", relative_time(Some(release.created_at)))
+    } else {
+        format!("released {}", relative_time(published))
+    };
+    let body_html = if release.body.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"markdown-body release-body\">{}</div>",
+            render_markdown(&release.body)
+        )
+    };
+    let changelog_url = commits_page_url(org, repo, &tag_ref, 1);
+    let changelog_html = format!(
+        "<div class=\"release-changelog\"><strong>Full Changelog:</strong> <a href=\"{}\">{}</a></div>",
+        escape(&changelog_url),
+        escape(&release.tag_name)
+    );
+    let assets_html = if release.assets.is_empty() {
+        String::new()
+    } else {
+        let mut rows = String::new();
+        for asset in &release.assets {
+            let digest = if asset.sha256.len() > 12 {
+                format!("sha256:{}", &asset.sha256[..12])
+            } else {
+                format!("sha256:{}", asset.sha256)
+            };
+            let label_html = if asset.label.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<span class=\"asset-label\">{}</span>",
+                    escape(asset.label.trim())
+                )
+            };
+            rows.push_str(&format!(
+                "<div class=\"asset-row\">\
+                 <span class=\"file-icon asset-icon\">{}</span>\
+                 <a class=\"asset-name\" href=\"{}\">{}</a>{}\
+                 <span class=\"asset-meta\">\
+                 <code class=\"asset-digest\" title=\"sha256:{}\">{}</code>\
+                 <span class=\"asset-size\">{}</span>\
+                 <span class=\"asset-downloads\">{} download{}</span>\
+                 <span class=\"asset-time\">{}</span>\
+                 </span></div>",
+                icon("file"),
+                escape(&asset.download_url),
+                escape(&asset.name),
+                label_html,
+                escape(&asset.sha256),
+                escape(&digest),
+                escape(&format_bytes(asset.size)),
+                asset.download_count,
+                if asset.download_count == 1 { "" } else { "s" },
+                escape(&relative_time(Some(asset.updated_at)))
+            ));
+        }
+        format!(
+            "<div class=\"release-assets\"><h3>Assets <span class=\"counter\">{}</span></h3><div class=\"asset-list\">{}</div></div>",
+            release.assets.len(),
+            rows
+        )
+    };
+    let search_text = format!(
+        "{} {} {} {}",
+        release.tag_name,
+        title,
+        release.body,
+        release
+            .assets
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+    .to_lowercase();
+    let _ = state;
+    format!(
+        "<section class=\"release-section\" id=\"release-{}\" data-release-section data-name=\"{}\">\
+         <div class=\"release-head\"><h2 class=\"release-title\">{}{}</h2>\
+         <div class=\"release-meta\">{}<span class=\"release-author\">{}</span><span class=\"release-meta-item\">{}</span>{}<span class=\"release-meta-item\">{}<a href=\"{}\">{}</a></span></div></div>\
+         {}<div class=\"release-actions\">{}</div>{}</section>",
+        release.id,
+        escape(&search_text),
+        title_html,
+        release_badges_html(release),
+        avatar_name_html(author, "gh-avatar-sm"),
+        escape(author),
+        escape(&time_label),
+        commit_html,
+        icon("tag"),
+        escape(&tag_url),
+        escape(&release.tag_name),
+        body_html,
+        changelog_html,
+        assets_html
+    )
+}
+
+fn releases_sidebar_html(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    releases: &[ReleaseRecord],
+    selected_id: Option<i64>,
+) -> String {
+    let page_url = releases_page_url(org, repo);
+    let mut items = String::new();
+    for release in releases {
+        let title = release_display_title(release);
+        let active = if selected_id == Some(release.id) {
+            " active"
+        } else {
+            ""
+        };
+        let href = if selected_id == Some(release.id) {
+            crate::releases::release_html_path(&org.name, &repo.name, &release.tag_name)
+        } else {
+            format!("{}#release-{}", page_url, release.id)
+        };
+        let badge = if release.latest {
+            "<span class=\"badge release-badge-latest\">Latest</span>"
+        } else if release.draft {
+            "<span class=\"badge badge-warning\">Draft</span>"
+        } else if release.prerelease {
+            "<span class=\"badge\">Pre-release</span>"
+        } else {
+            ""
+        };
+        items.push_str(&format!(
+            "<li class=\"release-toc-item{}\" data-release-toc data-name=\"{}\"><a href=\"{}\"><span class=\"release-toc-tag\"><code>{}</code></span><span class=\"release-toc-title\">{}</span>{}</a></li>",
+            active,
+            escape(&format!("{} {}", release.tag_name, title).to_lowercase()),
+            escape(&href),
+            escape(&release.tag_name),
+            escape(&title),
+            badge
+        ));
+    }
+    if items.is_empty() {
+        items.push_str("<li class=\"release-toc-empty\">No releases yet.</li>");
+    }
+    let storage_html = if policy_allows(state, identity, org, Some(repo), Action::RepoManage, None)
+        .unwrap_or(false)
+        || policy_allows(state, identity, org, None, Action::OrgManage, None).unwrap_or(false)
+    {
+        state.assets.usage().map_or_else(String::new, |usage| {
+            let percent = usage.used_percent();
+            format!(
+                "<section class=\"sidebar-card release-storage-card\"><h2>Storage</h2>\
+                 <div class=\"storage-summary\"><strong>{}</strong> used of {}</div>\
+                 <div class=\"storage-bar\" role=\"progressbar\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"{}\"><span style=\"width:{}%\"></span></div>\
+                 <p class=\"storage-meta\">{}% used · {} available · release assets live beside SQLite on this PVC</p></section>",
+                escape(&format_bytes(usage.used_bytes)),
+                escape(&format_bytes(usage.total_bytes)),
+                percent,
+                percent,
+                percent,
+                escape(&format_bytes(usage.available_bytes))
+            )
+        })
+    } else {
+        String::new()
+    };
+    format!(
+        "<section class=\"sidebar-card release-toc-card\">\
+         <h2><a href=\"{}\">Releases</a> <span class=\"counter\">{}</span></h2>\
+         <input type=\"search\" class=\"form-control release-filter-input\" data-release-filter placeholder=\"Find a release...\" aria-label=\"Find a release\">\
+         <ul class=\"release-toc-list\">{}</ul>\
+         <div class=\"release-filter-empty\" style=\"display:none\">No releases match this filter.</div>\
+         </section>{}",
+        escape(&page_url),
+        releases.len(),
+        items,
+        storage_html
     )
 }
 
@@ -1518,7 +1972,16 @@ pub async fn commit_page(
     );
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-        repo_header_html(&state, &org, &repo, &target, &visible_refs, "commits", ""),
+        repo_header_html(
+            &state,
+            &identity,
+            &org,
+            &repo,
+            &target,
+            &visible_refs,
+            "commits",
+            ""
+        ),
         main,
         sidebar
     );
@@ -1691,7 +2154,16 @@ async fn render_config_page(
     let visible_refs = visible_refs_for(state, identity, org, repo)
         .await
         .unwrap_or_default();
-    let header = repo_header_html(state, org, repo, &target, &visible_refs, "edit", "");
+    let header = repo_header_html(
+        state,
+        identity,
+        org,
+        repo,
+        &target,
+        &visible_refs,
+        "edit",
+        "",
+    );
     let body = format!(
         "{}<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\"></div>\
          <script type=\"module\" src=\"/ui/app.js\"></script>",
@@ -2465,7 +2937,16 @@ async fn render_config_settings_page(
     let visible_refs = visible_refs_for(state, identity, org, repo)
         .await
         .unwrap_or_default();
-    let header = repo_header_html(state, org, repo, &target, &visible_refs, "settings", "");
+    let header = repo_header_html(
+        state,
+        identity,
+        org,
+        repo,
+        &target,
+        &visible_refs,
+        "settings",
+        "",
+    );
     let is_root = org.name == config_files::ROOT_ORG;
     let heading = if is_root {
         "Instance settings"
@@ -3554,6 +4035,49 @@ fn relative_time(timestamp: Option<i64>) -> String {
     }
 }
 
+fn format_commit_date(timestamp: Option<i64>) -> String {
+    fn civil_from_days(days: i64) -> (i64, u32, u32) {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+    }
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let Some(timestamp) = timestamp else {
+        return "Unknown date".to_string();
+    };
+    let days = timestamp.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{} {}, {}",
+        MONTHS
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("Unknown"),
+        day,
+        year
+    )
+}
+
 fn ref_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, path: &str) -> String {
     repo_path_url(
         org,
@@ -3587,6 +4111,14 @@ fn tags_page_url(org: &OrgRecord, repo: &RepoRecord) -> String {
     )
 }
 
+fn releases_page_url(org: &OrgRecord, repo: &RepoRecord) -> String {
+    format!(
+        "/r/{}/{}/releases",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    )
+}
+
 fn commits_page_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, page: u32) -> String {
     let mut url = format!(
         "/r/{}/{}/commits?ref={}",
@@ -3603,6 +4135,7 @@ fn commits_page_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, page: u
 #[allow(clippy::too_many_arguments)]
 fn repo_header_html(
     state: &AppState,
+    identity: &Identity,
     org: &OrgRecord,
     repo: &RepoRecord,
     target: &RevisionTarget,
@@ -3614,6 +4147,8 @@ fn repo_header_html(
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
     let branches_url = branches_page_url(org, repo);
     let tags_url = tags_page_url(org, repo);
+    let releases_url = releases_page_url(org, repo);
+    let release_count = visible_release_count(state, identity, org, repo);
     let clone_url = format!(
         "{}/{}/{}.git",
         state.public_url.trim_end_matches('/'),
@@ -3639,6 +4174,7 @@ fn repo_header_html(
     }
     let code_active = if active == "code" { " active" } else { "" };
     let commits_active = if active == "commits" { " active" } else { "" };
+    let releases_active = if active == "releases" { " active" } else { "" };
     let branches_active = if active == "branches" { " active" } else { "" };
     let tags_active = if active == "tags" { " active" } else { "" };
     let mut ref_links = String::new();
@@ -3660,6 +4196,7 @@ fn repo_header_html(
         "<nav class=\"repo-tabs\" aria-label=\"Repository\">\
          <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
         code_active,
@@ -3668,6 +4205,10 @@ fn repo_header_html(
         commits_active,
         escape(&commits_url),
         icon("code"),
+        releases_active,
+        escape(&releases_url),
+        icon("tag"),
+        release_count,
         branches_active,
         escape(&branches_url),
         icon("branch"),
@@ -3905,6 +4446,106 @@ fn repo_sidebar_html(
         "<section class=\"sidebar-card\"><h2>About</h2><p class=\"about-text\">{}</p><ul class=\"sidebar-meta-list\">{}</ul></section>",
         description, meta
     );
+    let releases = state
+        .store
+        .list_releases(repo.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|release| {
+            let refname = format!("refs/tags/{}", release.tag_name);
+            if !policy_allows(
+                state,
+                identity,
+                org,
+                Some(repo),
+                Action::ReleaseRead,
+                Some(&refname),
+            )
+            .unwrap_or(false)
+            {
+                return false;
+            }
+            if release.draft {
+                policy_allows(
+                    state,
+                    identity,
+                    org,
+                    Some(repo),
+                    Action::ReleaseWrite,
+                    Some(&refname),
+                )
+                .unwrap_or(false)
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>();
+    let release_count = releases.len();
+    let releases_url = releases_page_url(org, repo);
+    let latest_release = releases
+        .iter()
+        .find(|release| {
+            !release.draft
+                && !release.prerelease
+                && release.published_at.is_some()
+                && releases
+                    .iter()
+                    .filter(|candidate| !candidate.draft && !candidate.prerelease)
+                    .max_by_key(|candidate| {
+                        (
+                            candidate.published_at.unwrap_or(candidate.created_at),
+                            candidate.id,
+                        )
+                    })
+                    .is_some_and(|candidate| candidate.id == release.id)
+        })
+        .or_else(|| {
+            releases
+                .iter()
+                .find(|release| !release.draft)
+                .or_else(|| releases.first())
+        });
+    let mut release_card = format!(
+        "<section class=\"sidebar-card\"><h2><a href=\"{}\">Releases</a> <span class=\"counter\">{}</span></h2>",
+        escape(&releases_url),
+        release_count
+    );
+    if let Some(release) = latest_release {
+        let title = release_display_title(release);
+        let release_url =
+            crate::releases::release_html_path(&org.name, &repo.name, &release.tag_name);
+        let badge = if release.latest {
+            "<span class=\"badge release-badge-latest\">Latest</span>"
+        } else if release.prerelease {
+            "<span class=\"badge\">Pre-release</span>"
+        } else if release.draft {
+            "<span class=\"badge badge-warning\">Draft</span>"
+        } else {
+            ""
+        };
+        let time = if release.draft {
+            format!("created {}", relative_time(Some(release.created_at)))
+        } else {
+            format!(
+                "released {}",
+                relative_time(release.published_at.or(Some(release.created_at)))
+            )
+        };
+        release_card.push_str(&format!(
+            "<div class=\"sidebar-release\"><span class=\"file-icon\">{}</span><div><a class=\"sidebar-release-title\" href=\"{}\">{}</a> <code>{}</code> {}</div></div><div class=\"sidebar-release-meta\"><span class=\"sidebar-release-time\">{}</span><a href=\"{}\">All releases</a></div>",
+            icon("tag"),
+            escape(&release_url),
+            escape(&title),
+            escape(&release.tag_name),
+            badge,
+            escape(&time),
+            escape(&releases_url)
+        ));
+    } else {
+        release_card.push_str("<p class=\"about-text\">No releases yet.</p>");
+    }
+    release_card.push_str("</section>");
+    output.push_str(&release_card);
     let mut contributors = Vec::new();
     for commit in commits {
         let name = commit.author.name.trim();
@@ -3965,7 +4606,16 @@ async fn render_path(
                 repo_sidebar_html(state, identity, org, repo, target, &visible_refs, &commits);
             let body = format!(
                 "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
-                repo_header_html(state, org, repo, target, &visible_refs, "code", path),
+                repo_header_html(
+                    state,
+                    identity,
+                    org,
+                    repo,
+                    target,
+                    &visible_refs,
+                    "code",
+                    path
+                ),
                 main,
                 sidebar
             );
@@ -4116,7 +4766,16 @@ async fn render_blob(
             };
             let body = format!(
                 "{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\"><button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
-                repo_header_html(state, org, repo, target, &visible_refs, "code", path),
+                repo_header_html(
+                    state,
+                    identity,
+                    org,
+                    repo,
+                    target,
+                    &visible_refs,
+                    "code",
+                    path
+                ),
                 breadcrumb_html(org, repo, target, path, false),
                 icon("file"),
                 escape(filename),

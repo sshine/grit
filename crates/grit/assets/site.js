@@ -228,6 +228,44 @@
     });
   }
 
+  function initReleaseFilter() {
+    const input = document.querySelector("[data-release-filter]");
+    if (!input) {
+      return;
+    }
+    const sections = Array.from(document.querySelectorAll("[data-release-section]"));
+    const items = Array.from(document.querySelectorAll("[data-release-toc]"));
+    const mainEmpty = document.querySelector(".releases-list .release-filter-empty");
+    const tocEmpty = document.querySelector(".release-toc-card .release-filter-empty");
+    input.addEventListener("input", function () {
+      const needle = input.value.trim().toLowerCase();
+      let visibleSections = 0;
+      sections.forEach(function (section) {
+        const name = (section.getAttribute("data-name") || "").toLowerCase();
+        const match = !needle || name.indexOf(needle) !== -1;
+        section.hidden = !match;
+        if (match) {
+          visibleSections += 1;
+        }
+      });
+      let visibleItems = 0;
+      items.forEach(function (item) {
+        const name = (item.getAttribute("data-name") || "").toLowerCase();
+        const match = !needle || name.indexOf(needle) !== -1;
+        item.hidden = !match;
+        if (match) {
+          visibleItems += 1;
+        }
+      });
+      if (mainEmpty) {
+        mainEmpty.style.display = needle && visibleSections === 0 ? "block" : "none";
+      }
+      if (tocEmpty) {
+        tocEmpty.style.display = needle && visibleItems === 0 ? "block" : "none";
+      }
+    });
+  }
+
   function initDocTabs() {
     const tabs = Array.from(document.querySelectorAll("[data-doc-tab]"));
     if (!tabs.length) {
@@ -322,6 +360,7 @@
     initUploadlessCopyButtons();
     initFileFilter();
     initRepoFilter();
+    initReleaseFilter();
     initDocTabs();
     initCharCounters();
     initBindingRows();

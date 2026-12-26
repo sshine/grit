@@ -1,6 +1,6 @@
 # RBAC and token scopes
 
-Grit has one permission vocabulary: eight actions. Roles and visibility presets are bundles of actions and expand into ordinary bindings. Every decision also requires the caller's token scope to allow the action; scopes are an upper bound and bindings can narrow them, never widen them.
+Grit has one permission vocabulary: ten actions. Roles and visibility presets are bundles of actions and expand into ordinary bindings. Every decision also requires the caller's token scope to allow the action; scopes are an upper bound and bindings can narrow them, never widen them.
 
 ## Actions
 
@@ -14,6 +14,8 @@ Grit has one permission vocabulary: eight actions. Roles and visibility presets 
 | `contents:write` | repository/ref | Create or update refs, accept pushes and receive-pack advertisements |
 | `ref:force` | repository/ref | Allow a non-fast-forward update (also requires `contents:write`) |
 | `ref:delete` | repository/ref | Delete a ref |
+| `release:read` | repository/ref | Read releases, release assets and release pages |
+| `release:write` | repository/ref | Create, edit or delete releases and upload/delete assets |
 
 There is no admin role or implicit ordering between actions. A binding for `repo:manage` does not grant `contents:read`; grant each action or preset you intend.
 
@@ -23,12 +25,12 @@ Presets are named bundles for writing bindings. The API and bootstrap store indi
 
 | Preset | Actions |
 |---|---|
-| `reader` | `contents:read` |
-| `writer` | `contents:read`, `contents:write` |
-| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage` |
-| `owner` | all eight actions |
+| `reader` | `contents:read`, `release:read` |
+| `writer` | `contents:read`, `contents:write`, `release:read`, `release:write` |
+| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write` |
+| `owner` | all ten actions |
 
-`writer` does not include `ref:force` or `ref:delete`. Force-pushing needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`.
+`writer` does not include `ref:force`, `ref:delete`, `repo:manage` or `ref` management. Force-pushing needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`. Deleting a release's Git tag with `cleanup_tag=true` additionally needs `ref:delete`.
 
 ## Bindings
 
@@ -39,7 +41,7 @@ A binding has an organisation, an optional repository, a subject, one action, an
 - A unique index on organisation, repository, subject, action, ref pattern and origin prevents exact duplicates; adding a duplicate returns `409`.
 - Organisation bindings are listed and changed with `/api/v1/orgs/{org}/bindings` and require `org:manage`.
 - Repository bindings are listed and changed with `/api/v1/orgs/{org}/repos/{repo}/bindings` and require `repo:manage`.
-- `ref_pattern` is accepted only for ref-scoped actions (`contents:read`, `contents:write`, `ref:force`, `ref:delete`). Supplying one for an organisation or repository action is rejected with `400`.
+- `ref_pattern` is accepted only for ref-scoped actions (`contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write`). Supplying one for an organisation or repository action is rejected with `400`.
 
 Binding request body:
 
@@ -82,15 +84,16 @@ Ref-scoped checks include:
 - `visible_refs` checks every candidate ref with its exact name.
 - `pre_receive` checks each command: delete needs `ref:delete`; force needs `contents:write` plus `ref:force`; other updates/creates need `contents:write`.
 - `GET .../refs`, commits, tree, blob and HTML reads resolve a ref when one is supplied and check `contents:read` for that ref. Diff checks repository-level `contents:read` because it takes a commit id rather than a ref.
+- Release reads and writes check `release:read`/`release:write` against `refs/tags/<tag>` for the release tag. Draft releases are only visible to callers with `release:write` on that tag. Tag cleanup on delete also checks `ref:delete` against the tag.
 
 ## Visibility presets
 
 Visibility is stored as a preset on the repository and expanded into bindings with origin `preset:<preset>`:
 
-| Preset | Binding added |
+| Preset | Bindings added |
 |---|---|
-| `public` | `anonymous` → `contents:read`, `authenticated` → `contents:read` |
-| `internal` | `authenticated` → `contents:read` |
+| `public` | `anonymous` → `contents:read`, `anonymous` → `release:read`, `authenticated` → `contents:read`, `authenticated` → `release:read` |
+| `internal` | `authenticated` → `contents:read`, `authenticated` → `release:read` |
 | `private` | none |
 
 `PUT /api/v1/orgs/{org}/repos/{repo}/visibility` with `{"preset":"public"|"internal"|"private"}` requires `repo:manage`. Changing the preset removes bindings with origin `preset:*` for that repository and inserts the new ones; manual and bootstrap bindings are unchanged. Public read is therefore policy data that can be replaced with any other binding, such as requiring authentication or a group.
@@ -103,10 +106,10 @@ A non-anonymous token must carry a scope that allows the requested action. If no
 
 | Scope | Actions allowed |
 |---|---|
-| `repo:read` | `contents:read` |
-| `repo:write` | `contents:read`, `contents:write` |
-| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete` |
-| `repo:manage` | `repo:manage`, `contents:read` |
+| `repo:read` | `contents:read`, `release:read` |
+| `repo:write` | `contents:read`, `contents:write`, `release:read`, `release:write` |
+| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` |
+| `repo:manage` | `repo:manage`, `contents:read`, `release:read` |
 | `repo:create` | `repo:create` |
 | `org:read` | `org:read` |
 | `org:manage` | `org:manage` |
@@ -123,12 +126,13 @@ repo:<org>/<repo>:<capability>[@<ref-pattern>]
 
 | Capability | Actions allowed |
 |---|---|
-| `read` or `contents:read` | `contents:read` |
-| `write` or `contents:write` | `contents:read`, `contents:write` |
-| `maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete` |
-| `manage` | `repo:manage`, `contents:read` |
+| `read` or `contents:read` | `contents:read`, `release:read` |
+| `write` or `contents:write` | `contents:read`, `contents:write`, `release:read`, `release:write` |
+| `maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` |
+| `manage` | `repo:manage`, `contents:read`, `release:read` |
 | `ref:force` | `ref:force` |
 | `ref:delete` | `ref:delete` |
+| `release:read` / `release:write` | the named release action |
 
 The optional `@<ref-pattern>` uses the same `*`/`?` matching and restricts the scope to that ref pattern. Both the token scope pattern and any binding ref pattern must match the ref, so the effective refs are the intersection. `contents:write` alone does not grant `ref:force` or `ref:delete`; a force push with explicit capabilities needs both `contents:write` and `ref:force` (or `write` plus `ref:force`), and a delete needs `ref:delete`.
 
