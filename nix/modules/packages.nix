@@ -6,7 +6,7 @@
         buildPkgs:
         buildPkgs.rustPlatform.buildRustPackage {
           pname = "grit";
-          version = "0.1.23";
+          version = "0.1.24";
           src = ../..;
           cargoLock.lockFile = ../../Cargo.lock;
           nativeBuildInputs = [ buildPkgs.pkg-config ];
@@ -24,7 +24,7 @@
       grit = gritFor pkgs;
       grit-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit";
-        tag = "0.1.23";
+        tag = "0.1.24";
         contents = [
           grit
           pkgs.cacert
