@@ -22,7 +22,7 @@ pub const DEPLOYER_EMAIL_HEADER: &str = "x-grit-deployer-email";
 
 const AUDIT_JOB: &str = "kubernetes-audit";
 const QUERY_WINDOW_SECS: u64 = 600;
-const LOKI_LIMIT: u32 = 5000;
+const LOKI_LIMIT: u32 = 500;
 
 #[derive(Debug, Deserialize)]
 struct LokiResponse {
@@ -85,7 +85,7 @@ pub async fn resolve_deployer_from_loki(
     deployment: &str,
     wait: Duration,
 ) -> Option<CommitIdentity> {
-    let client = match Client::builder().timeout(Duration::from_secs(10)).build() {
+    let client = match Client::builder().timeout(Duration::from_secs(15)).build() {
         Ok(client) => client,
         Err(error) => {
             eprintln!("warning: could not create Loki HTTP client: {error}");
@@ -122,7 +122,8 @@ async fn query_once(
         .map_or(0, |since| since.as_secs());
     let end_ns = u128::from(now_secs) * 1_000_000_000;
     let start_ns = end_ns.saturating_sub(u128::from(QUERY_WINDOW_SECS) * 1_000_000_000);
-    let query = format!("{{job=\"{AUDIT_JOB}\"}}");
+    let query =
+        format!("{{job=\"{AUDIT_JOB}\", resource=\"deployments\", verb=~\"create|patch|update\"}}");
     let limit = LOKI_LIMIT.to_string();
     let start = start_ns.to_string();
     let end = end_ns.to_string();
