@@ -353,8 +353,8 @@ The Settings tab opens the server-rendered graphical wizard at
 organisation's overview also links to its settings for callers allowed to
 manage it. The organisation form edits the organisation description and
 organisation `[[binding]]` entries in `org.toml`, plus the default repository
-visibility and default branch in `defaults.toml`, preserving other defaults
-fields such as `archived` and `immutable_releases`; saving requires
+visibility, default branch and default release immutability in `defaults.toml`,
+preserving other defaults fields such as `archived`; saving requires
 `org:manage` on the organisation. The instance form edits the `[site]` title,
 subtitle and description, `gitops.allow_mutations`,
 `display.hide_underscore_repos` and `display.hide_unauthorized_pages` in
