@@ -21,6 +21,10 @@ use crate::config_files::{
     validate_org_name, validate_repo_description, validate_repo_name,
 };
 use crate::model::{Action, SubjectRef, VisibilityPreset};
+use crate::rules::{
+    COMMIT_METADATA_FIELDS, RULE_ARRAY_FIELDS, RULE_BOOL_FIELDS, RULE_ENFORCEMENT_VALUES,
+    RULE_FIELDS, RULE_FILE_FIELDS, RuleEnforcement,
+};
 
 /// Which `_config` repository layout is being validated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,7 +657,11 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
                 if let Err(error) = validate_repo_name(name) {
                     let mut diagnostic =
                         Diagnostic::error(Stage::Layout, "config::invalid-repo-name", error);
-                    diagnostic.location = Some(Location::file_only(path));
+                    diagnostic.location = Some(Location::file_start(path));
+                    diagnostic.help = Some(
+                        "use ASCII letters, digits, `.`, `_` and `-` for repository names"
+                            .to_string(),
+                    );
                     diagnostics.push(diagnostic);
                 } else {
                     known_rule_repos.insert(name.to_string());
@@ -693,7 +701,7 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
                 "config::unknown-rule-repository",
                 format!("rules file references undefined repository `{name}`"),
             );
-            diagnostic.location = Some(Location::file_only(path));
+            diagnostic.location = Some(Location::file_start(path));
             diagnostic.help = Some(format!("add `repos/{name}.toml` or remove the rules file"));
             diagnostics.push(diagnostic);
         }
@@ -817,37 +825,34 @@ fn org_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnostic
 
     for (name, path) in &rule_file_names {
         let source = files.get(path).map(String::as_str).unwrap_or("");
-        let rule_file = match crate::rules::parse_rule_file(path, source) {
-            Ok(rule_file) => rule_file,
-            Err(error) => {
-                let mut diagnostic =
-                    Diagnostic::error(Stage::Semantic, "config::invalid-rule", error);
-                diagnostic.location = Some(Location::file_start(path));
-                diagnostic.help = Some(
-                    "rules require a name, a target, at least one restriction, valid regexes and unique names"
-                        .to_string(),
-                );
-                diagnostics.push(diagnostic);
-                continue;
-            }
+        let Ok(document) = DeTable::parse(source) else {
+            continue;
         };
-        let branch = repo_files
-            .contains_key(name)
-            .then(|| effective_default_branch(name, &repo_files, defaults_file.as_ref()))
-            .flatten();
-        if let Some(branch) = branch {
-            for rule in &rule_file.rules {
-                if let Err(error) = rule.validate_for_repo(name, &branch) {
-                    let mut diagnostic =
-                        Diagnostic::error(Stage::Semantic, "config::invalid-rule", error);
-                    diagnostic.location = Some(Location::file_start(path));
-                    diagnostic.help = Some(
-                        "update the rule's branch_name_patterns or the repository's default branch"
-                            .to_string(),
-                    );
-                    diagnostics.push(diagnostic);
-                }
-            }
+        let meta = metas.get(path).cloned().unwrap_or_default();
+        let branch = if repo_files.contains_key(name) {
+            effective_default_branch(name, &repo_files, defaults_file.as_ref())
+        } else {
+            None
+        };
+        let before = diagnostics.len();
+        {
+            let mut check = SemanticCheck {
+                file: path,
+                source,
+                diagnostics,
+            };
+            validate_rule_file_semantics(&mut check, document.get_ref(), &meta, branch.as_deref());
+        }
+        if diagnostics.len() == before
+            && let Err(error) = crate::rules::parse_rule_file(path, source)
+        {
+            let mut diagnostic = Diagnostic::error(Stage::Semantic, "config::invalid-rule", error);
+            diagnostic.location = Some(Location::file_start(path));
+            diagnostic.help = Some(
+                "rules require a name, a target, at least one restriction, valid regexes and unique names"
+                    .to_string(),
+            );
+            diagnostics.push(diagnostic);
         }
     }
 }
@@ -1372,7 +1377,7 @@ fn schema_check_rule_file(
         source,
         diagnostics,
     };
-    check.unknown_fields(table, &["rule"], None);
+    check.unknown_fields(table, RULE_FILE_FIELDS, None);
     let Some(entry) = table.get("rule") else {
         check.missing_field("rule", "root", None, "add one or more `[[rule]]` tables");
         return;
@@ -1403,24 +1408,7 @@ fn schema_check_rule_file(
             );
             continue;
         };
-        check.unknown_fields(
-            rule_table,
-            &[
-                "name",
-                "enforcement",
-                "default_branch",
-                "branch_patterns",
-                "tag_patterns",
-                "exclude",
-                "block_force_push",
-                "restrict_creations",
-                "restrict_updates",
-                "restrict_deletions",
-                "branch_name_patterns",
-                "commit_metadata",
-            ],
-            Some(&parent),
-        );
+        check.unknown_fields(rule_table, RULE_FIELDS, Some(&parent));
         let anchor = Some(item.span());
         let _ = string_field(
             &mut check,
@@ -1431,21 +1419,10 @@ fn schema_check_rule_file(
             anchor.clone(),
         );
         let _ = string_field(&mut check, rule_table, "enforcement", false, &parent, None);
-        for field in [
-            "default_branch",
-            "block_force_push",
-            "restrict_creations",
-            "restrict_updates",
-            "restrict_deletions",
-        ] {
+        for field in RULE_BOOL_FIELDS {
             let _ = bool_field(&mut check, rule_table, field, false, &parent, None);
         }
-        for field in [
-            "branch_patterns",
-            "tag_patterns",
-            "exclude",
-            "branch_name_patterns",
-        ] {
+        for field in RULE_ARRAY_FIELDS {
             let _ = string_array_field(&mut check, rule_table, field, false, &parent);
         }
         if let Some(metadata) = table_field(
@@ -1457,26 +1434,8 @@ fn schema_check_rule_file(
             true,
         ) {
             let metadata_parent = format!("{parent}.commit_metadata");
-            check.unknown_fields(
-                metadata,
-                &[
-                    "author_email",
-                    "committer_email",
-                    "author_name",
-                    "committer_name",
-                    "message_subject",
-                    "message_body",
-                ],
-                Some(&metadata_parent),
-            );
-            for field in [
-                "author_email",
-                "committer_email",
-                "author_name",
-                "committer_name",
-                "message_subject",
-                "message_body",
-            ] {
+            check.unknown_fields(metadata, COMMIT_METADATA_FIELDS, Some(&metadata_parent));
+            for field in COMMIT_METADATA_FIELDS {
                 let _ = string_array_field(&mut check, metadata, field, false, &metadata_parent);
             }
         }
@@ -1758,10 +1717,35 @@ impl BindingMeta {
 }
 
 #[derive(Clone, Debug, Default)]
+struct RuleMeta {
+    item: Option<Range<usize>>,
+    fields: BTreeMap<String, Range<usize>>,
+    arrays: BTreeMap<String, Vec<Range<usize>>>,
+}
+
+impl RuleMeta {
+    fn field(&self, field: &str) -> Option<Range<usize>> {
+        self.fields
+            .get(field)
+            .cloned()
+            .or_else(|| self.item.clone())
+    }
+
+    fn array_item(&self, field: &str, index: usize) -> Option<Range<usize>> {
+        self.arrays
+            .get(field)
+            .and_then(|items| items.get(index).cloned())
+            .or_else(|| self.fields.get(field).cloned())
+            .or_else(|| self.item.clone())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct FileMeta {
     fields: BTreeMap<String, Range<usize>>,
     bindings: Vec<BindingMeta>,
     orgs_items: Vec<Range<usize>>,
+    rules: Vec<RuleMeta>,
 }
 
 fn collect_table_meta(table: &DeTable<'_>, prefix: &str, meta: &mut FileMeta) {
@@ -1798,11 +1782,45 @@ fn collect_table_meta(table: &DeTable<'_>, prefix: &str, meta: &mut FileMeta) {
                     }
                 } else if key_name == "orgs" {
                     meta.orgs_items.extend(array.iter().map(|item| item.span()));
+                } else if key_name == "rule" {
+                    for item in array.iter() {
+                        let mut rule = RuleMeta {
+                            item: Some(item.span()),
+                            ..RuleMeta::default()
+                        };
+                        if let Some(rule_table) = item.get_ref().as_table() {
+                            collect_rule_meta(rule_table, "", &mut rule);
+                        }
+                        meta.rules.push(rule);
+                    }
                 }
             }
             _ => {
                 meta.fields.insert(full, range);
             }
+        }
+    }
+}
+
+fn collect_rule_meta(table: &DeTable<'_>, prefix: &str, meta: &mut RuleMeta) {
+    for (key, spanned) in table {
+        let key_name: &str = key.get_ref().as_ref();
+        let full = if prefix.is_empty() {
+            key_name.to_string()
+        } else {
+            format!("{prefix}.{key_name}")
+        };
+        let range = spanned.span();
+        meta.fields
+            .entry(full.clone())
+            .or_insert_with(|| range.clone());
+        if let DeValue::Array(array) = spanned.get_ref() {
+            meta.arrays.insert(
+                full,
+                array.iter().map(|item| item.span()).collect::<Vec<_>>(),
+            );
+        } else if let DeValue::Table(inner) = spanned.get_ref() {
+            collect_rule_meta(inner, &full, meta);
         }
     }
 }
@@ -2006,6 +2024,348 @@ fn validate_ref_pattern(pattern: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn rule_string(table: &DeTable<'_>, key: &str) -> Option<String> {
+    table
+        .get(key)
+        .and_then(|entry| entry.get_ref().as_str())
+        .map(str::to_string)
+}
+
+fn rule_bool(table: &DeTable<'_>, key: &str) -> bool {
+    table
+        .get(key)
+        .and_then(|entry| entry.get_ref().as_bool())
+        .unwrap_or(false)
+}
+
+fn rule_string_array(table: &DeTable<'_>, key: &str) -> Vec<String> {
+    table
+        .get(key)
+        .and_then(|entry| entry.get_ref().as_array())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|item| item.get_ref().as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn validate_rule_file_semantics(
+    check: &mut SemanticCheck<'_>,
+    table: &DeTable<'_>,
+    meta: &FileMeta,
+    default_branch: Option<&str>,
+) {
+    let Some(entry) = table.get("rule") else {
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        return;
+    };
+    if array.is_empty() {
+        check.push(
+            "config::empty-rule-file",
+            "rule file must contain at least one `[[rule]]` entry",
+            meta.fields
+                .get("rule")
+                .cloned()
+                .or_else(|| Some(entry.span())),
+            Some("add a `[[rule]]` table or delete the file to remove rules".to_string()),
+        );
+        return;
+    }
+    let mut seen_names: BTreeMap<String, Option<Range<usize>>> = BTreeMap::new();
+    for (index, item) in array.iter().enumerate() {
+        let rule_meta = meta.rules.get(index).cloned().unwrap_or_default();
+        let Some(rule_table) = item.get_ref().as_table() else {
+            continue;
+        };
+        let rule_before = check.diagnostics.len();
+        let raw_name = rule_string(rule_table, "name").unwrap_or_default();
+        let name = raw_name.trim().to_string();
+        let name_is_valid = match crate::rules::validate_rule_name_value(&raw_name) {
+            Ok(()) => true,
+            Err(error) => {
+                check.push(
+                    "config::invalid-rule-name",
+                    error,
+                    rule_meta.field("name"),
+                    Some("give the rule a unique name of 1 to 100 characters".to_string()),
+                );
+                false
+            }
+        };
+        let enforcement = match rule_string(rule_table, "enforcement").as_deref() {
+            None => Some(RuleEnforcement::Disabled),
+            Some("active") => Some(RuleEnforcement::Active),
+            Some("disabled") => Some(RuleEnforcement::Disabled),
+            Some(other) => {
+                let allowed = RULE_ENFORCEMENT_VALUES
+                    .iter()
+                    .map(|value| format!("`{value}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let help = match nearest(other, RULE_ENFORCEMENT_VALUES) {
+                    Some(suggestion) => {
+                        format!("did you mean `{suggestion}`? allowed values: {allowed}")
+                    }
+                    None => format!("allowed values: {allowed}"),
+                };
+                check.push(
+                    "config::invalid-enforcement",
+                    format!("unknown rule enforcement `{other}`"),
+                    rule_meta.field("enforcement"),
+                    Some(help),
+                );
+                None
+            }
+        };
+        let default_branch_enabled = rule_bool(rule_table, "default_branch");
+        let branch_patterns = rule_string_array(rule_table, "branch_patterns");
+        let tag_patterns = rule_string_array(rule_table, "tag_patterns");
+        let exclude = rule_string_array(rule_table, "exclude");
+        let branch_name_patterns = rule_string_array(rule_table, "branch_name_patterns");
+        let commit_metadata_entry = rule_table.get("commit_metadata");
+        let commit_metadata = commit_metadata_entry.and_then(|entry| entry.get_ref().as_table());
+        let commit_metadata_present = commit_metadata_entry.is_some();
+
+        for field in RULE_ARRAY_FIELDS {
+            let field = *field;
+            if let Some(entry) = rule_table.get(field)
+                && entry
+                    .get_ref()
+                    .as_array()
+                    .is_some_and(|values| values.is_empty())
+            {
+                check.push(
+                    "config::empty-array",
+                    crate::rules::empty_array_message(field),
+                    rule_meta
+                        .fields
+                        .get(field)
+                        .cloned()
+                        .or_else(|| Some(entry.span())),
+                    Some(format!("remove `{field}` or list at least one value")),
+                );
+            }
+        }
+        if let Some(metadata) = commit_metadata {
+            for field in COMMIT_METADATA_FIELDS {
+                let field = *field;
+                if let Some(entry) = metadata.get(field)
+                    && entry
+                        .get_ref()
+                        .as_array()
+                        .is_some_and(|values| values.is_empty())
+                {
+                    let full = format!("commit_metadata.{field}");
+                    check.push(
+                        "config::empty-array",
+                        crate::rules::empty_array_message(&full),
+                        rule_meta
+                            .fields
+                            .get(&full)
+                            .cloned()
+                            .or_else(|| Some(entry.span())),
+                        Some(format!("remove `{full}` or list at least one regex")),
+                    );
+                }
+            }
+        }
+
+        let has_branch_target = default_branch_enabled || !branch_patterns.is_empty();
+        let has_tag_target = !tag_patterns.is_empty();
+        if !has_branch_target && !has_tag_target {
+            check.push(
+                "config::missing-rule-target",
+                format!(
+                    "rule `{name}` must target default_branch, branch_patterns, or tag_patterns"
+                ),
+                rule_meta.item.clone(),
+                Some(
+                    "set `default_branch = true` or add `branch_patterns`/`tag_patterns`"
+                        .to_string(),
+                ),
+            );
+        }
+        let has_restriction = rule_bool(rule_table, "block_force_push")
+            || rule_bool(rule_table, "restrict_creations")
+            || rule_bool(rule_table, "restrict_updates")
+            || rule_bool(rule_table, "restrict_deletions")
+            || !branch_name_patterns.is_empty()
+            || commit_metadata_present;
+        if !has_restriction {
+            check.push(
+                "config::missing-rule-restriction",
+                format!("rule `{name}` defines no restrictions"),
+                rule_meta.item.clone(),
+                Some(
+                    "set `block_force_push`, `restrict_creations`, `restrict_updates`, `restrict_deletions`, `branch_name_patterns` or `commit_metadata`"
+                        .to_string(),
+                ),
+            );
+        }
+        for (pattern_index, pattern) in branch_patterns.iter().enumerate() {
+            if let Err(error) =
+                crate::rules::validate_short_pattern("branch pattern", pattern, "refs/heads/")
+            {
+                check.push(
+                    "config::invalid-branch-pattern",
+                    error,
+                    rule_meta.array_item("branch_patterns", pattern_index),
+                    Some(
+                        "write a short branch pattern without `refs/heads/`, such as `main` or `release/*`"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        for (pattern_index, pattern) in tag_patterns.iter().enumerate() {
+            if let Err(error) =
+                crate::rules::validate_short_pattern("tag pattern", pattern, "refs/tags/")
+            {
+                check.push(
+                    "config::invalid-tag-pattern",
+                    error,
+                    rule_meta.array_item("tag_patterns", pattern_index),
+                    Some(
+                        "write a short tag pattern without `refs/tags/`, such as `v*`".to_string(),
+                    ),
+                );
+            }
+        }
+        for (pattern_index, pattern) in exclude.iter().enumerate() {
+            if let Err(error) = crate::rules::validate_exclude_pattern(&name, pattern) {
+                check.push(
+                    "config::invalid-exclude-pattern",
+                    error,
+                    rule_meta.array_item("exclude", pattern_index),
+                    Some(
+                        "write full ref glob patterns starting with `refs/`, such as `refs/heads/release/next`"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        if !branch_name_patterns.is_empty() {
+            if !has_branch_target {
+                check.push(
+                    "config::branch-only-field",
+                    format!("rule `{name}` branch_name_patterns requires a branch target"),
+                    rule_meta.field("branch_name_patterns"),
+                    Some(
+                        "add `default_branch = true` or `branch_patterns`, or remove `branch_name_patterns`"
+                            .to_string(),
+                    ),
+                );
+            }
+            for (pattern_index, pattern) in branch_name_patterns.iter().enumerate() {
+                if let Err(error) =
+                    crate::rules::validate_regex_pattern("branch_name_patterns", pattern)
+                {
+                    check.push(
+                        "config::invalid-regex",
+                        error,
+                        rule_meta.array_item("branch_name_patterns", pattern_index),
+                        Some(
+                            "use a valid Rust regex; branch name patterns are full-match allowlists"
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(metadata) = commit_metadata {
+            if !has_branch_target {
+                check.push(
+                    "config::branch-only-field",
+                    format!("rule `{name}` commit_metadata requires a branch target"),
+                    rule_meta.field("commit_metadata"),
+                    Some(
+                        "add `default_branch = true` or `branch_patterns`, or remove `commit_metadata`"
+                            .to_string(),
+                    ),
+                );
+            }
+            if metadata.is_empty() {
+                check.push(
+                    "config::empty-commit-metadata",
+                    format!("rule `{name}` commit_metadata must configure at least one pattern"),
+                    rule_meta.field("commit_metadata"),
+                    Some(
+                        "add at least one commit metadata pattern such as `author_email` or `message_subject`, or remove `commit_metadata`"
+                            .to_string(),
+                    ),
+                );
+            }
+            for field in COMMIT_METADATA_FIELDS {
+                let field = *field;
+                let values = rule_string_array(metadata, field);
+                for (pattern_index, pattern) in values.iter().enumerate() {
+                    let label = format!("commit_metadata.{field}");
+                    if let Err(error) = crate::rules::validate_regex_pattern(&label, pattern) {
+                        check.push(
+                            "config::invalid-regex",
+                            error,
+                            rule_meta.array_item(&label, pattern_index),
+                            Some(format!(
+                                "use a valid Rust regex; `{label}` patterns are full-match allowlists"
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+        if name_is_valid {
+            if let Some(first_range) = seen_names.get(&name).cloned() {
+                let mut diagnostic = diagnostic_at(
+                    Stage::Semantic,
+                    "config::duplicate-rule-name",
+                    format!("duplicate rule name `{name}`"),
+                    check.file,
+                    check.source,
+                    rule_meta.field("name"),
+                );
+                diagnostic.help = Some("rename or remove the duplicate rule".to_string());
+                diagnostic.related.push(RelatedLocation {
+                    location: location_at(check.file, check.source, first_range),
+                    message: format!("rule `{name}` is first declared here"),
+                });
+                check.diagnostics.push(diagnostic);
+            } else {
+                seen_names.insert(name.clone(), rule_meta.field("name"));
+            }
+        }
+        if check.diagnostics.len() == rule_before
+            && let Some(enforcement) = enforcement
+            && let Some(default_branch) = default_branch
+            && let Err(error) = crate::rules::validate_rule_for_repo_values(
+                &raw_name,
+                enforcement.is_active(),
+                crate::rules::RuleMatchPatterns {
+                    default_branch: default_branch_enabled,
+                    branch_patterns: &branch_patterns,
+                    tag_patterns: &tag_patterns,
+                    exclude: &exclude,
+                    branch_name_patterns: &branch_name_patterns,
+                },
+                default_branch,
+            )
+        {
+            check.push(
+                "config::rule-default-branch-mismatch",
+                error,
+                rule_meta.field("branch_name_patterns"),
+                Some(
+                    "update the rule's branch_name_patterns or the repository's default branch"
+                        .to_string(),
+                ),
+            );
+        }
+    }
 }
 
 fn validate_repo_defaults(
@@ -2670,5 +3030,856 @@ title = "grit"
                 .expect("diagnostics")
                 .is_empty()
         );
+    }
+
+    fn org_files_with_rule(repo: &str, content: &str) -> BTreeMap<String, String> {
+        let mut config = org_files();
+        config.insert(format!("rules/{repo}.toml"), content.to_string());
+        config
+    }
+
+    const FULL_RULE_FILE: &str = r#"
+[[rule]]
+name = "everything"
+enforcement = "active"
+default_branch = true
+branch_patterns = ["release/*"]
+tag_patterns = ["v*"]
+exclude = ["refs/heads/release/next"]
+block_force_push = true
+restrict_creations = true
+restrict_updates = true
+restrict_deletions = true
+branch_name_patterns = ["^trunk$", "^release/[0-9]+$"]
+
+[rule.commit_metadata]
+author_email = ["^.+@simonshine\\.dk$"]
+committer_email = ["^.+@simonshine\\.dk$"]
+author_name = ["^Simon Shine$"]
+committer_name = ["^Simon Shine$"]
+message_subject = ["^(feat|fix): .+"]
+message_body = ["^.+$"]
+"#;
+
+    #[test]
+    fn valid_rules_file_with_all_fields_and_commit_metadata_passes() {
+        let config = org_files_with_rule("widget", FULL_RULE_FILE);
+        let report = validate_config_files(ConfigKind::Org, &config);
+        assert!(report.is_valid(), "{}", report.render_human());
+        let parsed = crate::rules::parse_rule_file("rules/widget.toml", FULL_RULE_FILE)
+            .expect("valid rule file");
+        assert_eq!(parsed.rules.len(), 1);
+        let rule = &parsed.rules[0];
+        assert_eq!(rule.name, "everything");
+        assert!(rule.is_active());
+        assert!(rule.default_branch);
+        assert_eq!(rule.branch_patterns, vec!["release/*"]);
+        assert_eq!(rule.tag_patterns, vec!["v*"]);
+        assert_eq!(rule.exclude, vec!["refs/heads/release/next"]);
+        assert!(rule.block_force_push);
+        assert!(rule.restrict_creations);
+        assert!(rule.restrict_updates);
+        assert!(rule.restrict_deletions);
+        assert_eq!(
+            rule.branch_name_patterns,
+            vec!["^trunk$", "^release/[0-9]+$"]
+        );
+        let metadata = rule.commit_metadata.as_ref().expect("commit metadata");
+        assert_eq!(metadata.author_email, vec!["^.+@simonshine\\.dk$"]);
+        assert_eq!(metadata.committer_email, vec!["^.+@simonshine\\.dk$"]);
+        assert_eq!(metadata.author_name, vec!["^Simon Shine$"]);
+        assert_eq!(metadata.committer_name, vec!["^Simon Shine$"]);
+        assert_eq!(metadata.message_subject, vec!["^(feat|fix): .+"]);
+        assert_eq!(metadata.message_body, vec!["^.+$"]);
+    }
+
+    #[test]
+    fn rules_layout_reports_invalid_paths_names_and_unknown_repositories() {
+        let valid_rule = "[[rule]]\nname = \"x\"\ndefault_branch = true\nblock_force_push = true\n";
+        let mut config = org_files();
+        config.insert(
+            "rules/nested/widget.toml".to_string(),
+            valid_rule.to_string(),
+        );
+        config.insert("rules/bad name.toml".to_string(), valid_rule.to_string());
+        config.insert("rules/missing.toml".to_string(), valid_rule.to_string());
+        let report = validate_config_files(ConfigKind::Org, &config);
+        let invalid_path = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::invalid-rule-path")
+            .expect("invalid rule path");
+        assert_eq!(invalid_path.stage, Stage::Layout);
+        assert!(invalid_path.message.contains("rules/nested/widget.toml"));
+        assert!(
+            invalid_path
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("rules/<name>.toml"))
+        );
+        assert!(invalid_path.location.is_some());
+
+        let invalid_name = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| {
+                diagnostic.code == "config::invalid-repo-name"
+                    && diagnostic
+                        .location
+                        .as_ref()
+                        .is_some_and(|location| location.file == "rules/bad name.toml")
+            })
+            .expect("invalid rule name");
+        assert_eq!(invalid_name.stage, Stage::Layout);
+        assert!(invalid_name.message.contains("bad name"));
+        assert!(invalid_name.help.is_some());
+
+        let unknown_repo = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::unknown-rule-repository")
+            .expect("unknown rule repository");
+        assert_eq!(unknown_repo.stage, Stage::Semantic);
+        assert!(
+            unknown_repo
+                .message
+                .contains("undefined repository `missing`")
+        );
+        assert!(
+            unknown_repo
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("repos/missing.toml"))
+        );
+        assert_eq!(
+            unknown_repo.location.as_ref().map(|location| location.line),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn rules_schema_reports_unknown_fields_with_nearest_suggestions() {
+        let config = org_files_with_rule(
+            "widget",
+            r#"
+rules = []
+
+[[rule]]
+name = "typo"
+enforcement = "active"
+default_branch = true
+block_force_push = true
+default_branhc = true
+
+[rule.commit_metadata]
+author_emai = ["^.+@simonshine\\.dk$"]
+"#,
+        );
+        let report = validate_config_files(ConfigKind::Org, &config);
+        let unknown = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::unknown-field")
+            .collect::<Vec<_>>();
+        assert_eq!(unknown.len(), 3, "{}", report.render_human());
+        for diagnostic in &unknown {
+            assert_eq!(diagnostic.stage, Stage::Schema);
+            assert!(diagnostic.location.is_some());
+            assert!(diagnostic.context.is_some());
+        }
+        let top = unknown
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains("`rules`"))
+            .expect("top-level unknown field");
+        assert!(
+            top.help
+                .as_deref()
+                .is_some_and(|help| help.contains("`rule`"))
+        );
+        let rule = unknown
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains("`default_branhc`"))
+            .expect("rule unknown field");
+        assert!(rule.message.contains("rule[0]"));
+        assert!(
+            rule.help
+                .as_deref()
+                .is_some_and(|help| help.contains("`default_branch`"))
+        );
+        let metadata = unknown
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains("`author_emai`"))
+            .expect("metadata unknown field");
+        assert!(metadata.message.contains("rule[0].commit_metadata"));
+        assert!(
+            metadata
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("`author_email`"))
+        );
+    }
+
+    #[test]
+    fn rules_schema_reports_missing_name_rule_array_and_wrong_types() {
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                "[[rule]]\nenforcement = \"active\"\ndefault_branch = true\nblock_force_push = true\n",
+            ),
+        );
+        let missing_name = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::missing-field")
+            .expect("missing rule name");
+        assert_eq!(missing_name.stage, Stage::Schema);
+        assert!(
+            missing_name
+                .message
+                .contains("missing required field `name` in `rule[0]`")
+        );
+        assert!(missing_name.help.is_some());
+        assert!(missing_name.location.is_some());
+
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule("widget", "# no rules here\n"),
+        );
+        let missing_rules = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::missing-field")
+            .expect("missing rule array");
+        assert_eq!(missing_rules.stage, Stage::Schema);
+        assert!(missing_rules.message.contains("`rule`"));
+        assert!(
+            missing_rules
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("[[rule]]"))
+        );
+        assert_eq!(
+            missing_rules
+                .location
+                .as_ref()
+                .map(|location| location.file.as_str()),
+            Some("rules/widget.toml")
+        );
+
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                r#"
+[[rule]]
+name = 42
+enforcement = 1
+default_branch = "yes"
+branch_patterns = "main"
+tag_patterns = [1]
+block_force_push = "no"
+
+[rule.commit_metadata]
+author_email = "x"
+"#,
+            ),
+        );
+        let wrong_type = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::wrong-type")
+            .collect::<Vec<_>>();
+        assert!(wrong_type.len() >= 7, "{}", report.render_human());
+        for diagnostic in &wrong_type {
+            assert_eq!(diagnostic.stage, Stage::Schema);
+            assert!(diagnostic.help.is_some());
+            assert!(diagnostic.location.is_some());
+            assert!(diagnostic.context.is_some());
+        }
+        for expected in [
+            "`rule[0].name` must be a string",
+            "`rule[0].enforcement` must be a string",
+            "`rule[0].default_branch` must be a boolean",
+            "`rule[0].branch_patterns` must be an array of strings",
+            "`rule[0].tag_patterns[0]` must be a string",
+            "`rule[0].block_force_push` must be a boolean",
+            "`rule[0].commit_metadata.author_email` must be an array of strings",
+        ] {
+            assert!(
+                wrong_type
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains(expected)),
+                "missing wrong-type diagnostic containing `{expected}` in:\n{}",
+                report.render_human()
+            );
+        }
+    }
+
+    #[test]
+    fn rules_semantics_report_enforcement_targets_and_restrictions() {
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                r#"
+[[rule]]
+name = "bad-enforcement"
+enforcement = "actve"
+default_branch = true
+block_force_push = true
+
+[[rule]]
+name = "no-target"
+enforcement = "active"
+restrict_deletions = true
+
+[[rule]]
+name = "no-restrictions"
+enforcement = "active"
+default_branch = true
+
+[[rule]]
+name = "   "
+enforcement = "active"
+default_branch = true
+block_force_push = true
+"#,
+            ),
+        );
+        let enforcement = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::invalid-enforcement")
+            .expect("invalid enforcement");
+        assert_eq!(enforcement.stage, Stage::Semantic);
+        assert!(enforcement.message.contains("`actve`"));
+        let help = enforcement.help.as_deref().expect("enforcement help");
+        assert!(help.contains("`active`"), "help: {help}");
+        assert!(help.contains("`disabled`"), "help: {help}");
+        assert!(help.contains("did you mean `active`?"), "help: {help}");
+        assert!(enforcement.context.is_some());
+
+        let no_target = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::missing-rule-target")
+            .expect("missing target");
+        assert_eq!(no_target.stage, Stage::Semantic);
+        assert!(no_target.message.contains("no-target"));
+        assert!(no_target.message.contains("branch_patterns"));
+        assert!(
+            no_target
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("default_branch = true"))
+        );
+        assert!(no_target.context.is_some());
+
+        let no_restriction = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::missing-rule-restriction")
+            .expect("missing restriction");
+        assert_eq!(no_restriction.stage, Stage::Semantic);
+        assert!(no_restriction.message.contains("defines no restrictions"));
+        assert!(
+            no_restriction
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("block_force_push"))
+        );
+
+        let empty_name = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::invalid-rule-name")
+            .expect("invalid rule name");
+        assert_eq!(empty_name.stage, Stage::Semantic);
+        assert!(empty_name.message.contains("must not be empty"));
+        assert!(empty_name.help.is_some());
+    }
+
+    #[test]
+    fn rules_semantics_report_invalid_patterns_and_empty_arrays() {
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                r#"
+[[rule]]
+name = "patterns"
+default_branch = true
+block_force_push = true
+branch_patterns = ["refs/heads/main", ""]
+tag_patterns = ["refs/tags/v1"]
+exclude = ["main", ""]
+
+[[rule]]
+name = "empty-arrays"
+default_branch = true
+block_force_push = true
+branch_patterns = []
+tag_patterns = []
+exclude = []
+branch_name_patterns = []
+
+[rule.commit_metadata]
+author_email = []
+"#,
+            ),
+        );
+        let branch_patterns = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::invalid-branch-pattern")
+            .collect::<Vec<_>>();
+        assert_eq!(branch_patterns.len(), 2);
+        assert!(branch_patterns.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("without the `refs/heads/` prefix")
+        }));
+        assert!(
+            branch_patterns
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("must not be empty"))
+        );
+        for diagnostic in &branch_patterns {
+            assert!(diagnostic.help.is_some());
+            assert!(diagnostic.context.is_some());
+        }
+
+        let tag_patterns = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::invalid-tag-pattern")
+            .expect("invalid tag pattern");
+        assert!(tag_patterns.message.contains("refs/tags/"));
+        assert_eq!(tag_patterns.stage, Stage::Semantic);
+
+        let exclude = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::invalid-exclude-pattern")
+            .collect::<Vec<_>>();
+        assert_eq!(exclude.len(), 2);
+        for diagnostic in &exclude {
+            assert!(diagnostic.message.contains("exclude pattern"));
+            assert!(diagnostic.help.is_some());
+        }
+
+        let empty_arrays = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::empty-array")
+            .collect::<Vec<_>>();
+        assert_eq!(empty_arrays.len(), 5, "{}", report.render_human());
+        for expected in [
+            "`branch_patterns`",
+            "`tag_patterns`",
+            "`exclude`",
+            "`branch_name_patterns`",
+            "`commit_metadata.author_email`",
+        ] {
+            let diagnostic = empty_arrays
+                .iter()
+                .find(|diagnostic| diagnostic.message.contains(expected))
+                .unwrap_or_else(|| panic!("missing empty-array diagnostic for {expected}"));
+            assert_eq!(diagnostic.stage, Stage::Semantic);
+            assert!(diagnostic.message.contains("must not be an empty array"));
+            assert!(diagnostic.help.is_some());
+            assert!(diagnostic.context.is_some());
+        }
+    }
+
+    #[test]
+    fn rules_semantics_report_invalid_regexes_for_all_metadata_fields() {
+        let config = org_files_with_rule(
+            "widget",
+            r#"
+[[rule]]
+name = "regexes"
+enforcement = "active"
+default_branch = true
+restrict_creations = true
+branch_name_patterns = ["^trunk$", "(["]
+
+[rule.commit_metadata]
+author_email = ["(["]
+committer_email = ["(["]
+author_name = ["(["]
+committer_name = ["(["]
+message_subject = ["(["]
+message_body = ["(["]
+"#,
+        );
+        let report = validate_config_files(ConfigKind::Org, &config);
+        let invalid = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::invalid-regex")
+            .collect::<Vec<_>>();
+        assert_eq!(invalid.len(), 7, "{}", report.render_human());
+        let mut lines = BTreeSet::new();
+        for diagnostic in &invalid {
+            assert_eq!(diagnostic.stage, Stage::Semantic);
+            assert!(diagnostic.message.contains("has invalid regex `([`"));
+            assert!(
+                diagnostic
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("Rust regex")),
+                "help: {:?}",
+                diagnostic.help
+            );
+            let location = diagnostic.location.as_ref().expect("regex location");
+            assert_eq!(location.file, "rules/widget.toml");
+            assert!(location.line > 1);
+            assert!(diagnostic.context.is_some());
+            lines.insert(location.line);
+        }
+        assert_eq!(lines.len(), 7);
+        for label in [
+            "branch_name_patterns",
+            "commit_metadata.author_email",
+            "commit_metadata.committer_email",
+            "commit_metadata.author_name",
+            "commit_metadata.committer_name",
+            "commit_metadata.message_subject",
+            "commit_metadata.message_body",
+        ] {
+            assert!(
+                invalid
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains(label)),
+                "missing invalid-regex diagnostic for {label} in:\n{}",
+                report.render_human()
+            );
+        }
+
+        let empty_regex = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                r#"
+[[rule]]
+name = "empty-regex"
+default_branch = true
+block_force_push = true
+branch_name_patterns = [""]
+"#,
+            ),
+        );
+        let diagnostic = empty_regex
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::invalid-regex")
+            .expect("empty regex diagnostic");
+        assert!(diagnostic.message.contains("empty regex"));
+        assert!(diagnostic.help.is_some());
+    }
+
+    #[test]
+    fn tag_only_rule_rejects_branch_only_fields() {
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                r#"
+[[rule]]
+name = "tag-only"
+enforcement = "active"
+tag_patterns = ["v*"]
+restrict_deletions = true
+branch_name_patterns = ["^trunk$"]
+
+[rule.commit_metadata]
+author_email = ["^.+@simonshine\\.dk$"]
+"#,
+            ),
+        );
+        let branch_only = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "config::branch-only-field")
+            .collect::<Vec<_>>();
+        assert_eq!(branch_only.len(), 2, "{}", report.render_human());
+        assert!(
+            branch_only
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("branch_name_patterns"))
+        );
+        assert!(
+            branch_only
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("commit_metadata"))
+        );
+        for diagnostic in &branch_only {
+            assert_eq!(diagnostic.stage, Stage::Semantic);
+            assert!(diagnostic.message.contains("requires a branch target"));
+            assert!(
+                diagnostic
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("default_branch = true"))
+            );
+            assert!(diagnostic.context.is_some());
+        }
+    }
+
+    #[test]
+    fn rules_semantics_report_default_branch_mismatch_against_effective_branch() {
+        let mut config = org_files_with_rule(
+            "widget",
+            r#"
+[[rule]]
+name = "default-only-trunk"
+enforcement = "active"
+default_branch = true
+branch_name_patterns = ["^trunk$"]
+block_force_push = true
+"#,
+        );
+        // Removing the repository override makes `widget` inherit `main` from
+        // `defaults.toml`, so the rule's `^trunk$` allowlist no longer matches.
+        config.insert(
+            "repos/widget.toml".to_string(),
+            "[repo]\nstorage_key = \"repo-widget\"\nextends = \"base\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &config);
+        let mismatch = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::rule-default-branch-mismatch")
+            .expect("default branch mismatch");
+        assert_eq!(mismatch.stage, Stage::Semantic);
+        assert_eq!(
+            mismatch.message,
+            "rule `default-only-trunk` default branch `main` does not match branch_name_patterns"
+        );
+        assert!(
+            mismatch
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("branch_name_patterns"))
+        );
+        let location = mismatch.location.as_ref().expect("mismatch location");
+        assert_eq!(location.file, "rules/widget.toml");
+        assert!(location.line > 1);
+        assert!(mismatch.context.is_some());
+    }
+
+    #[test]
+    fn duplicate_rule_names_report_related_first_location() {
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                r#"
+[[rule]]
+name = "duplicate"
+enforcement = "active"
+default_branch = true
+block_force_push = true
+
+[[rule]]
+name = " duplicate "
+enforcement = "active"
+default_branch = true
+block_force_push = true
+"#,
+            ),
+        );
+        let duplicate = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::duplicate-rule-name")
+            .expect("duplicate rule name");
+        assert_eq!(duplicate.stage, Stage::Semantic);
+        assert_eq!(duplicate.message, "duplicate rule name `duplicate`");
+        assert!(duplicate.help.is_some());
+        let location = duplicate.location.as_ref().expect("duplicate location");
+        assert_eq!(location.file, "rules/widget.toml");
+        assert_eq!(duplicate.related.len(), 1);
+        let first = &duplicate.related[0];
+        assert!(first.message.contains("first declared here"));
+        assert_eq!(first.location.file, "rules/widget.toml");
+        assert!(first.location.line < location.line);
+    }
+
+    #[test]
+    fn multiple_rule_errors_in_one_file_are_reported_and_rendered() {
+        let report = validate_config_files(
+            ConfigKind::Org,
+            &org_files_with_rule(
+                "widget",
+                r#"
+[[rule]]
+name = "bundled"
+enforcement = "sometimes"
+default_branch = true
+branch_name_patterns = ["^trunk$", "(["]
+
+[[rule]]
+name = "empty"
+"#,
+            ),
+        );
+        assert!(!report.is_valid());
+        let codes = report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect::<Vec<_>>();
+        assert!(codes.contains(&"config::invalid-enforcement"));
+        assert!(codes.contains(&"config::invalid-regex"));
+        assert!(codes.contains(&"config::missing-rule-target"));
+        assert!(codes.contains(&"config::missing-rule-restriction"));
+        assert!(report.error_count() >= 4, "{}", report.render_human());
+        let rendered = report.render_human();
+        assert!(rendered.contains("error[config::invalid-enforcement]"));
+        assert!(rendered.contains("error[config::invalid-regex]"));
+        assert!(rendered.contains("--> rules/widget.toml:"));
+        let json: serde_json::Value =
+            serde_json::from_str(&report.render_json()).expect("valid report json");
+        assert!(
+            json["diagnostics"]
+                .as_array()
+                .is_some_and(|diagnostics| diagnostics.len() >= 4)
+        );
+    }
+
+    #[test]
+    fn rule_validation_agrees_with_parse_rule_file_authority() {
+        let cases = [
+            FULL_RULE_FILE,
+            "[[rule]]\nname = \"ok\"\ndefault_branch = true\nblock_force_push = true\n",
+            "[[rule]]\nname = \"tag-ok\"\ntag_patterns = [\"v*\"]\nrestrict_deletions = true\n",
+            "[[rule]]\nname = \"bad-enforcement\"\nenforcement = \"sometimes\"\ndefault_branch = true\nblock_force_push = true\n",
+            "[[rule]]\nname = \"no-target\"\nrestrict_deletions = true\n",
+            "[[rule]]\nname = \"no-restriction\"\ndefault_branch = true\n",
+            "[[rule]]\nname = \"   \"\ndefault_branch = true\nblock_force_push = true\n",
+            "[[rule]]\nname = \"bad-regex\"\ndefault_branch = true\nblock_force_push = true\nbranch_name_patterns = [\"([\"]\n",
+            "[[rule]]\nname = \"bad-meta-regex\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\nauthor_email = [\"([\"]\n",
+            "[[rule]]\nname = \"empty-meta\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\n",
+            "[[rule]]\nname = \"empty-array\"\ndefault_branch = true\nblock_force_push = true\nbranch_patterns = []\n",
+            "[[rule]]\nname = \"empty-meta-array\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\nauthor_email = []\n",
+            "[[rule]]\nname = \"tag-branch-name\"\ntag_patterns = [\"v*\"]\nrestrict_deletions = true\nbranch_name_patterns = [\"^main$\"]\n",
+            "[[rule]]\nname = \"tag-metadata\"\ntag_patterns = [\"v*\"]\nrestrict_deletions = true\n[rule.commit_metadata]\nauthor_email = [\"^.+$\"]\n",
+            "[[rule]]\nname = \"dup\"\ndefault_branch = true\nblock_force_push = true\n[[rule]]\nname = \"dup\"\ndefault_branch = true\nblock_force_push = true\n",
+            "[[rule]]\nname = \"prefixed\"\ndefault_branch = true\nblock_force_push = true\nbranch_patterns = [\"refs/heads/main\"]\n",
+            "[[rule]]\nname = \"bad-exclude\"\ndefault_branch = true\nblock_force_push = true\nexclude = [\"main\"]\n",
+            "[[rule]]\nname = \"unknown\"\ndefault_branch = true\nblock_force_push = true\nbogus = true\n",
+            "[[rule]]\ndefault_branch = true\nblock_force_push = true\n",
+            "[[rule]]\nname = \"wrong-type\"\ndefault_branch = \"yes\"\nblock_force_push = true\n",
+            "",
+            "rule = []\n",
+        ];
+        for source in cases {
+            let report =
+                validate_config_files(ConfigKind::Org, &org_files_with_rule("widget", source));
+            let parsed_ok = crate::rules::parse_rule_file("rules/widget.toml", source).is_ok();
+            assert_eq!(
+                report.is_valid(),
+                parsed_ok,
+                "validation drifted for source:\n{source}\nreport:\n{}",
+                report.render_human()
+            );
+        }
+    }
+
+    #[test]
+    fn immutable_releases_valid_values_pass_and_wrong_types_fail() {
+        let mut org = org_files();
+        org.insert(
+            DEFAULTS_FILE.to_string(),
+            "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\nimmutable_releases = true\n".to_string(),
+        );
+        org.insert(
+            "repos/widget.toml".to_string(),
+            "[repo]\nstorage_key = \"repo-widget\"\nextends = \"base\"\ndefault_branch = \"trunk\"\nimmutable_releases = false\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &org);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let mut root = root_files();
+        root.insert(
+            ROOT_REPO_DEFAULTS_FILE.to_string(),
+            "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\nimmutable_releases = true\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let cases = [
+            (
+                ConfigKind::Root,
+                {
+                    let mut files = root_files();
+                    files.insert(
+                        ROOT_REPO_DEFAULTS_FILE.to_string(),
+                        "[repo]\nimmutable_releases = \"yes\"\n".to_string(),
+                    );
+                    files
+                },
+                ROOT_REPO_DEFAULTS_FILE,
+            ),
+            (
+                ConfigKind::Org,
+                {
+                    let mut files = org_files();
+                    files.insert(
+                        DEFAULTS_FILE.to_string(),
+                        "[repo]\nimmutable_releases = 1\n".to_string(),
+                    );
+                    files
+                },
+                DEFAULTS_FILE,
+            ),
+            (
+                ConfigKind::Org,
+                {
+                    let mut files = org_files();
+                    files.insert(
+                        "repos/widget.toml".to_string(),
+                        "[repo]\nstorage_key = \"repo-widget\"\nimmutable_releases = [true]\n"
+                            .to_string(),
+                    );
+                    files
+                },
+                "repos/widget.toml",
+            ),
+        ];
+        for (kind, files, path) in cases {
+            let report = validate_config_files(kind, &files);
+            let diagnostic = report
+                .diagnostics
+                .iter()
+                .find(|diagnostic| {
+                    diagnostic.code == "config::wrong-type"
+                        && diagnostic.message.contains("immutable_releases")
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing immutable_releases type error for {path}:\n{}",
+                        report.render_human()
+                    )
+                });
+            assert_eq!(diagnostic.stage, Stage::Schema);
+            assert!(
+                diagnostic
+                    .message
+                    .contains("`repo.immutable_releases` must be a boolean")
+            );
+            assert!(diagnostic.help.is_some());
+            assert_eq!(
+                diagnostic
+                    .location
+                    .as_ref()
+                    .map(|location| location.file.as_str()),
+                Some(path)
+            );
+            assert!(diagnostic.context.is_some());
+        }
     }
 }

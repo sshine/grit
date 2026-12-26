@@ -49,6 +49,29 @@ const VALID_ORG_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+const VALID_RULES_FILE: &str = r#"
+[[rule]]
+name = "everything"
+enforcement = "active"
+default_branch = true
+branch_patterns = ["release/*"]
+tag_patterns = ["v*"]
+exclude = ["refs/heads/release/next"]
+block_force_push = true
+restrict_creations = true
+restrict_updates = true
+restrict_deletions = true
+branch_name_patterns = ["^main$", "^release/[0-9]+$"]
+
+[rule.commit_metadata]
+author_email = ["^.+@simonshine\\.dk$"]
+committer_email = ["^.+@simonshine\\.dk$"]
+author_name = ["^Simon Shine$"]
+committer_name = ["^Simon Shine$"]
+message_subject = ["^(feat|fix): .+"]
+message_body = ["^.+$"]
+"#;
+
 const VALID_ROOT_FILES: &[(&str, &str)] = &[
     (
         "config.toml",
@@ -311,6 +334,284 @@ async fn hook_rejection_report_matches_cli_report() -> Result<()> {
         .err()
         .unwrap_or_default();
     ensure!(files.contains("error[config::unknown-action]"));
+    Ok(())
+}
+
+#[test]
+fn cli_and_validate_org_files_accept_rules_with_all_fields_and_immutable_releases() -> Result<()> {
+    let files = [
+        VALID_ORG_FILES[0],
+        (
+            DEFAULTS_FILE,
+            "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\nimmutable_releases = true\n",
+        ),
+        (
+            "repos/widget.toml",
+            "[repo]\nstorage_key = \"repo-widget\"\nvisibility = \"public\"\nimmutable_releases = false\n",
+        ),
+        (
+            "repos/_config.toml",
+            "[repo]\nstorage_key = \"repo-config\"\nvisibility = \"private\"\nimmutable_releases = true\n",
+        ),
+        ("rules/widget.toml", VALID_RULES_FILE),
+    ];
+    let dir = tempfile::tempdir()?;
+    write_tree(dir.path(), &files)?;
+    let output = run_grit_validate(&[dir.path().to_str().unwrap_or(".")])?;
+    ensure!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        stdout.contains("Configuration is valid (org)"),
+        "stdout: {stdout}"
+    );
+    ensure!(output.stderr.is_empty());
+
+    let output = run_grit_validate(&[dir.path().to_str().unwrap_or("."), "--format", "json"])?;
+    ensure!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(json["kind"] == "org");
+    ensure!(json["diagnostics"].as_array().is_some_and(Vec::is_empty));
+
+    let map: BTreeMap<String, String> = files
+        .iter()
+        .map(|(path, content)| ((*path).to_string(), (*content).to_string()))
+        .collect();
+    let resolved = config_files::validate_org_files(&map).map_err(|error| anyhow!(error))?;
+    let widget = resolved
+        .repos
+        .get("widget")
+        .ok_or_else(|| anyhow!("widget repo missing"))?;
+    ensure_eq_rules(&widget.rules)?;
+    ensure!(!widget.immutable_releases);
+    let config = resolved
+        .repos
+        .get(CONFIG_REPO)
+        .ok_or_else(|| anyhow!("_config repo missing"))?;
+    ensure!(config.immutable_releases);
+
+    let root_dir = tempfile::tempdir()?;
+    write_tree(
+        root_dir.path(),
+        &[
+            VALID_ROOT_FILES[0],
+            VALID_ROOT_FILES[1],
+            (
+                "repo-defaults.toml",
+                "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\nimmutable_releases = true\n",
+            ),
+            VALID_ROOT_FILES[3],
+        ],
+    )?;
+    let output = run_grit_validate(&[root_dir.path().to_str().unwrap_or(".")])?;
+    ensure!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        stdout.contains("Configuration is valid (root)"),
+        "stdout: {stdout}"
+    );
+    Ok(())
+}
+
+fn ensure_eq_rules(rules: &[grit::rules::RuleSpec]) -> Result<()> {
+    ensure!(rules.len() == 1);
+    let rule = &rules[0];
+    ensure!(rule.name == "everything");
+    ensure!(rule.is_active());
+    ensure!(rule.default_branch);
+    ensure!(rule.branch_patterns == ["release/*"]);
+    ensure!(rule.tag_patterns == ["v*"]);
+    ensure!(rule.exclude == ["refs/heads/release/next"]);
+    ensure!(rule.block_force_push);
+    ensure!(rule.restrict_creations);
+    ensure!(rule.restrict_updates);
+    ensure!(rule.restrict_deletions);
+    ensure!(rule.branch_name_patterns == ["^main$", "^release/[0-9]+$"]);
+    let metadata = rule
+        .commit_metadata
+        .as_ref()
+        .ok_or_else(|| anyhow!("commit_metadata missing"))?;
+    ensure!(metadata.author_email == ["^.+@simonshine\\.dk$"]);
+    ensure!(metadata.committer_email == ["^.+@simonshine\\.dk$"]);
+    ensure!(metadata.author_name == ["^Simon Shine$"]);
+    ensure!(metadata.committer_name == ["^Simon Shine$"]);
+    ensure!(metadata.message_subject == ["^(feat|fix): .+"]);
+    ensure!(metadata.message_body == ["^.+$"]);
+    Ok(())
+}
+
+#[test]
+fn cli_and_validate_org_files_report_immutable_releases_wrong_type() -> Result<()> {
+    let files = [
+        VALID_ORG_FILES[0],
+        (
+            DEFAULTS_FILE,
+            "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\nimmutable_releases = \"yes\"\n",
+        ),
+        VALID_ORG_FILES[2],
+        VALID_ORG_FILES[3],
+    ];
+    let dir = tempfile::tempdir()?;
+    write_tree(dir.path(), &files)?;
+    let output = run_grit_validate(&[dir.path().to_str().unwrap_or("."), "--format", "json"])?;
+    ensure!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    let diagnostic = json["diagnostics"]
+        .as_array()
+        .ok_or_else(|| anyhow!("diagnostics missing"))?
+        .iter()
+        .find(|diagnostic| {
+            diagnostic["code"] == "config::wrong-type"
+                && diagnostic["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("immutable_releases"))
+        })
+        .ok_or_else(|| anyhow!("immutable_releases wrong-type diagnostic missing: {json}"))?;
+    ensure!(diagnostic["stage"] == "schema");
+    ensure!(
+        diagnostic["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("`repo.immutable_releases` must be a boolean"))
+    );
+    ensure!(
+        diagnostic["help"]
+            .as_str()
+            .is_some_and(|help| help.contains("true") && help.contains("false"))
+    );
+    ensure!(diagnostic["location"]["file"] == DEFAULTS_FILE);
+
+    let map: BTreeMap<String, String> = files
+        .iter()
+        .map(|(path, content)| ((*path).to_string(), (*content).to_string()))
+        .collect();
+    let error = config_files::validate_org_files(&map).expect_err("invalid immutable_releases");
+    ensure!(error.contains("error[config::wrong-type]"));
+    ensure!(error.contains("immutable_releases"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hook_rejection_for_invalid_rules_file_matches_cli_report() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    grant_org_repo_admin(&harness.store, &org, "user:alice")?;
+    harness.state.gitops.initialize(None).await?;
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let head = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .last()
+        .map(|commit| commit.id.clone())
+        .ok_or_else(|| anyhow!("missing config head"))?;
+    let latest = harness.backend.latest_files(&config_repo.storage_key);
+    let invalid_rules = r#"
+[[rule]]
+name = "broken"
+enforcement = "sometimes"
+default_branch = true
+branch_name_patterns = ["^main$", "(["]
+block_force_push = true
+"#;
+    let mut new_files: BTreeMap<String, String> = latest
+        .iter()
+        .filter(|(path, _)| path.ends_with(".toml"))
+        .map(|(path, content)| Ok((path.clone(), String::from_utf8(content.clone())?)))
+        .collect::<Result<_>>()?;
+    new_files.insert("rules/_config.toml".to_string(), invalid_rules.to_string());
+
+    let tempdir = tempfile::tempdir()?;
+    for (relative, content) in &new_files {
+        let path = tempdir.path().join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, content)?;
+    }
+    let cli = run_grit_validate(&[tempdir.path().to_str().unwrap_or(".")])?;
+    ensure!(!cli.status.success());
+    let cli_report = String::from_utf8_lossy(&cli.stderr).trim_end().to_string();
+    ensure!(
+        cli_report.contains("error[config::invalid-enforcement]"),
+        "cli report: {cli_report}"
+    );
+    ensure!(
+        cli_report.contains("error[config::invalid-regex]"),
+        "cli report: {cli_report}"
+    );
+    ensure!(
+        cli_report.contains("allowed values: `active`, `disabled`"),
+        "cli report: {cli_report}"
+    );
+    ensure!(
+        cli_report.contains("Stage 4 · Semantics"),
+        "cli report: {cli_report}"
+    );
+    let engine_report = grit::config_validate::validate_config_files(
+        grit::config_validate::ConfigKind::Org,
+        &new_files,
+    )
+    .render_human();
+    ensure_eq_reports(&cli_report, &engine_report)?;
+
+    let author = CommitIdentity {
+        name: "alice".to_string(),
+        email: "alice@oidc.invalid".to_string(),
+    };
+    let created = harness
+        .backend
+        .create_commit(
+            &config_repo.storage_key,
+            "refs/heads/main",
+            Some(ExpectedOld::Commit(head.clone())),
+            "Add invalid rules file",
+            &author,
+            vec![FileChange::Put {
+                path: "rules/_config.toml".to_string(),
+                content: invalid_rules.as_bytes().to_vec(),
+            }],
+        )
+        .await?;
+    let context = authorize_context(
+        &harness,
+        "/acme/_config",
+        Some("alice-owner"),
+        grit::proto::enroute::hook::v1alpha1::Access::Write,
+    )
+    .await?;
+    let refused = pre_receive(
+        &harness,
+        &config_repo.storage_key,
+        context,
+        vec![ref_command(
+            "refs/heads/main",
+            Some(&head),
+            Some(&created.commit_id),
+            false,
+        )],
+    )
+    .await?;
+    ensure_eq_reports(refused.judgements[0].reason.trim_end(), &cli_report)?;
+    ensure!(
+        refused.judgements[0]
+            .reason
+            .contains("error[config::invalid-enforcement]")
+    );
+
+    let files = config_files::validate_org_files(&new_files)
+        .err()
+        .unwrap_or_default();
+    ensure!(files.contains("error[config::invalid-enforcement]"));
+    ensure!(files.contains("error[config::invalid-regex]"));
     Ok(())
 }
 

@@ -8,8 +8,67 @@ use regex::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use toml::de::DeTable;
+
 use crate::enroute::CommitView;
 use crate::policy::ref_matches;
+
+/// Canonical field names of a rules file's top-level table.
+pub const RULE_FILE_FIELDS: &[&str] = &["rule"];
+/// Canonical field names of a `[[rule]]` table.
+pub const RULE_FIELDS: &[&str] = &[
+    "name",
+    "enforcement",
+    "default_branch",
+    "branch_patterns",
+    "tag_patterns",
+    "exclude",
+    "block_force_push",
+    "restrict_creations",
+    "restrict_updates",
+    "restrict_deletions",
+    "branch_name_patterns",
+    "commit_metadata",
+];
+/// Canonical field names of a `[rule.commit_metadata]` table.
+pub const COMMIT_METADATA_FIELDS: &[&str] = &[
+    "author_email",
+    "committer_email",
+    "author_name",
+    "committer_name",
+    "message_subject",
+    "message_body",
+];
+/// Rule fields whose values are arrays.
+pub const RULE_ARRAY_FIELDS: &[&str] = &[
+    "branch_patterns",
+    "tag_patterns",
+    "exclude",
+    "branch_name_patterns",
+];
+/// Rule fields whose values are booleans.
+pub const RULE_BOOL_FIELDS: &[&str] = &[
+    "default_branch",
+    "block_force_push",
+    "restrict_creations",
+    "restrict_updates",
+    "restrict_deletions",
+];
+/// Values accepted for `[[rule]].enforcement`.
+pub const RULE_ENFORCEMENT_VALUES: &[&str] = &["active", "disabled"];
+/// Maximum rule name length in characters after trimming.
+pub const RULE_NAME_MAX_CHARS: usize = 100;
+
+/// Owned or borrowed target and exclusion patterns used to match a rule
+/// against refs. Shared by typed rules and progressive config validation.
+#[derive(Clone, Copy, Debug)]
+pub struct RuleMatchPatterns<'a> {
+    pub default_branch: bool,
+    pub branch_patterns: &'a [String],
+    pub tag_patterns: &'a [String],
+    pub exclude: &'a [String],
+    pub branch_name_patterns: &'a [String],
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +76,19 @@ pub enum RuleEnforcement {
     Active,
     #[default]
     Disabled,
+}
+
+impl RuleEnforcement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RuleEnforcement::Active => "active",
+            RuleEnforcement::Disabled => "disabled",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, RuleEnforcement::Active)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -171,14 +243,7 @@ impl RuleSpec {
 
     pub fn validate(&self, context: &str) -> Result<(), String> {
         let name = self.name.trim();
-        if name.is_empty() {
-            return Err(format!("{context}: rule name must not be empty"));
-        }
-        if name.chars().count() > 100 {
-            return Err(format!(
-                "{context}: rule name `{name}` must be at most 100 characters"
-            ));
-        }
+        validate_rule_name_value(&self.name).map_err(|error| format!("{context}: {error}"))?;
         if !self.has_branch_target() && !self.has_tag_target() {
             return Err(format!(
                 "{context}: rule `{name}` must target default_branch, branch_patterns, or tag_patterns"
@@ -188,17 +253,16 @@ impl RuleSpec {
             return Err(format!("{context}: rule `{name}` defines no restrictions"));
         }
         for pattern in &self.branch_patterns {
-            validate_short_pattern("branch pattern", pattern, "refs/heads/", context)?;
+            validate_short_pattern("branch pattern", pattern, "refs/heads/")
+                .map_err(|error| format!("{context}: {error}"))?;
         }
         for pattern in &self.tag_patterns {
-            validate_short_pattern("tag pattern", pattern, "refs/tags/", context)?;
+            validate_short_pattern("tag pattern", pattern, "refs/tags/")
+                .map_err(|error| format!("{context}: {error}"))?;
         }
         for pattern in &self.exclude {
-            if pattern.trim().is_empty() || !pattern.starts_with("refs/") {
-                return Err(format!(
-                    "{context}: rule `{name}` exclude pattern `{pattern}` must be a full ref pattern starting with `refs/`"
-                ));
-            }
+            validate_exclude_pattern(name, pattern)
+                .map_err(|error| format!("{context}: {error}"))?;
         }
         if !self.branch_name_patterns.is_empty() {
             if !self.has_branch_target() {
@@ -220,55 +284,33 @@ impl RuleSpec {
     }
 
     pub fn validate_for_repo(&self, repo: &str, default_branch: &str) -> Result<(), String> {
-        if !self.is_active() || self.branch_name_patterns.is_empty() {
-            return Ok(());
-        }
-        let Some(branch) = default_branch.strip_prefix("refs/heads/") else {
-            return Ok(());
-        };
-        if !self.matches_ref(default_branch, default_branch) {
-            return Ok(());
-        }
-        if !any_full_match(&self.branch_name_patterns, branch) {
-            return Err(format!(
-                "rules/{repo}.toml: rule `{}` default branch `{branch}` does not match branch_name_patterns",
-                self.name
-            ));
-        }
-        Ok(())
+        validate_rule_for_repo_values(
+            &self.name,
+            self.is_active(),
+            RuleMatchPatterns {
+                default_branch: self.default_branch,
+                branch_patterns: &self.branch_patterns,
+                tag_patterns: &self.tag_patterns,
+                exclude: &self.exclude,
+                branch_name_patterns: &self.branch_name_patterns,
+            },
+            default_branch,
+        )
+        .map_err(|error| format!("rules/{repo}.toml: {error}"))
     }
 
     pub fn matches_ref(&self, default_branch: &str, refname: &str) -> bool {
-        if self
-            .exclude
-            .iter()
-            .any(|pattern| ref_matches(pattern, refname))
-        {
-            return false;
-        }
-        if self.default_branch && refname == default_branch {
-            return true;
-        }
-        if let Some(branch) = refname.strip_prefix("refs/heads/") {
-            if self
-                .branch_patterns
-                .iter()
-                .any(|pattern| ref_matches(&format!("refs/heads/{pattern}"), refname))
-                || (self.default_branch && refname == default_branch)
-            {
-                return true;
-            }
-            let _ = branch;
-        }
-        if refname.starts_with("refs/tags/")
-            && self
-                .tag_patterns
-                .iter()
-                .any(|pattern| ref_matches(&format!("refs/tags/{pattern}"), refname))
-        {
-            return true;
-        }
-        false
+        ref_matches_rule(
+            RuleMatchPatterns {
+                default_branch: self.default_branch,
+                branch_patterns: &self.branch_patterns,
+                tag_patterns: &self.tag_patterns,
+                exclude: &self.exclude,
+                branch_name_patterns: &self.branch_name_patterns,
+            },
+            default_branch,
+            refname,
+        )
     }
 
     pub fn check_branch_name(&self, refname: &str) -> Result<(), String> {
@@ -293,34 +335,117 @@ impl RuleSpec {
     }
 }
 
-fn validate_short_pattern(
-    label: &str,
-    pattern: &str,
-    prefix: &str,
-    context: &str,
-) -> Result<(), String> {
-    if pattern.trim().is_empty() {
-        return Err(format!("{context}: {label} must not be empty"));
+pub fn validate_rule_name_value(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("rule name must not be empty".to_string());
     }
-    if pattern.starts_with("refs/") {
+    if name.chars().count() > RULE_NAME_MAX_CHARS {
         return Err(format!(
-            "{context}: {label} `{pattern}` must be written without the `{prefix}` prefix"
+            "rule name `{name}` must be at most {RULE_NAME_MAX_CHARS} characters"
         ));
     }
     Ok(())
 }
 
-fn validate_regex_list(label: &str, patterns: &[String], context: &str) -> Result<(), String> {
+pub fn validate_short_pattern(label: &str, pattern: &str, prefix: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if pattern.starts_with("refs/") {
+        return Err(format!(
+            "{label} `{pattern}` must be written without the `{prefix}` prefix"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_exclude_pattern(rule_name: &str, pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() || !pattern.starts_with("refs/") {
+        return Err(format!(
+            "rule `{rule_name}` exclude pattern `{pattern}` must be a full ref pattern starting with `refs/`"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_regex_pattern(label: &str, pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err(format!("{label} contains an empty regex"));
+    }
+    full_match_regex(pattern)
+        .map_err(|error| format!("{label} has invalid regex `{pattern}`: {error}"))?;
+    Ok(())
+}
+
+pub fn validate_regex_list(label: &str, patterns: &[String], context: &str) -> Result<(), String> {
     if patterns.is_empty() {
         return Err(format!("{context}: {label} must not be empty when present"));
     }
     for pattern in patterns {
-        if pattern.trim().is_empty() {
-            return Err(format!("{context}: {label} contains an empty regex"));
-        }
-        full_match_regex(pattern).map_err(|error| {
-            format!("{context}: {label} has invalid regex `{pattern}`: {error}")
-        })?;
+        validate_regex_pattern(label, pattern).map_err(|error| format!("{context}: {error}"))?;
+    }
+    Ok(())
+}
+
+pub fn empty_array_message(field: &str) -> String {
+    format!("`{field}` must not be an empty array; omit it or add at least one entry")
+}
+
+pub fn ref_matches_rule(
+    patterns: RuleMatchPatterns<'_>,
+    default_branch: &str,
+    refname: &str,
+) -> bool {
+    if patterns
+        .exclude
+        .iter()
+        .any(|pattern| ref_matches(pattern, refname))
+    {
+        return false;
+    }
+    if patterns.default_branch && refname == default_branch {
+        return true;
+    }
+    if refname.starts_with("refs/heads/")
+        && (patterns
+            .branch_patterns
+            .iter()
+            .any(|pattern| ref_matches(&format!("refs/heads/{pattern}"), refname))
+            || (patterns.default_branch && refname == default_branch))
+    {
+        return true;
+    }
+    if refname.starts_with("refs/tags/")
+        && patterns
+            .tag_patterns
+            .iter()
+            .any(|pattern| ref_matches(&format!("refs/tags/{pattern}"), refname))
+    {
+        return true;
+    }
+    false
+}
+
+pub fn validate_rule_for_repo_values(
+    name: &str,
+    active: bool,
+    patterns: RuleMatchPatterns<'_>,
+    default_branch: &str,
+) -> Result<(), String> {
+    if !active || patterns.branch_name_patterns.is_empty() {
+        return Ok(());
+    }
+    let Some(branch) = default_branch.strip_prefix("refs/heads/") else {
+        return Ok(());
+    };
+    if !ref_matches_rule(patterns, default_branch, default_branch) {
+        return Ok(());
+    }
+    if !any_full_match(patterns.branch_name_patterns, branch) {
+        return Err(format!(
+            "rule `{name}` default branch `{branch}` does not match branch_name_patterns"
+        ));
     }
     Ok(())
 }
@@ -350,6 +475,9 @@ pub fn parse_rule_file(path: &str, text: &str) -> Result<RuleFile, String> {
             "{path}: rule file must contain at least one `[[rule]]` entry; delete the file to remove rules"
         ));
     }
+    let document = DeTable::parse(text).map_err(|error| format!("parse {path}: {error}"))?;
+    validate_present_empty_arrays(document.get_ref())
+        .map_err(|error| format!("{path}: {error}"))?;
     let mut names = std::collections::BTreeSet::new();
     for rule in &file.rules {
         rule.validate(path)?;
@@ -359,6 +487,41 @@ pub fn parse_rule_file(path: &str, text: &str) -> Result<RuleFile, String> {
         }
     }
     Ok(file)
+}
+
+fn validate_present_empty_arrays(table: &DeTable<'_>) -> Result<(), String> {
+    let Some(entry) = table.get("rule") else {
+        return Ok(());
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        return Ok(());
+    };
+    for item in array {
+        let Some(rule) = item.get_ref().as_table() else {
+            continue;
+        };
+        for &field in RULE_ARRAY_FIELDS {
+            if let Some(entry) = rule.get(field)
+                && let Some(values) = entry.get_ref().as_array()
+                && values.is_empty()
+            {
+                return Err(empty_array_message(field));
+            }
+        }
+        if let Some(entry) = rule.get("commit_metadata")
+            && let Some(metadata) = entry.get_ref().as_table()
+        {
+            for &field in COMMIT_METADATA_FIELDS {
+                if let Some(entry) = metadata.get(field)
+                    && let Some(values) = entry.get_ref().as_array()
+                    && values.is_empty()
+                {
+                    return Err(empty_array_message(&format!("commit_metadata.{field}")));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn render_rule_file(file: &RuleFile) -> Result<String, String> {
