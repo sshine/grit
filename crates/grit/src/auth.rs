@@ -362,7 +362,7 @@ impl OidcVerifier {
         }
         // ZITADEL puts project roles in a claim and, for JWT access tokens, does
         // not include a standard OAuth `scope` claim. Role keys in the forge's
-        // scope vocabulary are token capabilities just like scopes.
+        // action vocabulary are token scopes just like OAuth scopes.
         for role in &roles {
             if role.contains(':') && !scopes.iter().any(|scope| scope == role) {
                 scopes.push(role.clone());
@@ -666,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn zitadel_role_claim_becomes_token_capability() {
+    fn zitadel_role_claim_becomes_token_scope() {
         let verifier = OidcVerifier::new(
             "https://idp.example".to_string(),
             "grit".to_string(),

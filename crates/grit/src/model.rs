@@ -4,10 +4,10 @@ use std::str::FromStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// A permission in the forge's resource model.
+/// One action in the forge's authorization model.
 ///
-/// Roles and visibility presets are bundles of these actions, not separate
-/// authorization concepts.
+/// Role presets and visibility presets are bundles of these actions or
+/// bindings, not separate authorization concepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum Action {
     #[serde(rename = "org:read")]
@@ -229,7 +229,7 @@ impl FromStr for SubjectRef {
     }
 }
 
-/// A party whose permissions must also authorize a request.
+/// A party whose bindings must also allow a request.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Delegator {
     pub sub: String,

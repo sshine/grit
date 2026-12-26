@@ -938,7 +938,7 @@ fn request_scopes(extra: &[String]) -> Vec<String> {
     for value in extra {
         for part in value.split_whitespace() {
             add(part.to_string());
-            // ZITADEL accepts requested capabilities as project-role scopes, not
+            // ZITADEL accepts requested token scopes as project-role scopes, not
             // as arbitrary OAuth scope strings. Requests without a matching role
             // are dropped by the provider.
             if part.contains(':') && !part.starts_with("urn:") {

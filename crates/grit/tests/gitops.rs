@@ -747,14 +747,10 @@ async fn unauthorized_pages_are_hidden_by_default_and_pedagogical_when_disabled(
     assert!(hidden_html.contains(">404<"));
     assert!(hidden_html.contains("寻隐者不遇"));
     assert!(!hidden_html.contains("Repository exists"));
-    assert!(!hidden_html.contains("Could not find the capability"));
+    assert!(!hidden_html.contains("Could not find the action"));
     let reader_hidden = get(&harness.router, "/r/acme/secret", Some("alice-read")).await?;
     assert_eq!(reader_hidden.status, StatusCode::NOT_FOUND);
-    assert!(
-        !reader_hidden
-            .text()
-            .contains("Could not find the capability")
-    );
+    assert!(!reader_hidden.text().contains("Could not find the action"));
 
     let doc = get(
         &harness.router,
@@ -797,12 +793,12 @@ async fn unauthorized_pages_are_hidden_by_default_and_pedagogical_when_disabled(
     let reader_html = reader_denied.text();
     assert!(reader_html.contains("Access denied"));
     assert!(reader_html.contains(
-        "Could not find the capability `contents:read` for acme/secret at `refs/heads/main`. Maybe you need a stronger role."
+        "Could not find the action `contents:read` for acme/secret at `refs/heads/main`. Maybe you need a stronger role preset."
     ));
     let anonymous_denied = get(&harness.router, "/r/acme/secret", None).await?;
     assert_eq!(anonymous_denied.status, StatusCode::UNAUTHORIZED);
     assert!(anonymous_denied.text().contains(
-        "Could not find the capability `contents:read` for acme/secret at `refs/heads/main`. Maybe you need a stronger role."
+        "Could not find the action `contents:read` for acme/secret at `refs/heads/main`. Maybe you need a stronger role preset."
     ));
     Ok(())
 }

@@ -1046,7 +1046,7 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(private_html.contains(">404<"));
     assert!(private_html.contains("寻隐者不遇"));
     assert!(!private_html.contains("Access denied"));
-    assert!(!private_html.contains("Could not find the capability"));
+    assert!(!private_html.contains("Could not find the action"));
 
     let invalid = get(&harness.router, "/r/acme/widget", Some("bogus")).await?;
     assert_eq!(invalid.status, StatusCode::UNAUTHORIZED);

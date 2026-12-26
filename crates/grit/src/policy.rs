@@ -6,8 +6,8 @@ use std::str::FromStr;
 pub struct Policy;
 
 impl Policy {
-    /// Evaluate the full permission expression for one request:
-    /// token capability ∩ subject/group bindings ∩ resource policy ∩ ref
+    /// Evaluate the full authorization expression for one request:
+    /// token scope ∩ subject/group bindings ∩ resource bindings ∩ ref
     /// constraints. A `None` refname asks whether a grant could apply to at
     /// least one ref (the Git request-level check); the exact ref is checked
     /// again on `pre_receive`.
@@ -29,8 +29,8 @@ impl Policy {
             )
         {
             return Err(format!(
-                "Token scope does not grant the capability `{action}` for {}{}. \
-                 Maybe you need a stronger token scope.",
+                "Token scope does not allow the action `{action}` for {}{}. \
+                 Maybe you need a broader token scope.",
                 resource_name(org, repo),
                 ref_suffix(refname)
             ));
@@ -38,8 +38,8 @@ impl Policy {
 
         if !binding_allows(identity, bindings, action, refname) {
             return Err(format!(
-                "Could not find the capability `{action}` for {}{}. \
-                 Maybe you need a stronger role.",
+                "Could not find the action `{action}` for {}{}. \
+                 Maybe you need a stronger role preset.",
                 resource_name(org, repo),
                 ref_suffix(refname)
             ));
@@ -49,8 +49,8 @@ impl Policy {
             && !delegator_binding_allows(delegator, bindings, action, refname)
         {
             return Err(format!(
-                "Could not find the capability `{action}` for delegator `{}` on {}{}. \
-                 Maybe the delegator needs a stronger role.",
+                "Could not find the action `{action}` for delegator `{}` on {}{}. \
+                 Maybe the delegator needs a stronger role preset.",
                 delegator.sub,
                 resource_name(org, repo),
                 ref_suffix(refname)
@@ -192,20 +192,20 @@ fn single_scope_allows(
     }
 
     if let Some(org_scope) = scope.strip_prefix("org:") {
-        let Some((name, capability)) = org_scope.rsplit_once(':') else {
+        let Some((name, scope_suffix)) = org_scope.rsplit_once(':') else {
             return false;
         };
         if name != org {
             return false;
         }
-        return capability == "read" && action == Action::OrgRead
-            || capability == "manage" && action == Action::OrgManage;
+        return scope_suffix == "read" && action == Action::OrgRead
+            || scope_suffix == "manage" && action == Action::OrgManage;
     }
 
     let Some(repo_scope) = scope.strip_prefix("repo:") else {
         return false;
     };
-    let Some((resource, capability)) = repo_scope.split_once(':') else {
+    let Some((resource, scope_part)) = repo_scope.split_once(':') else {
         // Global repository scopes.
         return match repo_scope {
             "read" => matches!(action, Action::ContentsRead | Action::ReleaseRead),
@@ -242,20 +242,20 @@ fn single_scope_allows(
     if scope_org != org || repo != Some(scope_repo) {
         return false;
     }
-    let (capability, ref_pattern) = match capability.split_once('@') {
-        Some((capability, pattern)) => (capability, Some(pattern)),
-        None => (capability, None),
+    let (scope_part, ref_pattern) = match scope_part.split_once('@') {
+        Some((scope_part, pattern)) => (scope_part, Some(pattern)),
+        None => (scope_part, None),
     };
     if let Some(pattern) = ref_pattern
         && refname.is_some_and(|name| !ref_matches(pattern, name))
     {
         return false;
     }
-    capability_grants(capability, action)
+    scope_grants(scope_part, action)
 }
 
-fn capability_grants(capability: &str, action: Action) -> bool {
-    match capability {
+fn scope_grants(scope_part: &str, action: Action) -> bool {
+    match scope_part {
         "read" | "contents:read" => {
             matches!(action, Action::ContentsRead | Action::ReleaseRead)
         }
@@ -394,6 +394,62 @@ mod tests {
             Some("refs/heads/main"),
         );
         assert!(decision.is_err());
+    }
+
+    #[test]
+    fn denial_messages_use_action_and_token_scope_wording() {
+        let reader = identity("alice", &["repo:read"]);
+        let bindings = [binding("user:alice", Action::ContentsWrite, None)];
+        let scope_denial = Policy::evaluate(
+            &reader,
+            &bindings,
+            Action::ContentsWrite,
+            "acme",
+            Some(&repo()),
+            Some("refs/heads/main"),
+        )
+        .expect_err("read scope cannot write");
+        assert_eq!(
+            scope_denial,
+            "Token scope does not allow the action `contents:write` for acme/widget at `refs/heads/main`. Maybe you need a broader token scope."
+        );
+
+        let writer = identity("bob", &["repo:write"]);
+        let binding_denial = Policy::evaluate(
+            &writer,
+            &[],
+            Action::ContentsWrite,
+            "acme",
+            Some(&repo()),
+            Some("refs/heads/main"),
+        )
+        .expect_err("missing binding denies write");
+        assert_eq!(
+            binding_denial,
+            "Could not find the action `contents:write` for acme/widget at `refs/heads/main`. Maybe you need a stronger role preset."
+        );
+
+        let mut agent = identity("agent-7", &["repo:write"]);
+        agent.delegator = Some(Delegator {
+            sub: "alice".to_string(),
+            org: None,
+            groups: Vec::new(),
+            roles: Vec::new(),
+        });
+        let delegator_bindings = [binding("user:agent-7", Action::ContentsWrite, None)];
+        let delegator_denial = Policy::evaluate(
+            &agent,
+            &delegator_bindings,
+            Action::ContentsWrite,
+            "acme",
+            Some(&repo()),
+            Some("refs/heads/main"),
+        )
+        .expect_err("missing delegator binding denies write");
+        assert_eq!(
+            delegator_denial,
+            "Could not find the action `contents:write` for delegator `alice` on acme/widget at `refs/heads/main`. Maybe the delegator needs a stronger role preset."
+        );
     }
 
     #[test]

@@ -4059,7 +4059,7 @@ fn doc_get_repo_config(mut op: TransformOperation<'_>) -> TransformOperation<'_>
         .id("getRepoConfig")
         .tag("repositories")
         .summary("Read configuration repository document")
-        .description("Read the TOML files and edit capability of a reserved `_config` repository.");
+        .description("Read the TOML files of a reserved `_config` repository.");
     op = optional_auth(op);
     op = response::<200, Json<ConfigDocView>>(op, "Configuration document.");
     op = error::<400>(op, "Repository is not a reserved `_config` repository.");
