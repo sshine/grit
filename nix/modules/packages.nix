@@ -6,9 +6,14 @@
         buildPkgs:
         buildPkgs.rustPlatform.buildRustPackage {
           pname = "grit";
-          version = "0.1.25";
+          version = "0.1.26";
           src = ../..;
-          cargoLock.lockFile = ../../Cargo.lock;
+          cargoLock = {
+            lockFile = ../../Cargo.lock;
+            outputHashes = {
+              "clocr-0.1.0" = "sha256-ZjISwvVwLyCShSmzDVRURqxprcmDDpPoyd47sQELgG0=";
+            };
+          };
           nativeBuildInputs = [ buildPkgs.pkg-config ];
           buildInputs = [
             buildPkgs.aws-lc
@@ -24,7 +29,7 @@
       grit = gritFor pkgs;
       grit-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit";
-        tag = "0.1.25";
+        tag = "0.1.26";
         contents = [
           grit
           pkgs.cacert

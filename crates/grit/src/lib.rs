@@ -8,6 +8,7 @@ pub mod enroute;
 pub mod gitops;
 pub mod hook_sig;
 pub mod html;
+pub mod languages;
 pub mod model;
 pub mod policy;
 pub mod profile;

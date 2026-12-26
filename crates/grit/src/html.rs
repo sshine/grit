@@ -12,7 +12,9 @@ use crate::config_files::{
 };
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::gitops::GitOpsError;
-use crate::model::{Action, Identity, OrgRecord, ReleaseRecord, RepoRecord, VisibilityPreset};
+use crate::model::{
+    Action, Identity, LanguageStat, OrgRecord, ReleaseRecord, RepoRecord, VisibilityPreset,
+};
 use crate::releases::format_bytes;
 use crate::rules::{CommitMetadataRule, RuleEnforcement, RuleSpec};
 use crate::server::{
@@ -945,7 +947,8 @@ pub async fn repo_page(
         &target,
         &visible_refs,
         &commits,
-    );
+    )
+    .await;
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
         repo_header_html(
@@ -1173,7 +1176,8 @@ pub async fn commits_page(
         &target,
         &visible_refs,
         &view.commits,
-    );
+    )
+    .await;
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
         repo_header_html(
@@ -1352,7 +1356,8 @@ async fn refs_overview_page(
         &target,
         &visible_refs,
         &commits,
-    );
+    )
+    .await;
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
         repo_header_html(
@@ -1998,7 +2003,8 @@ pub async fn commit_page(
         &target,
         &visible_refs,
         std::slice::from_ref(&commit),
-    );
+    )
+    .await;
     let body = format!(
         "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
         repo_header_html(
@@ -5421,12 +5427,120 @@ fn file_box_html(
     output
 }
 
-fn repo_sidebar_html(
+const MAX_NAMED_LANGUAGES: usize = 5;
+
+fn language_distribution_html(stats: &[LanguageStat]) -> Option<String> {
+    let mut rows = stats
+        .iter()
+        .filter(|stat| stat.code > 0)
+        .map(|stat| (stat.name.clone(), stat.code, stat.percentage))
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return None;
+    }
+    if rows.len() > MAX_NAMED_LANGUAGES {
+        let rest = rows.split_off(MAX_NAMED_LANGUAGES);
+        let code = rest.iter().map(|(_, code, _)| *code).sum();
+        let percentage = rest.iter().map(|(_, _, percentage)| *percentage).sum();
+        rows.push(("Other".to_string(), code, percentage));
+    }
+
+    let mut labels = Vec::with_capacity(rows.len());
+    let mut segments = String::new();
+    let mut legend = String::new();
+    for (name, code, percentage) in &rows {
+        let label = format!(
+            "{} {}",
+            escape(name),
+            escape(&format_language_percentage(*percentage))
+        );
+        labels.push(label.clone());
+        let color = language_color(name);
+        segments.push_str(&format!(
+            "<span class=\"language-segment\" style=\"flex-grow: {code}; background-color: {color}\" title=\"{label}\"></span>"
+        ));
+        legend.push_str(&format!(
+            "<li><span class=\"language-dot\" style=\"background-color: {color}\"></span><span class=\"language-name\">{}</span><span class=\"language-percent\">{}</span></li>",
+            escape(name),
+            escape(&format_language_percentage(*percentage))
+        ));
+    }
+    let aria = escape(&labels.join(", "));
+    Some(format!(
+        "<section class=\"sidebar-card\"><h2>Languages</h2>\
+         <div class=\"language-bar\" role=\"img\" aria-label=\"Language distribution: {aria}\">{segments}</div>\
+         <ul class=\"language-list\" aria-label=\"Languages\">{legend}</ul></section>"
+    ))
+}
+
+fn format_language_percentage(percentage: f64) -> String {
+    if percentage > 0.0 && percentage < 0.1 {
+        "<0.1%".to_string()
+    } else {
+        format!("{percentage:.1}%")
+    }
+}
+
+fn language_color(name: &str) -> &'static str {
+    match name {
+        "Rust" => "#dea584",
+        "Python" => "#3572a5",
+        "JavaScript" => "#f1e05a",
+        "TypeScript" => "#3178c6",
+        "Go" => "#00add8",
+        "C" => "#555555",
+        "C++" | "C/C++ Header" => "#f34b7d",
+        "C#" => "#178600",
+        "Java" => "#b07219",
+        "Kotlin" => "#a97bff",
+        "Ruby" => "#701516",
+        "PHP" => "#4f5d95",
+        "Swift" => "#f05138",
+        "Scala" => "#c22d40",
+        "Dart" => "#00b4ab",
+        "Elixir" => "#6e4a7e",
+        "Erlang" => "#b83998",
+        "Haskell" => "#5e5086",
+        "Lua" => "#000080",
+        "Nix" => "#7e7eff",
+        "Zig" => "#ec915c",
+        "HTML" | "Go HTML" | "Ruby HTML" => "#e34c26",
+        "CSS" => "#663399",
+        "SCSS" => "#c6538c",
+        "Sass" => "#a53b70",
+        "Vue" => "#41b883",
+        "Svelte" => "#ff3e00",
+        "JSON" | "JSON5" => "#292929",
+        "YAML" => "#cb171e",
+        "TOML" => "#9c4221",
+        "XML" | "SVG" | "XSD" | "XSLT" | "XHTML" => "#0060ac",
+        "Markdown" | "ReStructuredText" | "AsciiDoc" => "#083fa1",
+        "SQL" => "#e38c00",
+        "Shell" | "Bourne Again Shell" | "Bourne Shell" | "zsh" | "Fish Shell" => "#89e051",
+        "Dockerfile" => "#384d54",
+        "Justfile" => "#384d54",
+        "make" => "#427819",
+        "Other" => "var(--border)",
+        _ => {
+            const FALLBACK: [&str; 10] = [
+                "#e34c26", "#563d7c", "#178600", "#f18e33", "#89e051", "#b07219", "#a97bff",
+                "#00add8", "#dea584", "#3178c6",
+            ];
+            let mut hash = 2_166_136_261u32;
+            for byte in name.bytes() {
+                hash = (hash ^ u32::from(byte)).wrapping_mul(16_777_619);
+            }
+            FALLBACK[(hash as usize) % FALLBACK.len()]
+        }
+    }
+}
+
+async fn repo_sidebar_html(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,
     repo: &RepoRecord,
-    _target: &RevisionTarget,
+    target: &RevisionTarget,
     _visible_refs: &[RefView],
     commits: &[CommitView],
 ) -> String {
@@ -5458,6 +5572,16 @@ fn repo_sidebar_html(
         "<section class=\"sidebar-card\"><h2>About</h2><p class=\"about-text\">{}</p><ul class=\"sidebar-meta-list\">{}</ul></section>",
         description, meta
     );
+    if let Ok(revision_commits) = state
+        .backend
+        .list_commits(&repo.storage_key, target.spec(), 1, None, None)
+        .await
+        && let Some(commit) = revision_commits.commits.first()
+        && let Ok(languages) = crate::languages::repository_languages(state, repo, &commit.id).await
+        && let Some(card) = language_distribution_html(&languages)
+    {
+        output.push_str(&card);
+    }
     let releases = state
         .store
         .list_releases(repo.id)
@@ -5620,7 +5744,8 @@ async fn render_path(
                 true,
             ));
             let sidebar =
-                repo_sidebar_html(state, identity, org, repo, target, &visible_refs, &commits);
+                repo_sidebar_html(state, identity, org, repo, target, &visible_refs, &commits)
+                    .await;
             let body = format!(
                 "{}<div class=\"repo-layout\"><div class=\"repo-main\">{}</div><aside class=\"repo-sidebar\">{}</aside></div>",
                 repo_header_html(
@@ -6183,6 +6308,35 @@ mod tests {
         assert_eq!(ref_count_name("Tag", "Tags", 0), "Tags");
         assert_eq!(ref_count_name("Tag", "Tags", 1), "Tag");
         assert_eq!(ref_count_name("Tag", "Tags", 2), "Tags");
+    }
+
+    #[test]
+    fn language_distribution_groups_remainder_into_other() {
+        let stats = [("A", 6), ("B", 5), ("C", 4), ("D", 3), ("E", 2), ("F", 1)]
+            .into_iter()
+            .map(|(name, code)| LanguageStat {
+                name: name.to_string(),
+                code,
+                percentage: code as f64 * 100.0 / 21.0,
+            })
+            .collect::<Vec<_>>();
+        let html = language_distribution_html(&stats).expect("language card");
+        assert!(html.contains("<h2>Languages</h2>"));
+        assert!(html.contains("class=\"language-bar\""));
+        assert!(html.contains(
+            "Language distribution: A 28.6%, B 23.8%, C 19.0%, D 14.3%, E 9.5%, Other 4.8%"
+        ));
+        assert!(!html.contains("<span class=\"language-name\">F</span>"));
+        assert!(html.contains("<span class=\"language-name\">Other</span>"));
+        assert_eq!(html.matches("class=\"language-segment\"").count(), 6);
+        assert!(language_distribution_html(&[]).is_none());
+    }
+
+    #[test]
+    fn language_percentages_below_a_tenth_show_less_than() {
+        assert_eq!(format_language_percentage(0.04), "<0.1%");
+        assert_eq!(format_language_percentage(0.0), "0.0%");
+        assert_eq!(format_language_percentage(99.44), "99.4%");
     }
 
     #[test]

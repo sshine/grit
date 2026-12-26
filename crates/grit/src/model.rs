@@ -396,6 +396,24 @@ impl RepoRecord {
     }
 }
 
+/// One language's code-line count and share in a repository snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LanguageStat {
+    /// Language name reported by clocr.
+    pub name: String,
+    /// Number of code lines counted for this language.
+    pub code: u64,
+    /// Percentage of total code lines across the snapshot.
+    pub percentage: f64,
+}
+
+/// The language distribution of a repository at a revision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LanguageDistribution {
+    /// Languages ordered by code lines descending, then by name.
+    pub languages: Vec<LanguageStat>,
+}
+
 /// A policy binding attached to an organisation or repository.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BindingRecord {

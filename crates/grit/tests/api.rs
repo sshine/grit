@@ -1,10 +1,12 @@
 mod common;
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, anyhow};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use common::{
-    FAR_FUTURE, Harness, TEST_ISSUER, add_binding, authorize, delete, denied, get,
+    FAR_FUTURE, Harness, StoredCommit, TEST_ISSUER, add_binding, authorize, delete, denied, get,
     get_with_auth_header, grant_org_repo_admin, granted, identity, make_simple_repo, patch_json,
     post_json, put_json,
 };
@@ -1022,6 +1024,7 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(css_text.contains("Comic Shanns Mono"));
     assert!(css_text.contains("[data-theme=\"dark_green\"]"));
     assert!(css_text.contains("[data-theme=\"dark_purple_cyan\"]"));
+    assert!(!css_text.contains("cursor: help"));
     let font = get(
         &harness.router,
         "/ui/font/ComicShannsMono-Regular.ttf",
@@ -1626,6 +1629,89 @@ Inline <img src=x onerror=alert(1)> HTML.
     assert!(!html.contains("href=\"data:"));
     assert!(!html.to_ascii_lowercase().contains("javascript:"));
     assert!(html.contains("<a href=\"https://example.com/\">ok</a>"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_languages_scan_cache_and_render_distribution() -> Result<()> {
+    let harness = Harness::new()?;
+    let (_org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let commit_id = "a".repeat(40);
+    let mut files = BTreeMap::new();
+    files.insert(
+        "src/main.rs".to_string(),
+        b"fn main() {\n    println!(\"hi\");\n}\n".to_vec(),
+    );
+    files.insert("src/app.rs".to_string(), b"fn app() {}\n".to_vec());
+    files.insert("script.py".to_string(), b"print(1)\nprint(2)\n".to_vec());
+    files.insert("image.png".to_string(), b"\x00\x01\x02".to_vec());
+    harness.backend.set_repo_commits(
+        &repo.storage_key,
+        vec![StoredCommit {
+            id: commit_id.clone(),
+            parent: None,
+            message: "Initial commit".to_string(),
+            author: grit::enroute::CommitIdentity {
+                name: "Alice".to_string(),
+                email: "alice@example.test".to_string(),
+            },
+            files,
+            modes: BTreeMap::new(),
+        }],
+    );
+
+    let response = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/languages",
+        None,
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let body = response.json()?;
+    let languages = body["languages"]
+        .as_array()
+        .ok_or_else(|| anyhow!("languages response is not an array"))?;
+    assert_eq!(languages.len(), 2);
+    assert_eq!(languages[0]["name"], "Rust");
+    assert_eq!(languages[0]["code"], 4);
+    let rust_percentage = languages[0]["percentage"]
+        .as_f64()
+        .ok_or_else(|| anyhow!("missing Rust percentage"))?;
+    assert!((rust_percentage - 66.666_666).abs() < 0.01);
+    assert_eq!(languages[1]["name"], "Python");
+    assert_eq!(languages[1]["code"], 2);
+
+    // Replace the backend snapshot under the same commit id: the second view
+    // must come from the per-commit SQLite cache, not from a fresh scan.
+    let mut changed = BTreeMap::new();
+    changed.insert("only.py".to_string(), b"print(1)\n".to_vec());
+    harness.backend.set_repo_commits(
+        &repo.storage_key,
+        vec![StoredCommit {
+            id: commit_id.clone(),
+            parent: None,
+            message: "Initial commit".to_string(),
+            author: grit::enroute::CommitIdentity {
+                name: "Alice".to_string(),
+                email: "alice@example.test".to_string(),
+            },
+            files: changed,
+            modes: BTreeMap::new(),
+        }],
+    );
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("<h2>Languages</h2>"));
+    assert!(html.contains("class=\"language-bar\""));
+    assert!(html.contains("class=\"language-segment\""));
+    assert!(html.contains("language-name\">Rust</span>"));
+    assert!(html.contains(">66.7%<"));
+    assert!(html.contains("language-name\">Python</span>"));
+    assert!(html.contains(">33.3%<"));
+    assert!(!html.contains("language-name\">Other</span>"));
 
     Ok(())
 }

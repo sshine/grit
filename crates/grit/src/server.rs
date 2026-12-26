@@ -29,8 +29,8 @@ use crate::enroute::{BackendError, CreatedCommit, GitBackend, RefUpdate, RefsVie
 use crate::gitops::{ConfigDocView, ConfigFileView, GitOps, GitOpsError};
 use crate::hook_sig::{self, HookVerifyingKey};
 use crate::model::{
-    Action, AuditEvent, BindingRecord, Identity, OrgRecord, ReleaseAssetRecord, ReleaseAuthor,
-    ReleaseRecord, RepoRecord, VisibilityPreset,
+    Action, AuditEvent, BindingRecord, Identity, LanguageDistribution, OrgRecord,
+    ReleaseAssetRecord, ReleaseAuthor, ReleaseRecord, RepoRecord, VisibilityPreset,
 };
 use crate::policy::Policy;
 use crate::profile::ProfileService;
@@ -193,6 +193,10 @@ impl AppState {
             .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/diff",
                 get_with(get_diff, doc_get_diff),
+            )
+            .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/languages",
+                get_with(get_languages, doc_get_languages),
             )
             .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/releases",
@@ -2944,6 +2948,14 @@ struct DiffQuery {
     commit: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct LanguagesQuery {
+    /// Revision to scan: ref, branch, tag or commit; defaults to the
+    /// repository default branch.
+    #[serde(rename = "ref")]
+    rev: Option<String>,
+}
+
 async fn list_refs(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3109,6 +3121,36 @@ async fn get_diff(
         .await
         .map_err(map_backend_error)?;
     Ok(Json(diff))
+}
+
+async fn get_languages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Query(query): Query<LanguagesQuery>,
+) -> Result<Json<LanguageDistribution>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    let target = resolve_revision(&state, &repo, query.rev.as_deref()).await?;
+    authorize_read(&state, &identity, &org, &repo, &target).await?;
+    let commits = state
+        .backend
+        .list_commits(&repo.storage_key, target.spec(), 1, None, None)
+        .await
+        .map_err(map_backend_error)?;
+    let Some(commit) = commits.commits.first() else {
+        return Ok(Json(LanguageDistribution {
+            languages: Vec::new(),
+        }));
+    };
+    let languages = crate::languages::repository_languages(&state, &repo, &commit.id)
+        .await
+        .map_err(map_backend_error)?;
+    Ok(Json(LanguageDistribution { languages }))
 }
 
 fn unix_now() -> i64 {
@@ -4780,6 +4822,32 @@ fn doc_get_blob(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
     );
     op = error::<404>(op, "Organisation, repository or blob not found.");
     op = error::<413>(op, "Blob exceeds the 8 MiB API limit.");
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
+fn doc_get_languages(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getLanguages")
+        .tag("contents")
+        .summary("Get repository language distribution")
+        .description(
+            "Count code lines by language for a revision snapshot using clocr, \
+             sorted by code lines descending. Defaults to the repository default branch.",
+        );
+    op = optional_auth(op);
+    op =
+        response::<200, Json<LanguageDistribution>>(op, "Languages and their share of code lines.");
+    op = error::<400>(op, "Invalid revision.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for this repository.",
+    );
+    op = error::<403>(
+        op,
+        "Authenticated caller lacks `contents:read` for the revision.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
     op = error::<500>(op, "Internal server or storage error.");
     error::<502>(op, "Enroute backend request failed.")
 }

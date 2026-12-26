@@ -45,6 +45,11 @@ prefer the canonical term below and treat the other word as a bug.
   rules and (when reserved) its `_config` configuration tree. Its configuration
   sets the visibility preset, default branch, description, archive state and the
   `immutable_releases` setting.
+- **language distribution** — A derived per-repository view of code lines by
+  language for a commit snapshot, counted with the embedded `clocr` scanner and
+  cached per repository commit in SQLite (`repo_languages`). It describes the
+  distribution of tracked code, not test **coverage**; "coverage" in Grit means
+  test coverage results.
 - **config repository (`_config`)** — The reserved, hidden repository
   `org/_config` that is the GitOps source of truth for an organisation's
   settings, bindings, rules and repository definitions (`org.toml`,
@@ -120,6 +125,7 @@ prefer the canonical term below and treat the other word as a bug.
 | visibility mode / visibility policy | **visibility preset** |
 | parent_commit_ids walk etc. in user-facing docs | describe the **rule** and its **targets**; implementation detail belongs in `docs/wishlist.md` or code comments |
 | token permission | **token scope** |
+| code coverage / language coverage (for the GitHub-style language bar) | **language distribution** |
 
 Pull requests and merge requests are **not** a Grit feature currently; refer to
 them only when describing deferred work in `docs/wishlist.md`. Likewise issues,

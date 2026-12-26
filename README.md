@@ -45,7 +45,7 @@ flowchart LR
 
 - **ZITADEL** is the identity provider. Grit is an OIDC resource server: it validates access tokens and has no user directory of its own. There are no personal access tokens, passwords or SSH keys.
 - **Enroute** stores git objects and refs and terminates git smart HTTP connections. Every repository is stored under a stable key `repo-<uuid>`; Grit maps the `org/repo` name to that key so renaming a repository never changes the storage key.
-- **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, release metadata in SQLite with release asset files in an `assets/` directory beside the database, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md`), and a private gRPC client to Enroute.
+- **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, release metadata in SQLite with release asset files in an `assets/` directory beside the database, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md` and a languages distribution sidebar counted with `clocr`), and a private gRPC client to Enroute.
 - **Scopes and bindings** combine by intersection. Token scopes cap what a call may do; policy bindings grant actions to subjects; ref patterns narrow both. Visibility presets expand into ordinary bindings rather than a separate visibility check.
 
 Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md](docs/rbac.md), [docs/config-repos.md](docs/config-repos.md) and [docs/domain-model.md](docs/domain-model.md). Deferred rule requirements are tracked in [docs/wishlist.md](docs/wishlist.md).

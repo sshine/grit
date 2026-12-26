@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::model::{
-    Action, AuditEvent, BindingRecord, OrgRecord, ReleaseAssetRecord, ReleaseAuthor, ReleaseRecord,
-    RepoRecord, SubjectRef, VisibilityPreset,
+    Action, AuditEvent, BindingRecord, LanguageStat, OrgRecord, ReleaseAssetRecord, ReleaseAuthor,
+    ReleaseRecord, RepoRecord, SubjectRef, VisibilityPreset,
 };
 use crate::policy::visibility_bindings;
 use crate::rules::RuleSpec;
@@ -91,6 +91,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS repo_languages (
+                repo_id INTEGER PRIMARY KEY REFERENCES repos(id) ON DELETE CASCADE,
+                commit_id TEXT NOT NULL,
+                languages_json TEXT NOT NULL,
+                computed_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS bindings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -752,6 +758,52 @@ impl Store {
         drop(connection);
         self.find_repo_by_id(repo_id)?
             .ok_or_else(|| StoreError::NotFound(format!("repository id {repo_id}")))
+    }
+
+    /// Return the cached language distribution for `repo_id` when it was
+    /// computed for `commit_id`.
+    pub fn repo_languages(
+        &self,
+        repo_id: i64,
+        commit_id: &str,
+    ) -> Result<Option<Vec<LanguageStat>>, StoreError> {
+        let connection = self.lock()?;
+        let cached: Option<String> = connection
+            .query_row(
+                "SELECT languages_json FROM repo_languages
+                 WHERE repo_id = ?1 AND commit_id = ?2",
+                params![repo_id, commit_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match cached {
+            Some(json) => serde_json::from_str(&json)
+                .map(Some)
+                .map_err(|error| StoreError::Invalid(format!("decode cached languages: {error}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// Replace the cached language distribution for `repo_id`.
+    pub fn set_repo_languages(
+        &self,
+        repo_id: i64,
+        commit_id: &str,
+        languages: &[LanguageStat],
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(languages)
+            .map_err(|error| StoreError::Invalid(format!("encode languages: {error}")))?;
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO repo_languages(repo_id, commit_id, languages_json, computed_at)
+             VALUES (?1, ?2, ?3, unixepoch())
+             ON CONFLICT(repo_id) DO UPDATE SET
+                commit_id = excluded.commit_id,
+                languages_json = excluded.languages_json,
+                computed_at = excluded.computed_at",
+            params![repo_id, commit_id, json],
+        )?;
+        Ok(())
     }
 
     pub fn delete_repo(&self, org_id: i64, repo_id: i64) -> Result<Option<RepoRecord>, StoreError> {

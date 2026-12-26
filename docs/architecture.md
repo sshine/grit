@@ -20,6 +20,7 @@ SQLite tables in Grit:
 - `releases` — release id, repository id, tag name, title, body, draft/prerelease flags, resolved target commit, author subject/name and timestamps.
 - `release_assets` — release id, name, label, content type, size, SHA-256, internal storage file name, download count and timestamps. Asset bytes live in an `assets/` directory beside the SQLite database (`GRIT_DATABASE` parent) and are streamed on upload/download; deleting a repository, release or asset removes its files.
 - `audit_events` — issuer, subject, client id, scopes, `jti`, delegator, resource, action, refname, decision and reason.
+- `repo_languages` — cached language distribution per repository keyed by the scanned commit id, with JSON counts and code-line percentages.
 
 Enroute stores Git objects and refs. Grit requests `RepositoryService` create/delete/set-default-branch, `RefService` list refs, and `ObjectService` list commits, list tree, get object and diff commit. Blob reads are capped at 8 MiB.
 

@@ -20,6 +20,7 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 clap.workspace = true
+clocr.workspace = true
 comrak.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
