@@ -28,6 +28,7 @@ static UI_WASM: &[u8] = include_bytes!("../assets/app_bg.wasm");
 static UI_CSS: &[u8] = include_bytes!("../assets/editor.css");
 static SITE_CSS: &[u8] = include_bytes!("../assets/site.css");
 static SITE_JS: &[u8] = include_bytes!("../assets/site.js");
+static MERMAID_JS: &[u8] = include_bytes!("../assets/mermaid.min.js");
 static FONT_MONO: &[u8] = include_bytes!("../assets/ComicShannsMono-Regular.ttf");
 static LOGO_16: &[u8] = include_bytes!("../assets/logo-16.png");
 static LOGO_32: &[u8] = include_bytes!("../assets/logo-32.png");
@@ -55,6 +56,10 @@ pub async fn ui_site_css() -> Response {
 
 pub async fn ui_site_js() -> Response {
     static_response("application/javascript; charset=utf-8", SITE_JS)
+}
+
+pub async fn ui_mermaid_js() -> Response {
+    static_response("application/javascript; charset=utf-8", MERMAID_JS)
 }
 
 pub async fn ui_font() -> Response {

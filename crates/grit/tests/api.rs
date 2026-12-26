@@ -1128,6 +1128,40 @@ fn main() {}
 }
 
 #[tokio::test]
+async fn html_repo_page_renders_mermaid_fences_and_serves_mermaid_js() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    harness.backend.set_blob(
+        br#"# Diagram
+
+```mermaid
+flowchart LR
+  client --> grit
+```
+"#
+        .to_vec(),
+    );
+
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(html.contains("client --&gt; grit"));
+    assert!(html.contains("/ui/site.js"));
+
+    let script = get(&harness.router, "/ui/mermaid.min.js", None).await?;
+    assert_eq!(script.status, StatusCode::OK);
+    assert!(
+        script
+            .header("content-type")
+            .is_some_and(|value| value.contains("javascript"))
+    );
+    assert!(script.body.len() > 1_000_000);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

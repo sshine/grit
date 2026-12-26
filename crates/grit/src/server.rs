@@ -235,6 +235,10 @@ impl AppState {
             .route("/ui/site.css", axum::routing::get(crate::html::ui_site_css))
             .route("/ui/site.js", axum::routing::get(crate::html::ui_site_js))
             .route(
+                "/ui/mermaid.min.js",
+                axum::routing::get(crate::html::ui_mermaid_js),
+            )
+            .route(
                 "/ui/font/ComicShannsMono-Regular.ttf",
                 axum::routing::get(crate::html::ui_font),
             )
