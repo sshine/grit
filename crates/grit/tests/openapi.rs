@@ -19,6 +19,7 @@ const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/orgs/{org}/repos/{repo}/bindings",
     "/api/v1/orgs/{org}/repos/{repo}/bindings/{id}",
     "/api/v1/orgs/{org}/repos/{repo}/config",
+    "/api/v1/orgs/{org}/repos/{repo}/rules",
     "/api/v1/orgs/{org}/repos/{repo}/refs",
     "/api/v1/orgs/{org}/repos/{repo}/commits",
     "/api/v1/orgs/{org}/repos/{repo}/tree",
@@ -92,6 +93,18 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
         doc["paths"]["/api/v1/orgs/{org}/repos"]["post"]["requestBody"].is_object(),
         "create repository request body missing"
     );
+    assert_eq!(
+        doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/rules"]["get"]["operationId"],
+        "getRepoRules"
+    );
+    assert_eq!(
+        doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/rules"]["put"]["operationId"],
+        "updateRepoRules"
+    );
+    assert!(
+        doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/rules"]["put"]["requestBody"].is_object(),
+        "rules update request body missing"
+    );
     assert!(
         doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/blob"]["get"]["responses"]["200"]["content"]
             ["application/octet-stream"]
@@ -139,6 +152,11 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
         "VisibilityPreset",
         "ConfigDocView",
         "ConfigFileView",
+        "RulesDocView",
+        "RulesUpdateBody",
+        "RuleSpec",
+        "RuleEnforcement",
+        "CommitMetadataRule",
         "ReleaseRecord",
         "ReleaseAssetRecord",
         "ReleaseAuthor",

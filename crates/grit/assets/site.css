@@ -2907,3 +2907,191 @@ textarea.form-control {
 .commit-date-box .commit-page-row:last-child {
   border-bottom: 0;
 }
+
+/* Repository rules */
+.rules-page > .field-hint {
+  margin: 0 0 16px;
+}
+
+.validation-diagnostics {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-x: auto;
+  font-family: "ComicShannsMono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.rule-card {
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.rule-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.rule-card-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.rule-enforcement-active {
+  border-color: color-mix(in srgb, var(--success) 55%, var(--border));
+  color: var(--success);
+}
+
+.rule-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  margin: 0 0 14px;
+}
+
+.rule-fact {
+  min-width: 0;
+}
+
+.rule-fact dt {
+  margin-bottom: 2px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rule-fact dd {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.rule-fact code,
+.rule-regex-row code,
+.rule-metadata-field code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.rule-flags,
+.rule-checkbox-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-bottom: 10px;
+}
+
+.rule-flags .checkbox-field,
+.rule-checkbox-grid .checkbox-field {
+  margin-bottom: 0;
+}
+
+.rule-regexes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+
+.rule-regex-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.rule-metadata-field {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.rule-edit {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.rule-edit > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.rule-edit[open] > summary {
+  margin-bottom: 12px;
+}
+
+.rule-form {
+  gap: 12px;
+}
+
+.rule-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.rule-fieldset {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border-muted);
+  border-radius: 6px;
+}
+
+.rule-fieldset > legend {
+  padding: 0 6px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rule-fieldset .form-field {
+  margin-bottom: 10px;
+}
+
+.rule-fieldset .form-field:last-child {
+  margin-bottom: 0;
+}
+
+.rule-delete-form {
+  margin-top: 10px;
+}
+
+.rule-editor {
+  margin-top: 16px;
+}
+
+@media (max-width: 760px) {
+  .rule-card {
+    padding: 16px;
+  }
+
+  .rule-facts,
+  .rule-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

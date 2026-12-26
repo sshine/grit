@@ -37,7 +37,7 @@ use crate::profile::ProfileService;
 use crate::proto::enroute::common::v1alpha1::RepoKey;
 use crate::proto::enroute::hook::v1alpha1 as hook;
 use crate::releases::{AssetStore, AssetStoreError};
-use crate::rules::RuleSpec;
+use crate::rules::{RuleFile, RuleSpec};
 use crate::store::{ReleaseUpdate, Store, StoreError};
 use crate::webauth::WebAuth;
 
@@ -170,6 +170,11 @@ impl AppState {
                     .put_with(update_repo_config, doc_update_repo_config),
             )
             .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/rules",
+                get_with(get_repo_rules, doc_get_repo_rules)
+                    .put_with(update_repo_rules, doc_update_repo_rules),
+            )
+            .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/refs",
                 get_with(list_refs, doc_list_refs),
             )
@@ -273,6 +278,10 @@ impl AppState {
                 "/r/{org}/{repo}/releases/{*tag}",
                 axum::routing::get(crate::html::release_page),
             )
+            .route(
+                "/r/{org}/{repo}/rules",
+                axum::routing::get(crate::html::rules_page).post(crate::html::rules_page_post),
+            )
             .route("/", axum::routing::get(crate::html::landing))
             .route("/orgs/{org}", axum::routing::get(crate::html::org_page))
             .route("/settings", axum::routing::get(crate::html::settings_page))
@@ -373,6 +382,13 @@ impl ApiDoc {
                 Tag {
                     name: "releases".to_string(),
                     description: Some("GitHub-style releases and release assets.".to_string()),
+                    ..Tag::default()
+                },
+                Tag {
+                    name: "rules".to_string(),
+                    description: Some(
+                        "Repository rules stored in organisation configuration.".to_string(),
+                    ),
                     ..Tag::default()
                 },
                 Tag {
@@ -2258,6 +2274,252 @@ async fn update_repo_config(
     Ok(Json(config_doc(&state, &identity, &org, &repo).await?))
 }
 
+/// Rules for one repository, read from `rules/<repo>.toml` in the
+/// organisation's `_config` repository.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct RulesDocView {
+    /// Organisation name.
+    pub org: String,
+    /// Target repository name.
+    pub repo: String,
+    /// Current `_config` head commit, used as the compare-and-swap token on PUT.
+    pub base_commit: String,
+    /// Alias of `base_commit`, matching the configuration document shape.
+    pub head: String,
+    /// Whether the caller may manage rules for this repository.
+    pub can_manage: bool,
+    /// Rules configured for the repository.
+    pub rules: Vec<RuleSpec>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RulesUpdateBody {
+    /// Current `_config` head commit from a previous GET or PUT.
+    base_commit: String,
+    /// Optional commit message for the configuration repository.
+    #[serde(default)]
+    message: Option<String>,
+    /// Replacement rule list. An empty list removes `rules/<repo>.toml`.
+    rules: Vec<RuleSpec>,
+}
+
+/// Whether the caller may manage rules for `repo`: `org:manage`, or
+/// `rule:manage` on the target repository or the organisation's `_config`
+/// repository, matching the `rules/<name>.toml` editability rule of the
+/// configuration API.
+pub(crate) fn rules_manage_allowed(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<bool, ApiError> {
+    if identity.anonymous {
+        return Ok(false);
+    }
+    if org.name == ROOT_ORG {
+        return identity_manages_any_org(state, identity);
+    }
+    if identity_manages_org(state, identity, org)? {
+        return Ok(true);
+    }
+    if let Some(config_repo) = state.store.find_repo(&org.name, CONFIG_REPO)?
+        && policy_allows(
+            state,
+            identity,
+            org,
+            Some(&config_repo),
+            Action::RuleManage,
+            None,
+        )?
+    {
+        return Ok(true);
+    }
+    policy_allows(state, identity, org, Some(repo), Action::RuleManage, None)
+}
+
+pub(crate) fn authorize_rules_manage(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<(), ApiError> {
+    let allowed = rules_manage_allowed(state, identity, org, repo)?;
+    let message = format!(
+        "caller lacks `rule:manage` on repository `{}/{}` or `org:manage`",
+        org.name, repo.name
+    );
+    record_audit(
+        state,
+        identity,
+        org,
+        Some(repo),
+        Action::RuleManage.as_str(),
+        None,
+        if allowed {
+            Ok(())
+        } else {
+            Err(message.as_str())
+        },
+    )
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(message))
+    }
+}
+
+pub(crate) fn authorize_rules_read(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<(), ApiError> {
+    if rules_manage_allowed(state, identity, org, repo)? {
+        return Ok(());
+    }
+    require_allowed(state, identity, org, Some(repo), Action::ContentsRead, None)
+}
+
+pub(crate) async fn load_repo_rules_doc(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<RulesDocView, ApiError> {
+    let config_repo = ensure_org_config_repo(state, org).await?;
+    let (head, files) = state.gitops.load_files(&config_repo).await?;
+    let path = config_files::rule_file_path(&repo.name);
+    let rules = match files.get(&path) {
+        Some(text) => {
+            crate::rules::parse_rule_file(&path, text)
+                .map_err(ApiError::bad_request)?
+                .rules
+        }
+        None => Vec::new(),
+    };
+    let head = head.unwrap_or_default();
+    let can_manage = rules_manage_allowed(state, identity, org, repo)?;
+    Ok(RulesDocView {
+        org: org.name.clone(),
+        repo: repo.name.clone(),
+        base_commit: head.clone(),
+        head,
+        can_manage,
+        rules,
+    })
+}
+
+pub(crate) async fn save_repo_rules(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    base_commit: Option<&str>,
+    rules: &[RuleSpec],
+    message: Option<&str>,
+) -> Result<RulesDocView, ApiError> {
+    let base_commit = base_commit.filter(|base| !base.is_empty());
+    let config_repo = ensure_org_config_repo(state, org).await?;
+    let (head, mut files) = state.gitops.load_files(&config_repo).await?;
+    if let Some(base) = base_commit
+        && head.as_deref() != Some(base)
+    {
+        return Err(ApiError::conflict(
+            "configuration changed since it was loaded",
+        ));
+    }
+    let path = config_files::rule_file_path(&repo.name);
+    if rules.is_empty() {
+        files.remove(&path);
+    } else {
+        let rendered = crate::rules::render_rule_file(&RuleFile {
+            rules: rules.to_vec(),
+        })
+        .map_err(ApiError::bad_request)?;
+        files.insert(path, rendered);
+    }
+    let default_message = format!("Update rules for {}/{}", org.name, repo.name);
+    let message = message
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or(&default_message);
+    state
+        .gitops
+        .commit_tree(
+            org,
+            &config_repo,
+            base_commit,
+            &files,
+            true,
+            message,
+            &identity.commit_identity(),
+        )
+        .await?;
+    load_repo_rules_doc(state, identity, org, repo).await
+}
+
+fn rules_target_repo(
+    state: &AppState,
+    org: &OrgRecord,
+    repo_name: &str,
+) -> Result<RepoRecord, ApiError> {
+    state.store.find_repo(&org.name, repo_name)?.ok_or_else(|| {
+        ApiError::not_found(format!("repository `{}/{}` not found", org.name, repo_name))
+    })
+}
+
+async fn get_repo_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+) -> Result<Json<RulesDocView>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = rules_target_repo(&state, &org, &repo_name)?;
+    authorize_rules_read(&state, &identity, &org, &repo)?;
+    Ok(Json(
+        load_repo_rules_doc(&state, &identity, &org, &repo).await?,
+    ))
+}
+
+async fn update_repo_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    body: Bytes,
+) -> Result<Json<RulesDocView>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = rules_target_repo(&state, &org, &repo_name)?;
+    authorize_rules_manage(&state, &identity, &org, &repo)?;
+    require_mutations_enabled(&state, &headers)?;
+    let body: RulesUpdateBody = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("invalid rules request body: {error}")))?;
+    let base = if body.base_commit.trim().is_empty() {
+        None
+    } else {
+        Some(body.base_commit.as_str())
+    };
+    let doc = save_repo_rules(
+        &state,
+        &identity,
+        &org,
+        &repo,
+        base,
+        &body.rules,
+        body.message.as_deref(),
+    )
+    .await?;
+    Ok(Json(doc))
+}
+
 fn validate_config_path(path: &str) -> Result<(), ApiError> {
     let valid = !path.is_empty()
         && !path.starts_with('/')
@@ -4088,6 +4350,58 @@ fn doc_update_repo_config(mut op: TransformOperation<'_>) -> TransformOperation<
     op = error::<403>(
         op,
         "Caller may not edit the configuration repository or file.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<409>(
+        op,
+        "Configuration changed since `base_commit` or had no changes.",
+    );
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_get_repo_rules(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("getRepoRules")
+        .tag("rules")
+        .summary("Read repository rules")
+        .description(
+            "Read the rules for a repository from `rules/<repo>.toml` in the \
+             organisation's `_config` repository, together with the current \
+             `base_commit` and whether the caller may manage rules.",
+        );
+    op = optional_auth(op);
+    op = response::<200, Json<RulesDocView>>(op, "Repository rules document.");
+    op = error::<401>(
+        op,
+        "Malformed token or authentication required for this repository.",
+    );
+    op = error::<403>(
+        op,
+        "Authenticated caller lacks `contents:read` or `rule:manage`.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    error::<500>(op, "Internal server or storage error.")
+}
+
+fn doc_update_repo_rules(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("updateRepoRules")
+        .tag("rules")
+        .summary("Replace repository rules")
+        .description(
+            "Replace the rules for a repository by committing `rules/<repo>.toml` \
+             to the organisation's `_config` repository with optimistic \
+             `base_commit` checking. An empty `rules` list removes the file. \
+             Requires `rule:manage` on the repository or `org:manage`.",
+        );
+    op = op.input::<Json<RulesUpdateBody>>();
+    op = required_auth(op);
+    op = response::<200, Json<RulesDocView>>(op, "Updated repository rules document.");
+    op = error::<400>(op, "Invalid rules body or configuration validation errors.");
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `rule:manage`, lacks `org:manage`, or mutations are disabled.",
     );
     op = error::<404>(op, "Organisation or repository not found.");
     op = error::<409>(

@@ -78,6 +78,8 @@ enum Command {
     Diff(DiffArgs),
     /// Manage releases and their assets.
     Release(ReleaseArgs),
+    /// Manage repository rules.
+    Rules(RulesArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -581,6 +583,42 @@ enum ReleaseCommand {
         output: Option<PathBuf>,
         #[arg(long)]
         clobber: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct RulesArgs {
+    #[command(subcommand)]
+    command: RulesCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum RulesCommand {
+    /// Print a repository's rules document as JSON.
+    List {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+    },
+    /// Replace a repository's rules from a local TOML file with `[[rule]]` entries.
+    ///
+    /// An empty file (or `rule = []`) removes the repository's rules file.
+    /// Use `--clear` to remove all rules without reading a file.
+    Set {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        /// Local rules TOML file, or `-` for stdin. Required unless `--clear` is used.
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        file: Option<PathBuf>,
+        /// Remove all rules for the repository without reading a file.
+        #[arg(long)]
+        clear: bool,
+        /// Commit message for the `_config` repository.
+        #[arg(long)]
+        message: Option<String>,
     },
 }
 
@@ -1687,6 +1725,7 @@ async fn run_api(server: &str, allow_config_mutations: bool, command: Command) -
                 .await
         }
         Command::Release(args) => run_release(&client, args).await,
+        Command::Rules(args) => run_rules(&client, args).await,
         Command::Serve(_)
         | Command::Login(_)
         | Command::Token(_)
@@ -1926,6 +1965,88 @@ fn validate_file_key(path: &Path) -> String {
         return format!("repos/{name}");
     }
     name
+}
+
+fn rules_segments<'a>(org: &'a str, repo: &'a str) -> Vec<&'a str> {
+    let mut segments = repo_segments(org, repo);
+    segments.push("rules");
+    segments
+}
+
+fn parse_rules_file_input(repo: &str, text: &str) -> Result<Vec<crate::rules::RuleSpec>> {
+    let path = crate::config_files::rule_file_path(repo);
+    let file: crate::rules::RuleFile =
+        toml::from_str(text).map_err(|error| anyhow!("parse {path}: {error}"))?;
+    if file.rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let validated = crate::rules::parse_rule_file(&path, text).map_err(|error| anyhow!(error))?;
+    Ok(validated.rules)
+}
+
+async fn run_rules(client: &ApiClient, args: RulesArgs) -> Result<()> {
+    match args.command {
+        RulesCommand::List { org, repo } => {
+            let segments = rules_segments(&org, &repo);
+            client.send(Method::GET, &segments, &[], None, false).await
+        }
+        RulesCommand::Set {
+            org,
+            repo,
+            file,
+            clear,
+            message,
+        } => {
+            let rules = if clear {
+                Vec::new()
+            } else {
+                let path =
+                    file.ok_or_else(|| anyhow!("--file is required unless --clear is used"))?;
+                let text = if path == Path::new("-") {
+                    let mut text = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut text)
+                        .context("read rules TOML from standard input")?;
+                    text
+                } else {
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("read rules file {}", path.display()))?
+                };
+                parse_rules_file_input(&repo, &text)?
+            };
+            let segments = rules_segments(&org, &repo);
+            let doc = client
+                .request_json(Method::GET, &segments, &[], None)
+                .await?
+                .ok_or_else(|| anyhow!("rules document returned no body"))?;
+            let base_commit = doc["base_commit"]
+                .as_str()
+                .or_else(|| doc["head"].as_str())
+                .ok_or_else(|| anyhow!("rules document missing base_commit"))?
+                .to_string();
+            let mut body = Map::new();
+            body.insert("base_commit".to_string(), json!(base_commit));
+            if let Some(message) = message
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+            {
+                body.insert("message".to_string(), json!(message));
+            }
+            body.insert(
+                "rules".to_string(),
+                serde_json::to_value(&rules).context("encode rules")?,
+            );
+            client
+                .send(
+                    Method::PUT,
+                    &segments,
+                    &[],
+                    Some(Value::Object(body)),
+                    false,
+                )
+                .await
+        }
+    }
 }
 
 async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {

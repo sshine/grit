@@ -173,6 +173,9 @@ Configuration operations reuse the normal policy engine:
 - Editing `repos/<name>.toml` requires `org:manage` or `repo:manage` on that
   repository. A repository manager may therefore change their own repository's
   settings, but not another repository's or the organisation's.
+- Editing `rules/<name>.toml` requires `org:manage` or `rule:manage` on that
+  repository (or on the organisation's `_config` repository). It never grants
+  edits to `repos/<name>.toml`.
 - Pushing directly to Git uses the same write check in `authorize`; `pre_receive`
   additionally inspects each changed file against the caller's management
   rights and rejects invalid TOML, deleted settings files, changed storage keys
@@ -238,3 +241,22 @@ read the repository at all. Read-only repositories show a single top banner;
 the save bar is pinned to the viewport with a count of unapplied changes, and
 leaving with unapplied changes triggers a browser warning. The frontend source
 and rebuild instructions live in `crates/grit-ui/`.
+
+## Rules management
+
+Repository rules are configured through `rules/<repo>.toml` and enforced by
+`pre_receive`. In addition to editing the TOML in `_config`, rules can be
+managed through:
+
+- `GET /api/v1/orgs/{org}/repos/{repo}/rules` (readable with repository
+  `contents:read` or `rule:manage`) returns `org`, `repo`, `base_commit`/`head`,
+  `can_manage` and the `rules` list. `PUT` accepts `{base_commit, message?,
+  rules}` and commits the rendered `rules/<repo>.toml` in one GitOps commit.
+  An empty `rules` list removes the file. `rule:manage` edits only the rules
+  file, not `repos/<repo>.toml`; validation failures return the same rendered
+  progressive diagnostics as `grit config validate`.
+- `grit rules list --org <org> --repo <repo>` and `grit rules set --org <org>
+  --repo <repo> --file <rules.toml>` (or `--clear`).
+- The server-rendered rules page at `/r/{org}/{repo}/rules`, linked from the
+  repository tab bar, with read-only rendering for callers without
+  `rule:manage` and create/edit/delete forms using `base_commit` CAS.

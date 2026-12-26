@@ -14,13 +14,14 @@ use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryVi
 use crate::gitops::GitOpsError;
 use crate::model::{Action, Identity, OrgRecord, ReleaseRecord, RepoRecord, VisibilityPreset};
 use crate::releases::format_bytes;
+use crate::rules::{CommitMetadataRule, RuleEnforcement, RuleSpec};
 use crate::server::{
     AppState, RevisionTarget, SESSION_COOKIE, authenticate_html, authorize_read,
-    config_settings_editable, config_write_allowed, create_repo_for_org, evaluate_access,
-    identity_manages_any_org, map_access_error, policy_allows, repo_creatable_orgs,
-    require_any_org_manage, require_config_settings_manage, require_mutations_enabled,
-    resolve_revision, verify_identity, visible_release_by_tag, visible_release_count,
-    visible_releases_for,
+    authorize_rules_manage, authorize_rules_read, config_settings_editable, config_write_allowed,
+    create_repo_for_org, evaluate_access, identity_manages_any_org, load_repo_rules_doc,
+    map_access_error, policy_allows, repo_creatable_orgs, require_any_org_manage,
+    require_config_settings_manage, require_mutations_enabled, resolve_revision, save_repo_rules,
+    verify_identity, visible_release_by_tag, visible_release_count, visible_releases_for,
 };
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
@@ -3508,6 +3509,753 @@ pub async fn repo_settings_post(
     }
 }
 
+struct RulesPageOverrides {
+    create: Option<RuleSpec>,
+    edit: Option<(usize, RuleSpec)>,
+}
+
+pub async fn rules_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    if let Err(error) = authorize_rules_read(&state, &identity, &org, &repo) {
+        return render_access_error(&state, error, &identity);
+    }
+    render_rules_page(&state, &identity, &org, &repo, None, None).await
+}
+
+pub async fn rules_page_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if identity.anonymous {
+        return sign_in_required_page(&state, "Sign in with OIDC to manage repository rules.");
+    }
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    if let Err(error) = authorize_rules_manage(&state, &identity, &org, &repo) {
+        return access_denied_page(&state, &identity, error.status, &error.message);
+    }
+    if let Err(error) = require_mutations_enabled(&state, &headers) {
+        return access_denied_page(&state, &identity, error.status, &error.message);
+    }
+    let doc = match load_repo_rules_doc(&state, &identity, &org, &repo).await {
+        Ok(doc) => doc,
+        Err(error) => return render_rules_load_error(&state, &identity, error),
+    };
+    let pairs = parse_form_pairs(&body);
+    let base_commit = form_value_alias(&pairs, &["base_commit", "base"]).unwrap_or_default();
+    let base = if base_commit.trim().is_empty() {
+        None
+    } else {
+        Some(base_commit.as_str())
+    };
+    let operation = form_value_alias(&pairs, &["operation", "action", "intent", "op"])
+        .unwrap_or_else(|| "create".to_string());
+    let operation = operation.trim().to_ascii_lowercase();
+    let mut rules = doc.rules.clone();
+    let mut overrides = None;
+    let message = match operation.as_str() {
+        "create" | "add" | "new" => {
+            let spec = match parse_rule_form(&pairs) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    return render_rules_page(
+                        &state,
+                        &identity,
+                        &org,
+                        &repo,
+                        None,
+                        Some((StatusCode::BAD_REQUEST, message)),
+                    )
+                    .await;
+                }
+            };
+            let name = spec.name.clone();
+            rules.push(spec.clone());
+            overrides = Some(RulesPageOverrides {
+                create: Some(spec),
+                edit: None,
+            });
+            Some(format!(
+                "Create rule `{name}` for {}/{}",
+                org.name, repo.name
+            ))
+        }
+        "update" | "edit" => {
+            let spec = match parse_rule_form(&pairs) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    return render_rules_page(
+                        &state,
+                        &identity,
+                        &org,
+                        &repo,
+                        None,
+                        Some((StatusCode::BAD_REQUEST, message)),
+                    )
+                    .await;
+                }
+            };
+            let index = match find_rule_index(&pairs, &doc.rules) {
+                Ok(index) if index < doc.rules.len() => index,
+                Ok(index) => {
+                    return render_rules_page(
+                        &state,
+                        &identity,
+                        &org,
+                        &repo,
+                        None,
+                        Some((
+                            StatusCode::BAD_REQUEST,
+                            format!("rule index {index} is out of range"),
+                        )),
+                    )
+                    .await;
+                }
+                Err(message) => {
+                    return render_rules_page(
+                        &state,
+                        &identity,
+                        &org,
+                        &repo,
+                        None,
+                        Some((StatusCode::BAD_REQUEST, message)),
+                    )
+                    .await;
+                }
+            };
+            let old_name = doc.rules[index].name.clone();
+            rules[index] = spec.clone();
+            overrides = Some(RulesPageOverrides {
+                create: None,
+                edit: Some((index, spec)),
+            });
+            Some(format!(
+                "Update rule `{old_name}` for {}/{}",
+                org.name, repo.name
+            ))
+        }
+        "delete" | "remove" => {
+            let index = match find_rule_index(&pairs, &doc.rules) {
+                Ok(index) if index < doc.rules.len() => index,
+                Ok(index) => {
+                    return render_rules_page(
+                        &state,
+                        &identity,
+                        &org,
+                        &repo,
+                        None,
+                        Some((
+                            StatusCode::BAD_REQUEST,
+                            format!("rule index {index} is out of range"),
+                        )),
+                    )
+                    .await;
+                }
+                Err(message) => {
+                    return render_rules_page(
+                        &state,
+                        &identity,
+                        &org,
+                        &repo,
+                        None,
+                        Some((StatusCode::BAD_REQUEST, message)),
+                    )
+                    .await;
+                }
+            };
+            let removed = rules.remove(index);
+            Some(format!(
+                "Delete rule `{}` for {}/{}",
+                removed.name, org.name, repo.name
+            ))
+        }
+        other => {
+            return render_rules_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                None,
+                Some((
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported rules operation `{other}`"),
+                )),
+            )
+            .await;
+        }
+    };
+    let location = format!(
+        "/r/{}/{}/rules",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    );
+    match save_repo_rules(
+        &state,
+        &identity,
+        &org,
+        &repo,
+        base,
+        &rules,
+        message.as_deref(),
+    )
+    .await
+    {
+        Ok(_) => redirect_response(&location, None),
+        Err(error)
+            if error.status == StatusCode::CONFLICT && error.message == "no changes to commit" =>
+        {
+            redirect_response(&location, None)
+        }
+        Err(error) => {
+            let status = error.status;
+            let message = error.message;
+            render_rules_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                overrides,
+                Some((status, message)),
+            )
+            .await
+        }
+    }
+}
+
+fn render_rules_load_error(
+    state: &AppState,
+    identity: &Identity,
+    error: crate::server::ApiError,
+) -> Response {
+    if matches!(
+        error.status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    ) {
+        render_access_error(state, error, identity)
+    } else {
+        internal_page_response(state, identity, &error.message)
+    }
+}
+
+async fn render_rules_page(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    overrides: Option<RulesPageOverrides>,
+    error: Option<(StatusCode, String)>,
+) -> Response {
+    let doc = match load_repo_rules_doc(state, identity, org, repo).await {
+        Ok(doc) => doc,
+        Err(error) => return render_rules_load_error(state, identity, error),
+    };
+    let target = RevisionTarget::Ref(repo.default_branch.clone());
+    let visible_refs = visible_refs_for(state, identity, org, repo)
+        .await
+        .unwrap_or_default();
+    let header = repo_header_html(
+        state,
+        identity,
+        org,
+        repo,
+        &target,
+        &visible_refs,
+        "rules",
+        "",
+    );
+    let can_manage = doc.can_manage;
+    let action = format!(
+        "/r/{}/{}/rules",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    );
+    let banner = if can_manage {
+        String::new()
+    } else {
+        "<div class=\"flash settings-banner\" role=\"status\">Read-only: you need <code>rule:manage</code> on this repository or <code>org:manage</code> to change rules.</div>".to_string()
+    };
+    let error_html = error
+        .as_ref()
+        .map(|(_, message)| {
+            format!(
+                "<div class=\"form-error\" role=\"alert\"><pre class=\"validation-diagnostics\">{}</pre></div>",
+                escape(message)
+            )
+        })
+        .unwrap_or_default();
+    let create_rule = overrides
+        .as_ref()
+        .and_then(|overrides| overrides.create.clone())
+        .unwrap_or_else(|| RuleSpec {
+            name: String::new(),
+            enforcement: RuleEnforcement::Active,
+            ..RuleSpec::default()
+        });
+    let mut cards = String::new();
+    for (index, rule) in doc.rules.iter().enumerate() {
+        let edit_override = overrides
+            .as_ref()
+            .and_then(|overrides| overrides.edit.as_ref())
+            .filter(|(override_index, _)| *override_index == index)
+            .map(|(_, spec)| spec.clone());
+        let edit_open = edit_override.is_some();
+        let edit_rule = edit_override.unwrap_or_else(|| rule.clone());
+        cards.push_str(&rule_card_html(
+            index,
+            rule,
+            &edit_rule,
+            can_manage,
+            &action,
+            &doc.base_commit,
+            edit_open,
+        ));
+    }
+    let list_html = if doc.rules.is_empty() {
+        "<p class=\"rules-empty field-hint\">No rules are configured for this repository.</p>"
+            .to_string()
+    } else {
+        format!("<div class=\"rule-list\">{cards}</div>")
+    };
+    let create_html = if can_manage {
+        format!(
+            "<section class=\"creation-card settings-card rule-editor\" id=\"create-rule\">\
+             <h2>Create rule</h2>\
+             <form method=\"post\" action=\"{action}\" class=\"settings-form rule-form\">\
+             <input type=\"hidden\" name=\"operation\" value=\"create\">\
+             <input type=\"hidden\" name=\"base_commit\" value=\"{base_commit}\">\
+             {fields}\
+             <div class=\"form-actions\"><button type=\"submit\" class=\"btn btn-primary\">Create rule</button></div>\
+             </form></section>",
+            action = escape(&action),
+            base_commit = escape(&doc.base_commit),
+            fields = rule_form_fields_html("create", &create_rule),
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "{}<div class=\"config-settings rules-page\">\
+         {}<h1>Rules</h1>\
+         <p class=\"field-hint\">Rules are stored in <code>{}</code> in the organisation <code>_config</code> repository and enforced by the pre-receive hook.</p>\
+         {}{}{}</div>",
+        header,
+        banner,
+        escape(&config_files::rule_file_path(&repo.name)),
+        error_html,
+        list_html,
+        create_html
+    );
+    let status = error
+        .as_ref()
+        .map(|(status, _)| *status)
+        .unwrap_or(StatusCode::OK);
+    html_response(
+        status,
+        &document_page(
+            state,
+            &format!("{}/{} — Rules", org.name, repo.name),
+            identity,
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: Some("Rules"),
+            }),
+            &body,
+        ),
+    )
+}
+
+fn rule_card_html(
+    index: usize,
+    rule: &RuleSpec,
+    edit_rule: &RuleSpec,
+    can_manage: bool,
+    action: &str,
+    base_commit: &str,
+    edit_open: bool,
+) -> String {
+    let patterns_html = |patterns: &[String]| {
+        if patterns.is_empty() {
+            "<span class=\"field-hint\">None</span>".to_string()
+        } else {
+            patterns
+                .iter()
+                .map(|pattern| format!("<code>{}</code>", escape(pattern)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    let enforcement_label = match rule.enforcement {
+        RuleEnforcement::Active => "Active",
+        RuleEnforcement::Disabled => "Disabled",
+    };
+    let enforcement_class = match rule.enforcement {
+        RuleEnforcement::Active => "badge rule-enforcement-active",
+        RuleEnforcement::Disabled => "badge badge-warning rule-enforcement-disabled",
+    };
+    let flag_html = |label: &str, value: bool| {
+        format!(
+            "<label class=\"checkbox-field\"><input type=\"checkbox\" disabled{}><span>{}</span></label>",
+            if value { " checked" } else { "" },
+            label
+        )
+    };
+    let metadata_html = match &rule.commit_metadata {
+        None => "None".to_string(),
+        Some(metadata) => {
+            let fields: [(&str, &[String]); 6] = [
+                ("author email", &metadata.author_email),
+                ("committer email", &metadata.committer_email),
+                ("author name", &metadata.author_name),
+                ("committer name", &metadata.committer_name),
+                ("message subject", &metadata.message_subject),
+                ("message body", &metadata.message_body),
+            ];
+            let parts = fields
+                .into_iter()
+                .filter(|(_, patterns)| !patterns.is_empty())
+                .map(|(label, patterns)| {
+                    format!(
+                        "<span class=\"rule-metadata-field\"><strong>{label}:</strong> {}</span>",
+                        patterns_html(patterns)
+                    )
+                })
+                .collect::<Vec<_>>();
+            if parts.is_empty() {
+                "None".to_string()
+            } else {
+                parts.join(" ")
+            }
+        }
+    };
+    let manage_html = if can_manage {
+        format!(
+            "<details class=\"rule-edit\"{open}><summary>Edit rule</summary>\
+             <form method=\"post\" action=\"{action}\" class=\"settings-form rule-form\">\
+             <input type=\"hidden\" name=\"operation\" value=\"update\">\
+             <input type=\"hidden\" name=\"rule_index\" value=\"{index}\">\
+             <input type=\"hidden\" name=\"original_name\" value=\"{original_name}\">\
+             <input type=\"hidden\" name=\"base_commit\" value=\"{base_commit}\">\
+             {fields}\
+             <div class=\"form-actions\"><button type=\"submit\" class=\"btn btn-primary\">Save rule</button></div>\
+             </form></details>\
+             <form method=\"post\" action=\"{action}\" class=\"rule-delete-form\">\
+             <input type=\"hidden\" name=\"operation\" value=\"delete\">\
+             <input type=\"hidden\" name=\"rule_index\" value=\"{index}\">\
+             <input type=\"hidden\" name=\"rule_name\" value=\"{rule_name}\">\
+             <input type=\"hidden\" name=\"base_commit\" value=\"{base_commit}\">\
+             <button type=\"submit\" class=\"btn btn-sm rule-delete-button\">Delete rule</button>\
+             </form>",
+            open = if edit_open { " open" } else { "" },
+            action = escape(action),
+            index = index,
+            original_name = escape(&rule.name),
+            base_commit = escape(base_commit),
+            fields = rule_form_fields_html(&format!("edit-{index}"), edit_rule),
+            rule_name = escape(&rule.name),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<article class=\"rule-card\" data-rule-index=\"{index}\" data-rule-name=\"{name}\">\
+         <div class=\"rule-card-head\"><h2 class=\"rule-name\">{name}</h2><span class=\"{enforcement_class}\">{enforcement_label}</span></div>\
+         <dl class=\"rule-facts\">\
+         <div class=\"rule-fact\"><dt>Default branch</dt><dd>{default_branch}</dd></div>\
+         <div class=\"rule-fact\"><dt>Branch patterns</dt><dd>{branch_patterns}</dd></div>\
+         <div class=\"rule-fact\"><dt>Tag patterns</dt><dd>{tag_patterns}</dd></div>\
+         <div class=\"rule-fact\"><dt>Exclusions</dt><dd>{exclude}</dd></div>\
+         </dl>\
+         <div class=\"rule-flags\" aria-label=\"Restrictions\">{flags}</div>\
+         <div class=\"rule-regexes\">\
+         <div class=\"rule-regex-row\"><strong>Branch name regexes</strong> {branch_name_patterns}</div>\
+         <div class=\"rule-regex-row\"><strong>Commit metadata regexes</strong> {metadata}</div>\
+         </div>{manage_html}</article>",
+        name = escape(&rule.name),
+        enforcement_class = enforcement_class,
+        enforcement_label = enforcement_label,
+        default_branch = if rule.default_branch { "Yes" } else { "No" },
+        branch_patterns = patterns_html(&rule.branch_patterns),
+        tag_patterns = patterns_html(&rule.tag_patterns),
+        exclude = patterns_html(&rule.exclude),
+        flags = [
+            flag_html("Block force pushes", rule.block_force_push),
+            flag_html("Restrict creations", rule.restrict_creations),
+            flag_html("Restrict updates", rule.restrict_updates),
+            flag_html("Restrict deletions", rule.restrict_deletions),
+        ]
+        .join(""),
+        branch_name_patterns = patterns_html(&rule.branch_name_patterns),
+        metadata = metadata_html,
+        manage_html = manage_html,
+    )
+}
+
+fn rule_form_fields_html(prefix: &str, rule: &RuleSpec) -> String {
+    let field_id = |name: &str| format!("{prefix}-{name}");
+    let active_selected = if rule.enforcement == RuleEnforcement::Active {
+        " selected"
+    } else {
+        ""
+    };
+    let disabled_selected = if rule.enforcement == RuleEnforcement::Disabled {
+        " selected"
+    } else {
+        ""
+    };
+    let checkbox = |name: &str, label: &str, checked: bool| {
+        format!(
+            "<label class=\"checkbox-field\" for=\"{id}\"><input type=\"hidden\" name=\"{name}\" value=\"false\"><input id=\"{id}\" type=\"checkbox\" name=\"{name}\" value=\"true\"{checked}><span>{label}</span></label>",
+            id = escape(&field_id(name)),
+            name = name,
+            checked = if checked { " checked" } else { "" },
+            label = label,
+        )
+    };
+    let textarea = |name: &str, label: &str, values: &[String], placeholder: &str, hint: &str| {
+        format!(
+            "<div class=\"form-field\"><label class=\"field-label\" for=\"{id}\">{label}</label><textarea class=\"form-control\" id=\"{id}\" name=\"{name}\" rows=\"3\" placeholder=\"{placeholder}\">{content}</textarea><span class=\"field-hint\">{hint}</span></div>",
+            id = escape(&field_id(name)),
+            label = label,
+            name = name,
+            placeholder = escape(placeholder),
+            content = escape(&values.join("\n")),
+            hint = hint,
+        )
+    };
+    let metadata = rule.commit_metadata.clone().unwrap_or_default();
+    format!(
+        "<div class=\"rule-form-grid\">\
+         <div class=\"form-field\"><label class=\"field-label\" for=\"{name_id}\">Name</label><input class=\"form-control\" id=\"{name_id}\" name=\"name\" type=\"text\" value=\"{name}\" placeholder=\"protect-default\"></div>\
+         <div class=\"form-field\"><label class=\"field-label\" for=\"{enforcement_id}\">Enforcement</label><select class=\"form-control\" id=\"{enforcement_id}\" name=\"enforcement\"><option value=\"active\"{active_selected}>Active</option><option value=\"disabled\"{disabled_selected}>Disabled</option></select></div>\
+         </div>\
+         <fieldset class=\"rule-fieldset\"><legend>Targets</legend>{default_branch}{branch_patterns}{tag_patterns}{exclude}</fieldset>\
+         <fieldset class=\"rule-fieldset\"><legend>Restrictions</legend><div class=\"rule-checkbox-grid\">{block_force_push}{restrict_creations}{restrict_updates}{restrict_deletions}</div></fieldset>\
+         {branch_name_patterns}\
+         <fieldset class=\"rule-fieldset\"><legend>Commit metadata regexes</legend><div class=\"rule-form-grid\">{author_email}{committer_email}{author_name}{committer_name}{message_subject}{message_body}</div></fieldset>",
+        name_id = escape(&field_id("name")),
+        name = escape(&rule.name),
+        enforcement_id = escape(&field_id("enforcement")),
+        active_selected = active_selected,
+        disabled_selected = disabled_selected,
+        default_branch = checkbox("default_branch", "Default branch", rule.default_branch),
+        branch_patterns = textarea(
+            "branch_patterns",
+            "Branch patterns",
+            &rule.branch_patterns,
+            "release/*",
+            "One glob per line, without <code>refs/heads/</code>.",
+        ),
+        tag_patterns = textarea(
+            "tag_patterns",
+            "Tag patterns",
+            &rule.tag_patterns,
+            "v*",
+            "One glob per line, without <code>refs/tags/</code>.",
+        ),
+        exclude = textarea(
+            "exclude",
+            "Exclusions",
+            &rule.exclude,
+            "refs/heads/release/next",
+            "One full ref pattern per line, starting with <code>refs/</code>.",
+        ),
+        block_force_push = checkbox(
+            "block_force_push",
+            "Block force pushes",
+            rule.block_force_push
+        ),
+        restrict_creations = checkbox(
+            "restrict_creations",
+            "Restrict creations",
+            rule.restrict_creations
+        ),
+        restrict_updates = checkbox(
+            "restrict_updates",
+            "Restrict updates",
+            rule.restrict_updates
+        ),
+        restrict_deletions = checkbox(
+            "restrict_deletions",
+            "Restrict deletions",
+            rule.restrict_deletions
+        ),
+        branch_name_patterns = textarea(
+            "branch_name_patterns",
+            "Branch name regexes",
+            &rule.branch_name_patterns,
+            "^feature/[a-z0-9._-]+$",
+            "Full-match regexes, one per line; requires a branch target.",
+        ),
+        author_email = textarea(
+            "author_email",
+            "Author email regexes",
+            &metadata.author_email,
+            "^[^@]+@example\\.com$",
+            "One full-match regex per line."
+        ),
+        committer_email = textarea(
+            "committer_email",
+            "Committer email regexes",
+            &metadata.committer_email,
+            "",
+            "One full-match regex per line."
+        ),
+        author_name = textarea(
+            "author_name",
+            "Author name regexes",
+            &metadata.author_name,
+            "",
+            "One full-match regex per line."
+        ),
+        committer_name = textarea(
+            "committer_name",
+            "Committer name regexes",
+            &metadata.committer_name,
+            "",
+            "One full-match regex per line."
+        ),
+        message_subject = textarea(
+            "message_subject",
+            "Message subject regexes",
+            &metadata.message_subject,
+            "^(feat|fix): .+",
+            "One full-match regex per line."
+        ),
+        message_body = textarea(
+            "message_body",
+            "Message body regexes",
+            &metadata.message_body,
+            "",
+            "One full-match regex per line."
+        ),
+    )
+}
+
+fn form_pattern_list(pairs: &[(String, String)], key: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for raw in form_values(pairs, key) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                values.push(trimmed.to_string());
+            }
+        }
+    }
+    values
+}
+
+fn parse_rule_form(pairs: &[(String, String)]) -> Result<RuleSpec, String> {
+    let name = form_value(pairs, "name")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let enforcement = match form_value(pairs, "enforcement")
+        .unwrap_or_else(|| "active".to_string())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "active" | "" => RuleEnforcement::Active,
+        "disabled" => RuleEnforcement::Disabled,
+        other => {
+            return Err(format!(
+                "invalid enforcement `{other}`; use `active` or `disabled`"
+            ));
+        }
+    };
+    let metadata = CommitMetadataRule {
+        author_email: form_pattern_list(pairs, "author_email"),
+        committer_email: form_pattern_list(pairs, "committer_email"),
+        author_name: form_pattern_list(pairs, "author_name"),
+        committer_name: form_pattern_list(pairs, "committer_name"),
+        message_subject: form_pattern_list(pairs, "message_subject"),
+        message_body: form_pattern_list(pairs, "message_body"),
+    };
+    Ok(RuleSpec {
+        name,
+        enforcement,
+        default_branch: form_bool(pairs, "default_branch"),
+        branch_patterns: form_pattern_list(pairs, "branch_patterns"),
+        tag_patterns: form_pattern_list(pairs, "tag_patterns"),
+        exclude: form_pattern_list(pairs, "exclude"),
+        block_force_push: form_bool(pairs, "block_force_push"),
+        restrict_creations: form_bool(pairs, "restrict_creations"),
+        restrict_updates: form_bool(pairs, "restrict_updates"),
+        restrict_deletions: form_bool(pairs, "restrict_deletions"),
+        branch_name_patterns: form_pattern_list(pairs, "branch_name_patterns"),
+        commit_metadata: if metadata.is_empty() {
+            None
+        } else {
+            Some(metadata)
+        },
+    })
+}
+
+fn find_rule_index(pairs: &[(String, String)], rules: &[RuleSpec]) -> Result<usize, String> {
+    if let Some(raw) = form_value_alias(pairs, &["rule_index", "index"])
+        && !raw.trim().is_empty()
+    {
+        return raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid rule index `{raw}`"));
+    }
+    if let Some(name) = form_value_alias(pairs, &["original_name", "rule_name", "name"]) {
+        let name = name.trim();
+        if !name.is_empty() {
+            return rules
+                .iter()
+                .position(|rule| rule.name == name)
+                .ok_or_else(|| format!("rule `{name}` not found"));
+        }
+    }
+    Err("missing rule index or name".to_string())
+}
+
 fn command_section(
     state: &AppState,
     identity: &Identity,
@@ -4228,6 +4976,12 @@ fn repo_header_html(
     let branches_url = branches_page_url(org, repo);
     let tags_url = tags_page_url(org, repo);
     let releases_url = releases_page_url(org, repo);
+    let rules_url = format!(
+        "/r/{}/{}/rules",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    );
+    let rules_count = repo.rules.len();
     let release_count = visible_release_count(state, identity, org, repo);
     let clone_url = format!(
         "{}/{}/{}.git",
@@ -4257,6 +5011,7 @@ fn repo_header_html(
     let releases_active = if active == "releases" { " active" } else { "" };
     let branches_active = if active == "branches" { " active" } else { "" };
     let tags_active = if active == "tags" { " active" } else { "" };
+    let rules_active = if active == "rules" { " active" } else { "" };
     let mut ref_links = String::new();
     for reference in visible_refs.iter().take(30) {
         let url = if active == "commits" {
@@ -4278,7 +5033,8 @@ fn repo_header_html(
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
+         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} Rules <span class=\"counter\">{}</span></a>",
         code_active,
         escape(&root_url),
         icon("code"),
@@ -4298,7 +5054,11 @@ fn repo_header_html(
         escape(&tags_url),
         icon("tag"),
         tag_label,
-        tag_count
+        tag_count,
+        rules_active,
+        escape(&rules_url),
+        icon("lock"),
+        rules_count
     );
     if repo.name == CONFIG_REPO {
         let edit_active = if active == "edit" { " active" } else { "" };

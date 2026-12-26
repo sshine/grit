@@ -295,6 +295,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET .../repos/{repo}/releases/{id}/assets/{asset_id}/download` | Stream raw asset bytes and count download |
 | `DELETE .../repos/{repo}/releases/{id}/assets/{asset_id}` | Delete a release asset |
 | `GET/PUT .../repos/{repo}/config` | Read or commit a `_config` repository document with `base_commit` CAS |
+| `GET/PUT .../repos/{repo}/rules` | Read or replace repository rules in `rules/<repo>.toml` with `base_commit` CAS |
 | `POST /api/enroute/hooks` | Signed protobuf hook calls from Enroute |
 | `POST /internal/defaults` | Signed Helm defaults update from the chart Job |
 | `GET /` | GitHub-style profile/repositories page of readable repositories |
@@ -309,6 +310,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `GET /r/{org}/{repo}/tags` | Tags overview |
 | `GET /r/{org}/{repo}/releases` | Releases page with sections, right-hand TOC, search and storage usage |
 | `GET /r/{org}/{repo}/releases/{tag}` | Dedicated release page with the same release section |
+| `GET/POST /r/{org}/{repo}/rules` | Server-rendered rule list and create/edit/delete forms with `base_commit` CAS |
 | `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
 | `GET /ui/site.css`, `GET /ui/site.js` | Shared GitHub-like site styles and small interaction helpers |
 | `GET /ui/logo/{16,32,64,128,256,512,1024}.png` | Grit logo resizes with transparent background |
@@ -320,6 +322,7 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 - Patch repository: `{"name":"new-name","description":"","default_branch":"main","archived":false}` (all optional; descriptions are limited to 350 characters).
 - Visibility: `{"preset":"public"}` where preset is `public`, `internal` or `private`.
 - Binding: `{"subject":"user:<sub>","action":"contents:write","ref_pattern":"refs/heads/feature/*"}` (`ref_pattern` optional).
+- Rules update: `{"base_commit":"<head>","message":"optional","rules":[{...}]}`; `rules` entries follow the `RuleSpec` schema, and an empty list removes `rules/<repo>.toml`.
 - Creation returns `201`; deletion returns `204`; errors are `{"error":"..."}` with `400`, `401`, `403`, `404`, `409`, `413`, `500` or `502` as appropriate.
 
 ## CLI summary
@@ -344,11 +347,12 @@ The `grit` binary provides server and client commands:
 - `grit --allow-config-mutations <command>` explicitly enables configuration mutations for one request when `gitops.allow_mutations` is `false`.
 - `grit config apply-defaults --server <url> --key signing-key.pem --file defaults.toml` sends a signed defaults update to `POST /internal/defaults`; the Helm chart runs this from its apply-defaults Job. With `--audit-loki-url <loki>` (or `GRIT_AUDIT_LOKI_URL`), it first queries the exported `job="kubernetes-audit"` logs for the authenticated deployer of `--audit-deployment` in `--audit-namespace` and sends that identity as signed commit attribution headers; otherwise it falls back to `helm`.
 - `grit repo list --org <org> --show-hidden` includes hidden underscore-prefixed repositories such as `_config`.
+- `grit rules list --org <org> --repo <repo>` prints the repository's rules document as JSON. `grit rules set --org <org> --repo <repo> --file <rules.toml>` validates a local `[[rule]]` file and commits it with `base_commit` CAS; an empty file (`rule = []`) or `--clear` removes the rules file. `--message` sets the configuration commit message.
 - `grit login` runs OIDC login as a ZITADEL public client using PKCE on loopback port 18090 or `--device` for headless machines. It talks to ZITADEL directly and stores its own access and refresh tokens locally; no token files or helper scripts are distributed between users.
 - `grit token` gets the current access token for scripts and git.
 - `grit logout` removes stored tokens.
 - `grit git-credential` implements a git credential helper using the stored OIDC access token as the Basic password. Configure it for the forge host, for example `git config --global credential.https://grit.example.com.helper '!grit git-credential'`. When no valid stored login exists, the helper answers `quit=1` so git fails immediately instead of opening a desktop askpass window. Grit and Enroute have no SSH transport; git only uses HTTPS. A desktop askpass window on a git HTTPS URL is git prompting for Basic-auth credentials, not an SSH connection.
-- API client commands: `whoami`, `org` (including `org create`, `org rename` and `org delete`), `repo`, `config`, `bindings`, `refs`, `commits`, `tree`, `blob`, `diff` and `release` (`create`, `list`, `view`, `edit`, `upload`, `delete`, `delete-asset` and `download`).
+- API client commands: `whoami`, `org` (including `org create`, `org rename` and `org delete`), `repo`, `config`, `bindings`, `rules` (`list`, `set`), `refs`, `commits`, `tree`, `blob`, `diff` and `release` (`create`, `list`, `view`, `edit`, `upload`, `delete`, `delete-asset` and `download`).
 
 Tokens are stored in a protected file with mode `0600`. The location is `$GRIT_TOKEN_STORE` when set, otherwise `$XDG_CONFIG_HOME/grit/tokens.json`, otherwise `$HOME/.config/grit/tokens.json`. This is a minimal protected file store, not an OS keychain yet.
 
