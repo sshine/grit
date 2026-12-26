@@ -1818,6 +1818,10 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
     assert!(html.contains("name=\"site_subtitle\""));
     assert!(html.contains("name=\"site_description\""));
     assert!(html.contains("name=\"allow_mutations\""));
+    assert!(html.contains("Allow configuration changes via API / CLI / web"));
+    assert!(html.contains(
+        "When disabled, only git pushes to <code>_config</code> can change configuration."
+    ));
     assert!(html.contains("name=\"hide_underscore_repos\""));
     assert!(html.contains("name=\"hide_unauthorized_pages\""));
     assert!(html.contains("value=\"grit\""));

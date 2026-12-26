@@ -3170,8 +3170,8 @@ fn render_root_settings_form(
 </section>
 <section class="creation-card settings-card">
 <h2>GitOps</h2>
-<label class="checkbox-field"><input type="hidden" name="allow_mutations" value="false"><input type="checkbox" name="allow_mutations" value="true"{allow_mutations_checked}{disabled}><span>Allow configuration mutations</span></label>
-<span class="field-hint">When disabled, API and UI configuration changes are rejected.</span>
+<label class="checkbox-field"><input type="hidden" name="allow_mutations" value="false"><input type="checkbox" name="allow_mutations" value="true"{allow_mutations_checked}{disabled}><span>Allow configuration changes via API / CLI / web</span></label>
+<span class="field-hint">When disabled, only git pushes to <code>_config</code> can change configuration.</span>
 </section>
 <section class="creation-card settings-card">
 <h2>Display</h2>
