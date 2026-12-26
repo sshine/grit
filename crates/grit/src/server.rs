@@ -2553,20 +2553,9 @@ fn unix_now() -> i64 {
 }
 
 fn release_author(identity: &Identity) -> ReleaseAuthor {
-    let name = identity
-        .name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| {
-            identity
-                .preferred_username
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-        })
-        .unwrap_or_else(|| identity.subject.clone());
     ReleaseAuthor {
         subject: identity.subject.clone(),
-        name,
+        name: identity.display_name(),
     }
 }
 

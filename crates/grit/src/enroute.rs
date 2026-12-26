@@ -586,6 +586,12 @@ impl GitBackend for EnrouteBackend {
                 },
             })
             .collect();
+        let author_identity = api::Identity {
+            name: author.name.clone(),
+            email: author.email.clone(),
+            timestamp: None,
+            utc_offset_seconds: 0,
+        };
         let response = client
             .create_commit(api::CreateCommitRequest {
                 repo: Some(RepoKey {
@@ -594,13 +600,8 @@ impl GitBackend for EnrouteBackend {
                 branch: branch.to_string(),
                 expected_old_commit,
                 message: message.to_string(),
-                author: Some(api::Identity {
-                    name: author.name.clone(),
-                    email: author.email.clone(),
-                    timestamp: None,
-                    utc_offset_seconds: 0,
-                }),
-                committer: None,
+                author: Some(author_identity.clone()),
+                committer: Some(author_identity),
                 changes,
             })
             .await

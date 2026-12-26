@@ -6,13 +6,14 @@ use anyhow::{Result, anyhow, ensure};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::{
-    Harness, add_binding, authorize_context, form_body, get, grant_org_repo_admin, identity,
-    post_form, post_json, post_receive, pre_receive, put_json, ref_command,
+    Harness, TEST_ISSUER, add_binding, authorize_context, form_body, get, grant_org_repo_admin,
+    identity, post_form, post_json, post_receive, pre_receive, put_json, ref_command,
 };
 use grit::config_files::{self, CONFIG_REPO, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG, repo_file_path};
 use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, GitBackend};
 use grit::model::{Action, VisibilityPreset};
-use grit::store::{BootstrapBinding, BootstrapConfig};
+use grit::profile::ProfileClaims;
+use grit::store::{BootstrapBinding, BootstrapConfig, ProfileRecord};
 use serde_json::json;
 use tower::ServiceExt as _;
 
@@ -157,6 +158,212 @@ async fn api_mutations_commit_to_config_repo_and_project_back() -> Result<()> {
     let files = harness.backend.latest_files(&config_repo.storage_key);
     assert!(!files.contains_key(&repo_file_path("gadget")));
     assert!(harness.backend.calls().deleted.contains(&storage_key));
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_commits_use_enriched_full_name_and_identity_fallbacks() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    let scopes = [
+        "org:read",
+        "org:manage",
+        "repo:create",
+        "repo:manage",
+        "repo:read",
+        "repo:write",
+        "repo:maintain",
+    ];
+
+    // ZITADEL JWT access tokens can carry only the subject. The full name is
+    // supplied by profile enrichment from the UserInfo endpoint.
+    let full_name_subject = "398483154014308154";
+    let mut full_name_user = identity(full_name_subject, &scopes);
+    full_name_user.name = None;
+    full_name_user.preferred_username = None;
+    full_name_user.email = None;
+    full_name_user.client_id = Some("405366890651715540".to_string());
+    harness
+        .verifier
+        .insert("oauth-subject-only", full_name_user);
+    harness.verifier.insert_profile(
+        full_name_subject,
+        ProfileClaims {
+            name: Some("Simon Shine".to_string()),
+            preferred_username: Some("simon".to_string()),
+            email: Some("simon@example.com".to_string()),
+            ..ProfileClaims::default()
+        },
+    );
+    grant_org_repo_admin(&harness.store, &org, &format!("user:{full_name_subject}"))?;
+
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("oauth-subject-only"),
+        &json!({ "name": "widget", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let last = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .pop()
+        .ok_or_else(|| anyhow!("missing config commit"))?;
+    assert_eq!(last.message, "Create repository acme/widget");
+    assert_eq!(last.author.name, "Simon Shine");
+    assert_eq!(last.author.email, "simon@example.com");
+
+    // Web form configuration mutations use the same enriched full name.
+    let web_created = post_form(
+        &harness.router,
+        "/new",
+        Some("oauth-subject-only"),
+        &form_body(&[
+            ("org", "acme"),
+            ("name", "webwidget"),
+            ("description", ""),
+            ("visibility", "internal"),
+            ("default_branch", "main"),
+        ]),
+    )
+    .await?;
+    assert_eq!(web_created.status, StatusCode::FOUND);
+    let web_last = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .pop()
+        .ok_or_else(|| anyhow!("missing web config commit"))?;
+    assert_eq!(web_last.message, "Create repository acme/webwidget");
+    assert_eq!(web_last.author.name, "Simon Shine");
+    assert_eq!(web_last.author.email, "simon@example.com");
+
+    // A cached profile record from an earlier UserInfo fetch also enriches a
+    // subject-only token.
+    let cached_subject = "398483154014308155";
+    let mut cached_user = identity(cached_subject, &scopes);
+    cached_user.name = None;
+    cached_user.preferred_username = None;
+    cached_user.email = None;
+    harness.verifier.insert("oauth-cached-profile", cached_user);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    harness.store.upsert_profile(
+        TEST_ISSUER,
+        cached_subject,
+        &ProfileRecord {
+            display_name: Some("Grace Hopper".to_string()),
+            email: Some("grace@example.com".to_string()),
+            preferred_username: Some("grace".to_string()),
+            picture_url: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+            avatar_key: None,
+            fetched_at: now,
+        },
+    )?;
+    grant_org_repo_admin(&harness.store, &org, &format!("user:{cached_subject}"))?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("oauth-cached-profile"),
+        &json!({ "name": "gadget", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let last = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .pop()
+        .ok_or_else(|| anyhow!("missing config commit"))?;
+    assert_eq!(last.message, "Create repository acme/gadget");
+    assert_eq!(last.author.name, "Grace Hopper");
+    assert_eq!(last.author.email, "grace@example.com");
+
+    // Without a full name, prefer the username before the email address.
+    let username_subject = "398483154014308156";
+    let mut username_user = identity(username_subject, &scopes);
+    username_user.name = None;
+    username_user.preferred_username = Some("ada".to_string());
+    username_user.email = Some("ada@example.com".to_string());
+    harness
+        .verifier
+        .insert("oauth-username-only", username_user);
+    grant_org_repo_admin(&harness.store, &org, &format!("user:{username_subject}"))?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("oauth-username-only"),
+        &json!({ "name": "wrench", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let last = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .pop()
+        .ok_or_else(|| anyhow!("missing config commit"))?;
+    assert_eq!(last.message, "Create repository acme/wrench");
+    assert_eq!(last.author.name, "ada");
+    assert_eq!(last.author.email, "ada@example.com");
+
+    // Without a full name or username, prefer the email address.
+    let email_subject = "398483154014308157";
+    let mut email_user = identity(email_subject, &scopes);
+    email_user.name = None;
+    email_user.preferred_username = None;
+    email_user.email = Some("linus@example.com".to_string());
+    harness.verifier.insert("oauth-email-only", email_user);
+    grant_org_repo_admin(&harness.store, &org, &format!("user:{email_subject}"))?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("oauth-email-only"),
+        &json!({ "name": "sprocket", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let last = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .pop()
+        .ok_or_else(|| anyhow!("missing config commit"))?;
+    assert_eq!(last.message, "Create repository acme/sprocket");
+    assert_eq!(last.author.name, "linus@example.com");
+    assert_eq!(last.author.email, "linus@example.com");
+
+    // With no profile fields at all, keep the previous subject fallback.
+    let subject_only = "398483154014308158";
+    let mut subject_only_user = identity(subject_only, &scopes);
+    subject_only_user.name = None;
+    subject_only_user.preferred_username = None;
+    subject_only_user.email = None;
+    harness
+        .verifier
+        .insert("oauth-subject-fallback", subject_only_user);
+    grant_org_repo_admin(&harness.store, &org, &format!("user:{subject_only}"))?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("oauth-subject-fallback"),
+        &json!({ "name": "cog", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let last = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .pop()
+        .ok_or_else(|| anyhow!("missing config commit"))?;
+    assert_eq!(last.message, "Create repository acme/cog");
+    assert_eq!(last.author.name, subject_only);
+    assert_eq!(last.author.email, format!("{subject_only}@oidc.invalid"));
     Ok(())
 }
 

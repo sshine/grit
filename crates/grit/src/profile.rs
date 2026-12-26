@@ -76,19 +76,24 @@ impl ProfileClaims {
         }
     }
 
+    /// Full name from the OIDC profile claims, without falling back to the
+    /// username or nickname.
+    pub fn full_name(&self) -> Option<String> {
+        clean(self.name.as_deref()).or_else(|| {
+            match (
+                clean(self.given_name.as_deref()),
+                clean(self.family_name.as_deref()),
+            ) {
+                (Some(given), Some(family)) => Some(format!("{given} {family}")),
+                (Some(given), None) => Some(given),
+                (None, Some(family)) => Some(family),
+                (None, None) => None,
+            }
+        })
+    }
+
     pub fn display_name(&self) -> Option<String> {
-        clean(self.name.as_deref())
-            .or_else(|| {
-                match (
-                    clean(self.given_name.as_deref()),
-                    clean(self.family_name.as_deref()),
-                ) {
-                    (Some(given), Some(family)) => Some(format!("{given} {family}")),
-                    (Some(given), None) => Some(given),
-                    (None, Some(family)) => Some(family),
-                    (None, None) => None,
-                }
-            })
+        self.full_name()
             .or_else(|| clean(self.preferred_username.as_deref()))
             .or_else(|| clean(self.nickname.as_deref()))
     }
@@ -167,7 +172,19 @@ impl ProfileService {
             .ok()
             .flatten();
         if let Some(record) = &existing {
-            if clean(identity.name.as_deref()).is_none() {
+            let cached_name = clean(record.display_name.as_deref());
+            let current_name = clean(identity.name.as_deref());
+            let current_username = clean(identity.preferred_username.as_deref());
+            // A token may expose only `preferred_username`, which the verifier
+            // puts in `name` as a fallback. Prefer the cached full name when it
+            // is richer than that username fallback.
+            let name_is_username_fallback =
+                current_name.is_some() && current_name == current_username;
+            if current_name.is_none()
+                || (name_is_username_fallback
+                    && cached_name.is_some()
+                    && cached_name != current_name)
+            {
                 identity.name = record.display_name.clone();
             }
             if clean(identity.email.as_deref()).is_none() {
@@ -198,14 +215,29 @@ impl ProfileService {
             .flatten()
             .unwrap_or_default();
         let has_profile_data = claims.has_profile_data();
+        let claims_username = claims.username();
+        let current_name = clean(identity.name.as_deref());
+        let current_username = clean(identity.preferred_username.as_deref());
+        let current_name_is_username_fallback =
+            current_name.is_some() && current_name == current_username;
+        let existing_name = existing
+            .as_ref()
+            .and_then(|record| clean(record.display_name.as_deref()));
         let display_name = claims
-            .display_name()
+            .full_name()
             .or_else(|| {
-                existing
-                    .as_ref()
-                    .and_then(|record| record.display_name.clone())
+                current_name
+                    .clone()
+                    .filter(|_| !current_name_is_username_fallback)
             })
-            .or_else(|| clean(identity.name.as_deref()));
+            .or_else(|| {
+                existing_name
+                    .clone()
+                    .filter(|name| claims_username.as_deref() != Some(name.as_str()))
+            })
+            .or_else(|| claims.display_name())
+            .or(existing_name)
+            .or(current_name);
         let preferred_username = claims
             .username()
             .or_else(|| {
@@ -459,5 +491,68 @@ mod tests {
         let refreshed = service.enrich(&store, &verifier, "token", identity()).await;
         assert_eq!(refreshed.name.as_deref(), Some("Ada B. Lovelace"));
         assert_eq!(*verifier.calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn full_name_excludes_username_fallback() {
+        let claims = ProfileClaims {
+            preferred_username: Some("ada".to_string()),
+            ..ProfileClaims::default()
+        };
+        assert_eq!(claims.full_name(), None);
+        assert_eq!(claims.display_name().as_deref(), Some("ada"));
+    }
+
+    #[tokio::test]
+    async fn prefers_cached_full_name_over_token_username_fallback() {
+        let store = Store::open_in_memory().expect("store");
+        let verifier = TestProfileVerifier::default();
+        let service = ProfileService::new();
+        store
+            .upsert_profile(
+                "https://idp.example",
+                "398483154014308154",
+                &ProfileRecord {
+                    display_name: Some("Ada Lovelace".to_string()),
+                    email: Some("ada@example.com".to_string()),
+                    preferred_username: Some("ada".to_string()),
+                    picture_url: None,
+                    avatar_bytes: None,
+                    avatar_content_type: None,
+                    avatar_key: None,
+                    fetched_at: unix_now(),
+                },
+            )
+            .expect("seed profile");
+        let mut username_only_token = identity();
+        username_only_token.name = Some("ada".to_string());
+        username_only_token.preferred_username = Some("ada".to_string());
+        let enriched = service
+            .enrich(&store, &verifier, "token", username_only_token.clone())
+            .await;
+        assert_eq!(enriched.name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(enriched.commit_identity().name, "Ada Lovelace");
+        assert_eq!(*verifier.calls.lock().unwrap(), 0);
+
+        // A UserInfo refresh that only exposes the username must not replace
+        // an already cached full name.
+        let mut record = store
+            .find_profile("https://idp.example", "398483154014308154")
+            .expect("find profile")
+            .expect("profile exists");
+        record.fetched_at = unix_now() - PROFILE_REFRESH_SECS - 1;
+        store
+            .upsert_profile("https://idp.example", "398483154014308154", &record)
+            .expect("age profile");
+        *verifier.profile.lock().unwrap() = Some(ProfileClaims {
+            preferred_username: Some("ada".to_string()),
+            ..ProfileClaims::default()
+        });
+        let refreshed = service
+            .enrich(&store, &verifier, "token", username_only_token)
+            .await;
+        assert_eq!(refreshed.name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(refreshed.commit_identity().name, "Ada Lovelace");
+        assert_eq!(*verifier.calls.lock().unwrap(), 1);
     }
 }

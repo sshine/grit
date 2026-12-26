@@ -150,10 +150,11 @@ management rights.
   organisations, repositories and bindings. Existing `_config` repositories are
   never overwritten by bootstrap or Helm defaults.
 - Each API/CLI mutation makes exactly one commit with compare-and-swap against
-  the branch head. The commit author/committer comes from the OIDC identity
-  (`name`/`email` claims when present, otherwise the subject and
-  `<subject>@oidc.invalid`). The reconciler then projects the new tree into
-  SQLite and Enroute.
+  the branch head. The commit author and committer come from the OIDC identity:
+  the enriched profile full name when available, otherwise the
+  `preferred_username`, then the email address, and finally the subject (with
+  `<subject>@oidc.invalid` when no email claim is present). The reconciler then
+  projects the new tree into SQLite and Enroute.
 - Git pushes are validated using the pushed commit's objects (`pre_receive_mode
   = "objects"` in the Enroute config) and applied by the `post_receive` hook.
   `post_receive` is best-effort, so the config tree is still the durable desired

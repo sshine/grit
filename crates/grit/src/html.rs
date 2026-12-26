@@ -4985,17 +4985,7 @@ fn header_create_menu(state: &AppState, identity: &Identity) -> String {
 }
 
 fn identity_display(identity: &Identity) -> String {
-    identity
-        .name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| {
-            identity
-                .preferred_username
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-        })
-        .unwrap_or_else(|| identity.subject.clone())
+    identity.display_name()
 }
 
 fn identity_handle(identity: &Identity) -> String {

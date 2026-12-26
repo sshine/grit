@@ -22,6 +22,7 @@ use grit::hook_sig::{self, HookVerifyingKey};
 use grit::model::{
     Action, BindingRecord, Delegator, Identity, OrgRecord, RepoRecord, VisibilityPreset,
 };
+use grit::profile::ProfileClaims;
 use grit::proto::enroute::common::v1alpha1::{ObjectId, RepoKey};
 use grit::proto::enroute::hook::v1alpha1 as hook;
 use grit::server::{AppState, OidcPublicConfig};
@@ -207,12 +208,14 @@ pub fn identity_with_jti(subject: &str, scopes: &[&str], jti: &str) -> Identity 
 
 pub struct TestVerifier {
     tokens: Mutex<HashMap<String, Identity>>,
+    profiles: Mutex<HashMap<String, ProfileClaims>>,
 }
 
 impl TestVerifier {
     pub fn new() -> Self {
         Self {
             tokens: Mutex::new(HashMap::new()),
+            profiles: Mutex::new(HashMap::new()),
         }
     }
 
@@ -282,6 +285,13 @@ impl TestVerifier {
             .expect("test verifier lock poisoned")
             .insert(token.to_string(), identity);
     }
+
+    pub fn insert_profile(&self, subject: &str, claims: ProfileClaims) {
+        self.profiles
+            .lock()
+            .expect("test verifier lock poisoned")
+            .insert(subject.to_string(), claims);
+    }
 }
 
 #[async_trait]
@@ -298,6 +308,27 @@ impl TokenVerifier for TestVerifier {
             .get(token)
             .cloned()
             .ok_or_else(|| AuthError::Invalid("unknown token".to_string()))
+    }
+
+    fn enriches_profile(&self) -> bool {
+        !self
+            .profiles
+            .lock()
+            .expect("test verifier lock poisoned")
+            .is_empty()
+    }
+
+    async fn fetch_profile(
+        &self,
+        _token: &str,
+        subject: &str,
+    ) -> Result<Option<ProfileClaims>, AuthError> {
+        Ok(self
+            .profiles
+            .lock()
+            .expect("test verifier lock poisoned")
+            .get(subject)
+            .cloned())
     }
 }
 

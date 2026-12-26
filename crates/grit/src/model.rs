@@ -295,16 +295,32 @@ impl Identity {
         }
     }
 
+    /// Human-readable attribution name for commits and releases.
+    ///
+    /// Prefers the enriched OIDC profile full name, then the username, then the
+    /// email address, and only falls back to the opaque OIDC subject when none
+    /// of those are available.
+    pub fn display_name(&self) -> String {
+        [
+            self.name.as_deref(),
+            self.preferred_username.as_deref(),
+            self.email.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| self.subject.clone())
+    }
+
     pub fn commit_identity(&self) -> crate::enroute::CommitIdentity {
-        let name = self
-            .name
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| self.subject.clone());
+        let name = self.display_name();
         let email = self
             .email
             .clone()
-            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
             .unwrap_or_else(|| format!("{}@oidc.invalid", self.subject));
         crate::enroute::CommitIdentity {
             name: sanitize_commit_field(&name),
@@ -472,4 +488,66 @@ pub struct AuditEvent {
     pub refname: Option<String>,
     pub decision: bool,
     pub reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(subject: &str) -> Identity {
+        let mut identity = Identity::anonymous();
+        identity.subject = subject.to_string();
+        identity.issuer = "https://idp.example".to_string();
+        identity.anonymous = false;
+        identity
+    }
+
+    #[test]
+    fn commit_identity_prefers_full_name_over_username_and_email() {
+        let mut identity = identity("398483154014308154");
+        identity.name = Some("Ada Lovelace".to_string());
+        identity.preferred_username = Some("ada".to_string());
+        identity.email = Some("ada@example.com".to_string());
+        let commit = identity.commit_identity();
+        assert_eq!(commit.name, "Ada Lovelace");
+        assert_eq!(commit.email, "ada@example.com");
+    }
+
+    #[test]
+    fn commit_identity_falls_back_to_username_then_email_then_subject() {
+        let mut with_username = identity("398483154014308154");
+        with_username.preferred_username = Some("ada".to_string());
+        with_username.email = Some("ada@example.com".to_string());
+        assert_eq!(with_username.commit_identity().name, "ada");
+
+        let mut with_email = identity("398483154014308155");
+        with_email.email = Some("grace@example.com".to_string());
+        assert_eq!(with_email.commit_identity().name, "grace@example.com");
+
+        let with_subject_only = identity("398483154014308156");
+        let commit = with_subject_only.commit_identity();
+        assert_eq!(commit.name, "398483154014308156");
+        assert_eq!(commit.email, "398483154014308156@oidc.invalid");
+    }
+
+    #[test]
+    fn commit_identity_ignores_blank_profile_fields() {
+        let mut identity = identity("398483154014308154");
+        identity.name = Some("   ".to_string());
+        identity.preferred_username = Some("\t".to_string());
+        identity.email = Some("ada@example.com".to_string());
+        let commit = identity.commit_identity();
+        assert_eq!(commit.name, "ada@example.com");
+        assert_eq!(commit.email, "ada@example.com");
+    }
+
+    #[test]
+    fn commit_identity_sanitizes_identity_fields() {
+        let mut identity = identity("398483154014308154");
+        identity.name = Some("Ada <Lovelace>\n".to_string());
+        identity.email = Some("ada@example.com\r\0".to_string());
+        let commit = identity.commit_identity();
+        assert_eq!(commit.name, "Ada Lovelace");
+        assert_eq!(commit.email, "ada@example.com");
+    }
 }
