@@ -1,6 +1,6 @@
 # RBAC and token scopes
 
-Grit has one permission vocabulary: ten actions. Roles and visibility presets are bundles of actions and expand into ordinary bindings. Every decision also requires the caller's token scope to allow the action; scopes are an upper bound and bindings can narrow them, never widen them.
+Grit has one permission vocabulary: actions. Role presets and visibility presets are bundles of actions (or bindings, for visibility) and expand into ordinary bindings. See [`domain-model.md`](domain-model.md) for the shared vocabulary. Every decision also requires the caller's token scope to allow the action; scopes are an upper bound and bindings can narrow them, never widen them.
 
 ## Actions
 
@@ -16,6 +16,7 @@ Grit has one permission vocabulary: ten actions. Roles and visibility presets ar
 | `ref:delete` | repository/ref | Delete a ref |
 | `release:read` | repository/ref | Read releases, release assets and release pages |
 | `release:write` | repository/ref | Create, edit or delete releases and upload/delete assets |
+| `rule:manage` | repository | Create, edit, delete and target rules |
 
 There is no admin role or implicit ordering between actions. A binding for `repo:manage` does not grant `contents:read`; grant each action or preset you intend.
 
@@ -27,10 +28,10 @@ Presets are named bundles for writing bindings. The API and bootstrap store indi
 |---|---|
 | `reader` | `contents:read`, `release:read` |
 | `writer` | `contents:read`, `contents:write`, `release:read`, `release:write` |
-| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write` |
-| `owner` | all ten actions |
+| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write`, `rule:manage` |
+| `owner` | all eleven actions |
 
-`writer` does not include `ref:force`, `ref:delete`, `repo:manage` or `ref` management. Force-pushing needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`. Deleting a release's Git tag with `cleanup_tag=true` additionally needs `ref:delete`.
+`writer` does not include `ref:force`, `ref:delete`, `repo:manage`, `rule:manage` or `ref` management. Force-pushing needs both `contents:write` and `ref:force`; deleting a ref needs `ref:delete`. Deleting a release's Git tag with `cleanup_tag=true` additionally needs `ref:delete`. `rule:manage` is in `maintainer` and `owner`.
 
 ## Bindings
 
@@ -80,7 +81,7 @@ A binding or scope with no ref pattern applies to all refs. A pattern restricts 
 
 Ref-scoped checks include:
 
-- `authorize` checks the repository-level capability without a ref name; anonymous write is refused before this.
+- `authorize` checks the repository-level action without a ref name; anonymous write is refused before this.
 - `visible_refs` checks every candidate ref with its exact name.
 - `pre_receive` checks each command: delete needs `ref:delete`; force needs `contents:write` plus `ref:force`; other updates/creates need `contents:write`.
 - `GET .../refs`, commits, tree, blob and HTML reads resolve a ref when one is supplied and check `contents:read` for that ref. Diff checks repository-level `contents:read` because it takes a commit id rather than a ref.
@@ -135,10 +136,13 @@ When adding or modifying a role preset:
    for every role matches `role_actions`, so changing a role preset without a
    migration fails the test suite.
 
-The release actions in this change are the worked example: reader gained
-`release:read`; writer, maintainer, and owner gained `release:read` and
-`release:write`; visibility presets gained `release:read`; and
-`2026-12-release-actions-*` migrations upgrade existing persisted bundles.
+The release actions are a worked example: reader gained `release:read`;
+writer, maintainer, and owner gained `release:read` and `release:write`;
+visibility presets gained `release:read`; and `2026-12-release-actions-*`
+migrations upgrade existing persisted bundles. The `rule:manage` action is
+being added to `maintainer` and `owner`; a `RolePresetMigration` entry upgrades
+existing persisted bundles that exactly match the old maintainer/owner action
+sets.
 
 ## Token scope grammar
 
@@ -150,39 +154,41 @@ A non-anonymous token must carry a scope that allows the requested action. If no
 |---|---|
 | `repo:read` | `contents:read`, `release:read` |
 | `repo:write` | `contents:read`, `contents:write`, `release:read`, `release:write` |
-| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` |
-| `repo:manage` | `repo:manage`, `contents:read`, `release:read` |
+| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write`, `rule:manage` |
+| `repo:manage` | `repo:manage`, `contents:read`, `release:read`, `rule:manage` |
 | `repo:create` | `repo:create` |
 | `org:read` | `org:read` |
 | `org:manage` | `org:manage` |
 
-Global repository scopes apply to any organisation and repository. `repo:write` does not allow force-push or delete; those need `repo:maintain` or a scope naming `ref:force`/`ref:delete`.
+Global repository scopes apply to any organisation and repository. `repo:write` does not allow force-push or delete; those need `repo:maintain` or a scope naming `ref:force`/`ref:delete`. An explicit action name such as `rule:manage` (or `contents:write`) is also a valid global scope that allows only that action.
 
 ### Repository-specific scopes
 
 ```
-repo:<org>/<repo>:<capability>[@<ref-pattern>]
+repo:<org>/<repo>:<scope>[@<ref-pattern>]
 ```
 
-`<capability>` is one of:
+`<scope>` is one of:
 
-| Capability | Actions allowed |
+| Scope | Actions allowed |
 |---|---|
 | `read` or `contents:read` | `contents:read`, `release:read` |
 | `write` or `contents:write` | `contents:read`, `contents:write`, `release:read`, `release:write` |
-| `maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` |
-| `manage` | `repo:manage`, `contents:read`, `release:read` |
+| `maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write`, `rule:manage` |
+| `manage` | `repo:manage`, `contents:read`, `release:read`, `rule:manage` |
 | `ref:force` | `ref:force` |
 | `ref:delete` | `ref:delete` |
 | `release:read` / `release:write` | the named release action |
+| `rule:manage` (or any other action name) | the named action |
 
-The optional `@<ref-pattern>` uses the same `*`/`?` matching and restricts the scope to that ref pattern. Both the token scope pattern and any binding ref pattern must match the ref, so the effective refs are the intersection. `contents:write` alone does not grant `ref:force` or `ref:delete`; a force push with explicit capabilities needs both `contents:write` and `ref:force` (or `write` plus `ref:force`), and a delete needs `ref:delete`.
+The optional `@<ref-pattern>` uses the same `*`/`?` matching and restricts the scope to that ref pattern. Both the token scope pattern and any binding ref pattern must match the ref, so the effective refs are the intersection. `contents:write` alone does not grant `ref:force` or `ref:delete`; a force push with explicit actions needs both `contents:write` and `ref:force` (or `write` plus `ref:force`), and a delete needs `ref:delete`.
 
 Examples:
 
 - `repo:acme/widget:contents:write@refs/heads/feature/*` allows normal pushes to feature branches only.
 - `repo:acme/widget:contents:write repo:acme/widget:ref:force@refs/heads/feature/*` allows force-pushing feature branches but nothing on `main`.
 - `repo:acme/widget:read` allows reads in `acme/widget` only.
+- `repo:acme/widget:rule:manage` allows managing rules in `acme/widget` only.
 
 ### Organisation-specific scopes
 

@@ -60,7 +60,7 @@ When `display.hide_unauthorized_pages` is `true` (the default), HTML pages the
 caller is not allowed to read return `404 Not found`, matching GitHub's
 approach of not revealing whether a private repository exists. Setting it to
 `false` returns the actual `401`/`403` response with a pedagogical policy
-message explaining which capability is missing.
+message explaining which action is missing.
 
 ```toml
 # org-template.toml — initial org.toml for new organisations

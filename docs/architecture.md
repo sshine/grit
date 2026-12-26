@@ -41,7 +41,7 @@ There are no personal access tokens, passwords or SSH keys. Git uses HTTP Basic 
 
 `Policy::evaluate` combines:
 
-- token scope capability, checked for non-anonymous identities;
+- token scopes allowing the action, checked for non-anonymous identities;
 - at least one subject binding allowing the action and ref pattern;
 - when `act` is present, an additional delegator binding allowing the same action and ref pattern.
 

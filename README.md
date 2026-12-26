@@ -1,12 +1,22 @@
 # Grit
 
-Grit is a minimal OIDC-first git forge (HTTPS only, no SSH). [ZITADEL][ZITADEL] authenticates
-humans, services and agents; [Enroute][Enroute] stores and serves git over HTTPS [Smart
-HTTP][SHTTP]. Grit owns the organisation and repository registry, RBAC bindings, policy decisions,
-audit records, JSON API and a small HTML view resembling Forgejo, but with strict GitOps forge
-configuration enforced (think "GitHub's Terraform-provider, but you embedded, and you can't switch
-it off"). Grit is written in Rust, runs as a single service with SQLite, but depends on ZITADEL,
-Enroute and disk space.
+Grit is a minimalist git forge with some enterprise features:
+
+- OIDC-first: [ZITADEL][ZITADEL] authenticates humans, services and agents.
+- Cloud-scale: [Enroute][Enroute] stores and serves git in S3 buckets over [Smart HTTP][SHTTP].
+- Fine-grained RBAC with short-lived, scoped JWTs: Control exactly what privileges a contributor gets.
+- GitOps-enforced: Change forge configuration via web, API, or git; it all propagates to a `_config` repo.
+- Configurable rules for branches, like force-push protection, branch-name rules, and so on.
+- Auditable: track all forge config changes, and attach every action with an identity
+
+Grit's goal is to serve agentic software development, meaning:
+
+- handle massive scale contributions by supporting new workflows (merge queues over merge requests)
+- eliminate use of API keys for authentication, narrow access for sub-agents to least necessary
+- don't become an "everything app": no issue trackers, wikis, review tools, metrics dashboards
+- remain relevant for large corporate setups and individual coders: keep bootstrap overhead low
+
+Grit uses SQLite for now.
 
 [ZITADEL]: https://github.com/zitadel/zitadel
 [Enroute]: https://enroute.sh/
@@ -38,7 +48,7 @@ flowchart LR
 - **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, release metadata in SQLite with release asset files in an `assets/` directory beside the database, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md`), and a private gRPC client to Enroute.
 - **Scopes and bindings** combine by intersection. Token scopes cap what a call may do; policy bindings grant actions to subjects; ref patterns narrow both. Visibility presets expand into ordinary bindings rather than a separate visibility check.
 
-Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md](docs/rbac.md) and [docs/config-repos.md](docs/config-repos.md).
+Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md](docs/rbac.md), [docs/config-repos.md](docs/config-repos.md) and [docs/domain-model.md](docs/domain-model.md). Deferred rule requirements are tracked in [docs/wishlist.md](docs/wishlist.md).
 
 ## Configuration repositories
 
@@ -87,6 +97,8 @@ storage usage on release pages.
 - Issues, reviews and wikis are out of scope.
 - Packages and a container registry, search, webhooks, CI integration, the merge queue and a richer web UI belong to subsequent iterations.
 
+Deferred rule requirements and their Enroute constraints are in [docs/wishlist.md](docs/wishlist.md).
+
 ## Architecture
 
 - **Git transport:** clients speak git smart HTTP over HTTPS to Enroute. Enroute asks Grit four hook calls by signing protobuf `HookRequest` messages and posting them to `POST /api/enroute/hooks`: `authorize`, `visible_refs`, `pre_receive` and `post_receive`. The hook endpoint verifies the Ed25519 RFC 9421 signature over `@method`, `@authority`, `@path` and `content-digest` before decoding the request.
@@ -100,14 +112,127 @@ See [docs/architecture.md](docs/architecture.md) for request flows and Enroute d
 
 ## RBAC summary
 
-Actions are the only permissions: `org:read`, `org:manage`, `repo:create`, `repo:manage`, `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read` and `release:write`. Role presets are bundles of those actions and carry no rank or bypass. There is no admin role.
+Actions are the only permissions: `org:read`, `org:manage`, `repo:create`, `repo:manage`, `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` and `rule:manage`. Role presets are bundles of those actions and carry no rank or bypass. There is no admin role.
 
 | Preset | Actions |
 |---|---|
 | `reader` | `contents:read`, `release:read` |
 | `writer` | `contents:read`, `contents:write`, `release:read`, `release:write` |
-| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write` |
-| `owner` | all ten actions |
+| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write`, `rule:manage` |
+| `owner` | all eleven actions |
+
+### Permission overview
+
+```mermaid
+flowchart LR
+  subgraph Actions["Actions"]
+    org_read["org:read"]
+    org_manage["org:manage"]
+    repo_create["repo:create"]
+    repo_manage["repo:manage"]
+    contents_read["contents:read"]
+    contents_write["contents:write"]
+    ref_force["ref:force"]
+    ref_delete["ref:delete"]
+    release_read["release:read"]
+    release_write["release:write"]
+    rule_manage["rule:manage"]
+  end
+
+  subgraph RolePresets["Role presets"]
+    reader["reader"]
+    writer["writer"]
+    maintainer["maintainer"]
+    owner["owner<br/>all actions"]
+  end
+
+  subgraph VisibilityPresets["Visibility presets"]
+    vis_public["public<br/>anonymous + authenticated"]
+    vis_internal["internal<br/>authenticated"]
+    vis_private["private<br/>no bindings"]
+  end
+
+  subgraph TokenScopes["Token scopes"]
+    scope_repo_read["repo:read"]
+    scope_repo_write["repo:write"]
+    scope_repo_maintain["repo:maintain"]
+    scope_repo_manage["repo:manage"]
+    scope_repo_create["repo:create"]
+    scope_org_read["org:read"]
+    scope_org_manage["org:manage"]
+    scope_repo_specific["repo:{org}/{repo}:{scope}[@{pattern}]"]
+  end
+
+  reader --> contents_read
+  reader --> release_read
+
+  writer --> contents_read
+  writer --> contents_write
+  writer --> release_read
+  writer --> release_write
+
+  maintainer --> contents_read
+  maintainer --> contents_write
+  maintainer --> ref_force
+  maintainer --> ref_delete
+  maintainer --> repo_manage
+  maintainer --> release_read
+  maintainer --> release_write
+  maintainer --> rule_manage
+
+  owner --> org_read
+  owner --> org_manage
+  owner --> repo_create
+  owner --> repo_manage
+  owner --> contents_read
+  owner --> contents_write
+  owner --> ref_force
+  owner --> ref_delete
+  owner --> release_read
+  owner --> release_write
+  owner --> rule_manage
+
+  vis_public --> contents_read
+  vis_public --> release_read
+  vis_internal --> contents_read
+  vis_internal --> release_read
+
+  scope_repo_read --> contents_read
+  scope_repo_read --> release_read
+
+  scope_repo_write --> contents_read
+  scope_repo_write --> contents_write
+  scope_repo_write --> release_read
+  scope_repo_write --> release_write
+
+  scope_repo_maintain --> contents_read
+  scope_repo_maintain --> contents_write
+  scope_repo_maintain --> ref_force
+  scope_repo_maintain --> ref_delete
+  scope_repo_maintain --> release_read
+  scope_repo_maintain --> release_write
+  scope_repo_maintain --> rule_manage
+
+  scope_repo_manage --> repo_manage
+  scope_repo_manage --> contents_read
+  scope_repo_manage --> release_read
+  scope_repo_manage --> rule_manage
+
+  scope_repo_create --> repo_create
+  scope_org_read --> org_read
+  scope_org_manage --> org_manage
+
+  scope_repo_specific --> repo_manage
+  scope_repo_specific --> contents_read
+  scope_repo_specific --> contents_write
+  scope_repo_specific --> ref_force
+  scope_repo_specific --> ref_delete
+  scope_repo_specific --> release_read
+  scope_repo_specific --> release_write
+  scope_repo_specific --> rule_manage
+```
+
+An explicit action scope such as `rule:manage` is also accepted as a global or repository-specific scope. See [docs/domain-model.md](docs/domain-model.md) for the vocabulary and [docs/rbac.md](docs/rbac.md) for the complete rules.
 
 - **Bindings** attach an action to a subject, optionally scoped to one repository and optionally to a ref pattern. Organisation bindings (`repo: null`) apply to every repository in the organisation; repository listings return both scopes.
 - **Subject grammar:** `anonymous`, `authenticated`, `user:<sub>` (or `sub:<sub>`), `group:<name>`, `org:<name>`, `role:<name>`, `client:<id>`. Subjects match claims in the validated token.
@@ -122,12 +247,12 @@ Token scopes are checked as an upper bound and intersected with bindings:
 |---|---|
 | `repo:read` | `contents:read`, `release:read` on any repository |
 | `repo:write` | `contents:read`, `contents:write`, `release:read`, `release:write` (not force or delete) |
-| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` |
-| `repo:manage` | `repo:manage`, `contents:read`, `release:read` |
+| `repo:maintain` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write`, `rule:manage` |
+| `repo:manage` | `repo:manage`, `contents:read`, `release:read`, `rule:manage` |
 | `repo:create` | `repo:create` |
 | `org:read` | `org:read` |
 | `org:manage` | `org:manage` |
-| `repo:<org>/<repo>:<capability>[@<ref-pattern>]` | one repository; `<capability>` is `read`, `write`, `maintain`, `manage`, `contents:read`, `contents:write`, `ref:force` or `ref:delete` |
+| `repo:<org>/<repo>:<scope>[@<ref-pattern>]` | one repository; `<scope>` is `read`, `write`, `maintain`, `manage`, or an action name such as `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` or `rule:manage` |
 | `org:<name>:read` or `org:<name>:manage` | org read or manage for the named organisation |
 
 `write` does not imply force or delete: a token with only `repo:write` or `contents:write` cannot force-push or delete a ref even when the binding allows it.
@@ -248,7 +373,7 @@ grit repo create --org grit --name demo --visibility public
 git clone https://grit.shine.town/grit/demo.git
 ```
 
-ZITADEL does not emit custom OAuth scopes in its JWT access tokens, so Grit maps ZITADEL project roles in the access token to token capabilities. The CLI translates `--scope repo:read` into the matching ZITADEL role scope, preserving the downscoped-token behavior.
+ZITADEL does not emit custom OAuth scopes in its JWT access tokens, so Grit maps ZITADEL project roles in the access token to token scopes. The CLI translates `--scope repo:read` into the matching ZITADEL role scope, preserving the downscoped-token behavior.
 
 ## Bootstrap JSON
 

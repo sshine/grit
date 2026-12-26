@@ -1,5 +1,21 @@
 # grit
 
+## Domain model and vocabulary
+
+Read and follow [`docs/domain-model.md`](docs/domain-model.md) when writing
+code, API/UI labels, commit messages or docs. Use its canonical terms: actions
+(not capabilities) for permission strings, scopes for token scopes, bindings
+for subject + action + optional ref pattern, role presets, visibility presets,
+and rules (not rulesets/ref rules/ref guards) with targets.
+
+If a session uses a casual word that maps to an established term (for example
+"capability", "ruleset", "PR" or "asset" for a non-release file), casually point
+out the canonical term from `docs/domain-model.md` and continue with it. When
+introducing a new kind of entity, extend `docs/domain-model.md` (definition,
+relationships and any term to avoid) in the same change; update
+`docs/rbac.md` for authorization changes and `docs/wishlist.md` for deferred
+features.
+
 ## Deploying
 
 When asked to deploy, deploy the container image, not individual crates. Bump the
