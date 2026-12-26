@@ -14,7 +14,24 @@ Enroute and disk space.
 
 ## Core model
 
-TODO: Draw a Mermaid diagram describing the service architecture.
+```mermaid
+flowchart LR
+  client["Browser, CLI or git client"]
+  zitadel["ZITADEL<br/>OIDC identity provider"]
+  enroute["Enroute<br/>Git smart HTTP and private gRPC"]
+  grit["Grit<br/>registry, RBAC, policy, API and HTML"]
+  sqlite[("SQLite<br/>registry, releases and audit")]
+  assets[("Release assets<br/>on disk")]
+
+  client -->|"HTTPS: UI and API"| grit
+  client -->|"OIDC login and tokens"| zitadel
+  client -->|"HTTPS: git"| enroute
+  grit -->|"OIDC discovery, JWKS and UserInfo"| zitadel
+  enroute -->|"signed hook calls"| grit
+  grit -->|"private gRPC"| enroute
+  grit --> sqlite
+  grit --> assets
+```
 
 - **ZITADEL** is the identity provider. Grit is an OIDC resource server: it validates access tokens and has no user directory of its own. There are no personal access tokens, passwords or SSH keys.
 - **Enroute** stores git objects and refs and terminates git smart HTTP connections. Every repository is stored under a stable key `repo-<uuid>`; Grit maps the `org/repo` name to that key so renaming a repository never changes the storage key.
