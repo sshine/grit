@@ -125,6 +125,32 @@ file or removing `[repo]`) is invalid. Deleting a repository is an API
 operation, not a GitOps edit; setting `archived = true` is the GitOps way to
 retire one.
 
+## Local validation
+
+`grit config validate [PATH]` validates a working tree without contacting the
+server, so it can run in a pre-commit hook or CI. `PATH` defaults to `.` and may
+be a root `_config` checkout, an organisation `_config` checkout, or specific
+TOML files. The kind is auto-detected from the files; pass `--kind root` or
+`--kind org` to override it. `--format json` emits the structured report.
+
+Validation runs in four progressive stages and reports all independent errors
+it can find, with file/line/column locations, source snippets and caret spans:
+
+1. **Layout**: required files, unexpected `.toml` files and invalid
+   organisation or repository names.
+2. **TOML syntax**: parser diagnostics with source context.
+3. **Schema**: missing sections/fields, wrong types and unknown fields with a
+   nearest-field suggestion.
+4. **Semantics**: actions, subjects, ref patterns, duplicate bindings, branch
+   normalisation, repository inheritance cycles and unknown `extends` targets,
+   visibility presets, storage keys, reserved names and defaults.
+
+Each diagnostic has a stable namespaced code such as `config::syntax`,
+`config::unknown-field`, `config::unknown-action`, `config::duplicate-binding`
+or `config::template-cycle`. The human report exits nonzero when any error is
+present; the exact same rendered report is used by `pre_receive` and API
+configuration write rejections on the server.
+
 ## Permissions
 
 Configuration operations reuse the normal policy engine:

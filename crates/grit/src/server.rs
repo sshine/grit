@@ -516,6 +516,7 @@ impl From<GitOpsError> for ApiError {
             GitOpsError::Store(error) => ApiError::from(error),
             GitOpsError::Backend(error) => map_backend_error(error),
             GitOpsError::Config(message) => ApiError::bad_request(message),
+            GitOpsError::Validation(message) => ApiError::bad_request(message),
             GitOpsError::Conflict(message) => ApiError::conflict(message),
             GitOpsError::NotFound(message) => ApiError::not_found(message),
         }

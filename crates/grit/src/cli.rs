@@ -251,6 +251,27 @@ enum OrgCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ValidateKindArg {
+    Root,
+    Org,
+}
+
+impl From<ValidateKindArg> for crate::config_validate::ConfigKind {
+    fn from(value: ValidateKindArg) -> Self {
+        match value {
+            ValidateKindArg::Root => crate::config_validate::ConfigKind::Root,
+            ValidateKindArg::Org => crate::config_validate::ConfigKind::Org,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ValidateFormat {
+    Human,
+    Json,
+}
+
 #[derive(clap::Args, Debug)]
 struct ConfigArgs {
     #[command(subcommand)]
@@ -259,6 +280,18 @@ struct ConfigArgs {
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommand {
+    /// Validate a root or organisation `_config` working tree with progressive diagnostics.
+    Validate {
+        /// Configuration directory or TOML files to validate. Defaults to `.`.
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Force the configuration kind instead of auto-detecting it.
+        #[arg(long, value_enum)]
+        kind: Option<ValidateKindArg>,
+        /// Render detailed human diagnostics or structured JSON.
+        #[arg(long, value_enum, default_value = "human")]
+        format: ValidateFormat,
+    },
     /// Apply Helm-provided defaults to the root `_config` repository using a
     /// signed internal request.
     ApplyDefaults {
@@ -1710,6 +1743,31 @@ async fn run_org(client: &ApiClient, args: OrgArgs) -> Result<()> {
 
 async fn run_config(server: &str, args: ConfigArgs) -> Result<()> {
     match args.command {
+        ConfigCommand::Validate {
+            paths,
+            kind,
+            format,
+        } => {
+            let files = collect_validate_inputs(&paths)?;
+            let kind = kind
+                .map(crate::config_validate::ConfigKind::from)
+                .unwrap_or_else(|| crate::config_validate::detect_kind(&files));
+            let report = crate::config_validate::validate_config_files(kind, &files);
+            match format {
+                ValidateFormat::Json => println!("{}", report.render_json()),
+                ValidateFormat::Human => {
+                    if report.is_valid() {
+                        println!("{}", report.render_human());
+                    } else {
+                        eprintln!("{}", report.render_human());
+                    }
+                }
+            }
+            if !report.is_valid() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         ConfigCommand::ApplyDefaults {
             key,
             file,
@@ -1787,6 +1845,87 @@ async fn run_config(server: &str, args: ConfigArgs) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn collect_validate_inputs(paths: &[PathBuf]) -> Result<BTreeMap<String, String>> {
+    let input_paths = if paths.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        paths.to_vec()
+    };
+    let mut files = BTreeMap::new();
+    for path in input_paths {
+        let metadata =
+            std::fs::metadata(&path).with_context(|| format!("read {}", path.display()))?;
+        if metadata.is_dir() {
+            let mut discovered = Vec::new();
+            walk_config_directory(&path, &path, &mut discovered)?;
+            for (relative, content) in discovered {
+                files.insert(relative, content);
+            }
+        } else if metadata.is_file() {
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            let key = validate_file_key(&path);
+            files.insert(key, content);
+        } else {
+            bail!("{} is neither a file nor a directory", path.display());
+        }
+    }
+    Ok(files)
+}
+
+fn walk_config_directory(
+    root: &Path,
+    directory: &Path,
+    output: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let mut entries = std::fs::read_dir(directory)
+        .with_context(|| format!("read directory {}", directory.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("read directory {}", directory.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspect {}", path.display()))?;
+        if file_type.is_dir() {
+            walk_config_directory(root, &path, output)?;
+        } else if file_type.is_file()
+            && path.extension().and_then(|ext| ext.to_str()) == Some("toml")
+        {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            output.push((relative, content));
+        }
+    }
+    Ok(())
+}
+
+fn validate_file_key(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some(parent) = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        && parent == "repos"
+    {
+        return format!("repos/{name}");
+    }
+    name
 }
 
 async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {

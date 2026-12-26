@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cli;
 pub mod config;
 pub mod config_files;
+pub mod config_validate;
 pub mod deployer;
 pub mod enroute;
 pub mod gitops;

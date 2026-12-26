@@ -59,6 +59,8 @@ pub enum GitOpsError {
     Backend(#[from] BackendError),
     #[error("invalid configuration: {0}")]
     Config(String),
+    #[error("{0}")]
+    Validation(String),
     #[error("configuration conflict: {0}")]
     Conflict(String),
     #[error("not found: {0}")]
@@ -628,12 +630,17 @@ impl GitOps {
         org: &OrgRecord,
         files: &BTreeMap<String, String>,
     ) -> Result<(), GitOpsError> {
-        if org.name == ROOT_ORG {
-            config_files::validate_root_files(files).map_err(GitOpsError::Config)?;
+        let kind = if org.name == ROOT_ORG {
+            crate::config_validate::ConfigKind::Root
         } else {
-            config_files::validate_org_files(files).map_err(GitOpsError::Config)?;
+            crate::config_validate::ConfigKind::Org
+        };
+        let report = crate::config_validate::validate_config_files(kind, files);
+        if report.is_valid() {
+            Ok(())
+        } else {
+            Err(GitOpsError::Validation(report.render_human()))
         }
-        Ok(())
     }
 
     pub async fn preview_push(

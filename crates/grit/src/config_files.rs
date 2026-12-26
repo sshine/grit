@@ -305,6 +305,13 @@ pub fn render_orgs_file(orgs: &[String]) -> Result<String, String> {
 }
 
 pub fn validate_root_files(files: &BTreeMap<String, String>) -> Result<RootConfigBundle, String> {
+    let report = crate::config_validate::validate_config_files(
+        crate::config_validate::ConfigKind::Root,
+        files,
+    );
+    if !report.is_valid() {
+        return Err(report.render_human());
+    }
     let config_text = files
         .get(ROOT_CONFIG_FILE)
         .ok_or_else(|| format!("{ROOT_CONFIG_FILE} is required"))?;
@@ -452,6 +459,17 @@ fn parse_repo_files(
 }
 
 pub fn validate_org_files(files: &BTreeMap<String, String>) -> Result<ResolvedOrgConfig, String> {
+    let report = crate::config_validate::validate_config_files(
+        crate::config_validate::ConfigKind::Org,
+        files,
+    );
+    if !report.is_valid() {
+        return Err(report.render_human());
+    }
+    resolve_org_files(files)
+}
+
+fn resolve_org_files(files: &BTreeMap<String, String>) -> Result<ResolvedOrgConfig, String> {
     let org_text = files
         .get(ORG_FILE)
         .ok_or_else(|| format!("{ORG_FILE} is required"))?;

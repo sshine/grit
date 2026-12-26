@@ -1,0 +1,322 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use common::{Harness, authorize_context, grant_org_repo_admin, pre_receive, ref_command};
+use grit::config_files::{self, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE};
+use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, GitBackend};
+use serde_json::Value;
+
+fn write_tree(root: &Path, files: &[(&str, &str)]) -> Result<()> {
+    for (relative, content) in files {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, content)?;
+    }
+    Ok(())
+}
+
+fn run_grit_validate(args: &[&str]) -> Result<std::process::Output> {
+    Command::new(env!("CARGO_BIN_EXE_grit"))
+        .arg("config")
+        .arg("validate")
+        .args(args)
+        .output()
+        .context("run grit config validate")
+}
+
+const VALID_ORG_FILES: &[(&str, &str)] = &[
+    (
+        ORG_FILE,
+        "[org]\ndescription = \"Acme\"\n\n[[binding]]\nsubject = \"user:alice\"\naction = \"org:manage\"\n",
+    ),
+    (
+        DEFAULTS_FILE,
+        "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\n",
+    ),
+    (
+        "repos/widget.toml",
+        "[repo]\nstorage_key = \"repo-widget\"\nvisibility = \"public\"\n\n[[binding]]\nsubject = \"group:devs\"\naction = \"contents:write\"\nref_pattern = \"refs/heads/main\"\n",
+    ),
+    (
+        "repos/_config.toml",
+        "[repo]\nstorage_key = \"repo-config\"\nvisibility = \"private\"\n",
+    ),
+];
+
+const VALID_ROOT_FILES: &[(&str, &str)] = &[
+    (
+        "config.toml",
+        "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[site]\ntitle = \"grit\"\n",
+    ),
+    ("org-template.toml", "[org]\ndescription = \"\"\n"),
+    (
+        "repo-defaults.toml",
+        "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\n",
+    ),
+    ("orgs.toml", "orgs = [\"acme\"]\n"),
+];
+
+#[test]
+fn cli_validate_accepts_valid_org_and_root_trees() -> Result<()> {
+    let org_dir = tempfile::tempdir()?;
+    write_tree(org_dir.path(), VALID_ORG_FILES)?;
+    let output = run_grit_validate(&[org_dir.path().to_str().unwrap_or(".")])?;
+    ensure!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        stdout.contains("Configuration is valid (org)"),
+        "stdout: {stdout}"
+    );
+    ensure!(stdout.contains("Stage 4 · Semantics"), "stdout: {stdout}");
+    ensure!(output.stderr.is_empty());
+
+    let root_dir = tempfile::tempdir()?;
+    write_tree(root_dir.path(), VALID_ROOT_FILES)?;
+    let output = run_grit_validate(&[
+        root_dir.path().to_str().unwrap_or("."),
+        "--kind",
+        "root",
+        "--format",
+        "json",
+    ])?;
+    ensure!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(json["kind"] == "root");
+    ensure!(json["diagnostics"].as_array().is_some_and(Vec::is_empty));
+
+    let output = run_grit_validate(&[root_dir.path().to_str().unwrap_or(".")])?;
+    ensure!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        stdout.contains("Configuration is valid (root)"),
+        "stdout: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_validate_reports_invalid_config_exit_code_stderr_and_json() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_tree(
+        dir.path(),
+        &[
+            (
+                ORG_FILE,
+                "[org]\ndescription = \"Acme\"\n\n[[binding]]\nsubject = \"user:alice\"\naction = \"contents:reed\"\n",
+            ),
+            (
+                DEFAULTS_FILE,
+                "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\n",
+            ),
+            (
+                "repos/_config.toml",
+                "[repo]\nstorage_key = \"repo-config\"\n",
+            ),
+            ("repos/widget.toml", "[repo]\nvisibility = \"world\"\n"),
+        ],
+    )?;
+    let output = run_grit_validate(&[dir.path().to_str().unwrap_or(".")])?;
+    ensure!(!output.status.success());
+    ensure!(
+        output.stdout.is_empty(),
+        "stdout should be empty for human diagnostics"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        stderr.contains("Configuration validation failed (org)"),
+        "stderr: {stderr}"
+    );
+    ensure!(stderr.contains("Stage 2 · TOML syntax"), "stderr: {stderr}");
+    ensure!(
+        stderr.contains("error[config::unknown-action]"),
+        "stderr: {stderr}"
+    );
+    ensure!(stderr.contains("contents:read"), "stderr: {stderr}");
+    ensure!(
+        stderr.contains("error[config::invalid-visibility]"),
+        "stderr: {stderr}"
+    );
+    ensure!(stderr.contains("--> org.toml:"), "stderr: {stderr}");
+    ensure!(stderr.contains('^'), "stderr: {stderr}");
+
+    let output = run_grit_validate(&[dir.path().to_str().unwrap_or("."), "--format", "json"])?;
+    ensure!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(json["kind"] == "org");
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .ok_or_else(|| anyhow!("diagnostics missing"))?;
+    ensure!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "config::unknown-action")
+    );
+    ensure!(output.stderr.is_empty());
+
+    let output = run_grit_validate(&[dir.path().to_str().unwrap_or("."), "--kind", "root"])?;
+    ensure!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(stderr.contains("Configuration validation failed (root)"));
+    ensure!(stderr.contains("config::missing-file"));
+    Ok(())
+}
+
+#[test]
+fn cli_validate_accepts_specific_file_and_reports_syntax_caret() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("widget.toml");
+    std::fs::write(&file, "[repo]\nvisibility = \"public\"\n")?;
+    // A bare file is treated as a repo file only when it sits under repos/;
+    // pass repos/widget.toml explicitly to exercise specific-file detection.
+    let repo_dir = tempfile::tempdir()?;
+    write_tree(
+        repo_dir.path(),
+        &[(
+            "repos/widget.toml",
+            "[repo]\ndescription = \"unterminated\n",
+        )],
+    )?;
+    let repo_file = repo_dir.path().join("repos/widget.toml");
+    let output = run_grit_validate(&[repo_file.to_str().unwrap_or(".")])?;
+    ensure!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(stderr.contains("Configuration validation failed (org)"));
+    ensure!(stderr.contains("config::syntax"), "stderr: {stderr}");
+    ensure!(stderr.contains("repos/widget.toml:2:"), "stderr: {stderr}");
+    ensure!(stderr.contains('^'), "stderr: {stderr}");
+    ensure!(stderr.contains("config::missing-file"), "stderr: {stderr}");
+
+    let config_file = dir.path().join("config.toml");
+    std::fs::write(
+        &config_file,
+        "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
+    )?;
+    let output = run_grit_validate(&[config_file.to_str().unwrap_or(".")])?;
+    ensure!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        stderr.contains("Configuration validation failed (root)"),
+        "stderr: {stderr}"
+    );
+    ensure!(stderr.contains("config::missing-file"), "stderr: {stderr}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hook_rejection_report_matches_cli_report() -> Result<()> {
+    let harness = Harness::new()?;
+    let org = harness.store.ensure_org("acme")?;
+    grant_org_repo_admin(&harness.store, &org, "user:alice")?;
+    harness.state.gitops.initialize(None).await?;
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+    let head = harness
+        .backend
+        .commits(&config_repo.storage_key)
+        .last()
+        .map(|commit| commit.id.clone())
+        .ok_or_else(|| anyhow!("missing config head"))?;
+    let latest = harness.backend.latest_files(&config_repo.storage_key);
+    let invalid_org = "[org]\ndescription = \"Acme\"\n\n[[binding]]\nsubject = \"user:alice\"\naction = \"contents:reed\"\n";
+    let new_files: BTreeMap<String, String> = latest
+        .iter()
+        .filter(|(path, _)| path.ends_with(".toml"))
+        .map(|(path, content)| {
+            let content = if path == ORG_FILE {
+                invalid_org.to_string()
+            } else {
+                String::from_utf8(content.clone())?
+            };
+            Ok((path.clone(), content))
+        })
+        .collect::<Result<_>>()?;
+
+    let tempdir = tempfile::tempdir()?;
+    for (relative, content) in &new_files {
+        let path = tempdir.path().join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, content)?;
+    }
+    let cli = run_grit_validate(&[tempdir.path().to_str().unwrap_or(".")])?;
+    ensure!(!cli.status.success());
+    let cli_report = String::from_utf8_lossy(&cli.stderr).trim_end().to_string();
+    ensure!(
+        cli_report.contains("error[config::unknown-action]"),
+        "cli report: {cli_report}"
+    );
+    let engine_report = grit::config_validate::validate_config_files(
+        grit::config_validate::ConfigKind::Org,
+        &new_files,
+    )
+    .render_human();
+    ensure_eq_reports(&cli_report, &engine_report)?;
+
+    let author = CommitIdentity {
+        name: "alice".to_string(),
+        email: "alice@oidc.invalid".to_string(),
+    };
+    let created = harness
+        .backend
+        .create_commit(
+            &config_repo.storage_key,
+            "refs/heads/main",
+            Some(ExpectedOld::Commit(head.clone())),
+            "Break org action",
+            &author,
+            vec![FileChange::Put {
+                path: ORG_FILE.to_string(),
+                content: invalid_org.as_bytes().to_vec(),
+            }],
+        )
+        .await?;
+    let context = authorize_context(
+        &harness,
+        "/acme/_config",
+        Some("alice-owner"),
+        grit::proto::enroute::hook::v1alpha1::Access::Write,
+    )
+    .await?;
+    let refused = pre_receive(
+        &harness,
+        &config_repo.storage_key,
+        context,
+        vec![ref_command(
+            "refs/heads/main",
+            Some(&head),
+            Some(&created.commit_id),
+            false,
+        )],
+    )
+    .await?;
+    ensure_eq_reports(refused.judgements[0].reason.trim_end(), &cli_report)?;
+    ensure!(refused.judgements[0].reason.contains("Stage 4 · Semantics"));
+    ensure!(refused.judgements[0].reason.contains("contents:read"));
+
+    // The same engine also validates direct API writes to `_config`.
+    let files = config_files::validate_org_files(&new_files)
+        .err()
+        .unwrap_or_default();
+    ensure!(files.contains("error[config::unknown-action]"));
+    Ok(())
+}
+
+fn ensure_eq_reports(left: &str, right: &str) -> Result<()> {
+    if left != right {
+        anyhow::bail!("reports differ\n--- left ---\n{left}\n--- right ---\n{right}");
+    }
+    Ok(())
+}
