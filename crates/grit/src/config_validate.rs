@@ -2347,7 +2347,7 @@ fn validate_rule_file_semantics(
                     format!("rule `{name}` commit_metadata must configure at least one pattern"),
                     rule_meta.field("commit_metadata"),
                     Some(
-                        "add at least one commit metadata pattern such as `author_email` or `message_subject`, or remove `commit_metadata`"
+                        "add at least one commit metadata pattern such as `email` or `message_subject`, or remove `commit_metadata`"
                             .to_string(),
                     ),
                 );
@@ -3482,12 +3482,8 @@ restrict_deletions = true
 branch_name_patterns = ["^trunk$", "^release/[0-9]+$"]
 
 [rule.commit_metadata]
-author_email = ["^.+@simonshine\\.dk$"]
-committer_email = ["^.+@simonshine\\.dk$"]
-author_name = ["^Simon Shine$"]
-committer_name = ["^Simon Shine$"]
+email = ["^.+@simonshine\\.dk$"]
 message_subject = ["^(feat|fix): .+"]
-message_body = ["^.+$"]
 "#;
 
     #[test]
@@ -3514,12 +3510,8 @@ message_body = ["^.+$"]
             vec!["^trunk$", "^release/[0-9]+$"]
         );
         let metadata = rule.commit_metadata.as_ref().expect("commit metadata");
-        assert_eq!(metadata.author_email, vec!["^.+@simonshine\\.dk$"]);
-        assert_eq!(metadata.committer_email, vec!["^.+@simonshine\\.dk$"]);
-        assert_eq!(metadata.author_name, vec!["^Simon Shine$"]);
-        assert_eq!(metadata.committer_name, vec!["^Simon Shine$"]);
+        assert_eq!(metadata.email, vec!["^.+@simonshine\\.dk$"]);
         assert_eq!(metadata.message_subject, vec!["^(feat|fix): .+"]);
-        assert_eq!(metadata.message_body, vec!["^.+$"]);
     }
 
     #[test]
@@ -3601,7 +3593,7 @@ block_force_push = true
 default_branhc = true
 
 [rule.commit_metadata]
-author_emai = ["^.+@simonshine\\.dk$"]
+emai = ["^.+@simonshine\\.dk$"]
 "#,
         );
         let report = validate_config_files(ConfigKind::Org, &config);
@@ -3637,14 +3629,14 @@ author_emai = ["^.+@simonshine\\.dk$"]
         );
         let metadata = unknown
             .iter()
-            .find(|diagnostic| diagnostic.message.contains("`author_emai`"))
+            .find(|diagnostic| diagnostic.message.contains("`emai`"))
             .expect("metadata unknown field");
         assert!(metadata.message.contains("rule[0].commit_metadata"));
         assert!(
             metadata
                 .help
                 .as_deref()
-                .is_some_and(|help| help.contains("`author_email`"))
+                .is_some_and(|help| help.contains("`email`"))
         );
     }
 
@@ -3710,7 +3702,7 @@ tag_patterns = [1]
 block_force_push = "no"
 
 [rule.commit_metadata]
-author_email = "x"
+email = "x"
 "#,
             ),
         );
@@ -3733,7 +3725,7 @@ author_email = "x"
             "`rule[0].branch_patterns` must be an array of strings",
             "`rule[0].tag_patterns[0]` must be a string",
             "`rule[0].block_force_push` must be a boolean",
-            "`rule[0].commit_metadata.author_email` must be an array of strings",
+            "`rule[0].commit_metadata.email` must be an array of strings",
         ] {
             assert!(
                 wrong_type
@@ -3854,7 +3846,7 @@ exclude = []
 branch_name_patterns = []
 
 [rule.commit_metadata]
-author_email = []
+email = []
 "#,
             ),
         );
@@ -3909,7 +3901,7 @@ author_email = []
             "`tag_patterns`",
             "`exclude`",
             "`branch_name_patterns`",
-            "`commit_metadata.author_email`",
+            "`commit_metadata.email`",
         ] {
             let diagnostic = empty_arrays
                 .iter()
@@ -3935,12 +3927,8 @@ restrict_creations = true
 branch_name_patterns = ["^trunk$", "(["]
 
 [rule.commit_metadata]
-author_email = ["(["]
-committer_email = ["(["]
-author_name = ["(["]
-committer_name = ["(["]
+email = ["(["]
 message_subject = ["(["]
-message_body = ["(["]
 "#,
         );
         let report = validate_config_files(ConfigKind::Org, &config);
@@ -3949,7 +3937,7 @@ message_body = ["(["]
             .iter()
             .filter(|diagnostic| diagnostic.code == "config::invalid-regex")
             .collect::<Vec<_>>();
-        assert_eq!(invalid.len(), 7, "{}", report.render_human());
+        assert_eq!(invalid.len(), 3, "{}", report.render_human());
         let mut lines = BTreeSet::new();
         for diagnostic in &invalid {
             assert_eq!(diagnostic.stage, Stage::Semantic);
@@ -3968,15 +3956,11 @@ message_body = ["(["]
             assert!(diagnostic.context.is_some());
             lines.insert(location.line);
         }
-        assert_eq!(lines.len(), 7);
+        assert_eq!(lines.len(), 3);
         for label in [
             "branch_name_patterns",
-            "commit_metadata.author_email",
-            "commit_metadata.committer_email",
-            "commit_metadata.author_name",
-            "commit_metadata.committer_name",
+            "commit_metadata.email",
             "commit_metadata.message_subject",
-            "commit_metadata.message_body",
         ] {
             assert!(
                 invalid
@@ -4024,7 +4008,7 @@ restrict_deletions = true
 branch_name_patterns = ["^trunk$"]
 
 [rule.commit_metadata]
-author_email = ["^.+@simonshine\\.dk$"]
+email = ["^.+@simonshine\\.dk$"]
 "#,
             ),
         );
@@ -4190,12 +4174,12 @@ name = "empty"
             "[[rule]]\nname = \"no-restriction\"\ndefault_branch = true\n",
             "[[rule]]\nname = \"   \"\ndefault_branch = true\nblock_force_push = true\n",
             "[[rule]]\nname = \"bad-regex\"\ndefault_branch = true\nblock_force_push = true\nbranch_name_patterns = [\"([\"]\n",
-            "[[rule]]\nname = \"bad-meta-regex\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\nauthor_email = [\"([\"]\n",
+            "[[rule]]\nname = \"bad-meta-regex\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\nemail = [\"([\"]\n",
             "[[rule]]\nname = \"empty-meta\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\n",
             "[[rule]]\nname = \"empty-array\"\ndefault_branch = true\nblock_force_push = true\nbranch_patterns = []\n",
-            "[[rule]]\nname = \"empty-meta-array\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\nauthor_email = []\n",
+            "[[rule]]\nname = \"empty-meta-array\"\ndefault_branch = true\nblock_force_push = true\n[rule.commit_metadata]\nemail = []\n",
             "[[rule]]\nname = \"tag-branch-name\"\ntag_patterns = [\"v*\"]\nrestrict_deletions = true\nbranch_name_patterns = [\"^main$\"]\n",
-            "[[rule]]\nname = \"tag-metadata\"\ntag_patterns = [\"v*\"]\nrestrict_deletions = true\n[rule.commit_metadata]\nauthor_email = [\"^.+$\"]\n",
+            "[[rule]]\nname = \"tag-metadata\"\ntag_patterns = [\"v*\"]\nrestrict_deletions = true\n[rule.commit_metadata]\nemail = [\"^.+$\"]\n",
             "[[rule]]\nname = \"dup\"\ndefault_branch = true\nblock_force_push = true\n[[rule]]\nname = \"dup\"\ndefault_branch = true\nblock_force_push = true\n",
             "[[rule]]\nname = \"prefixed\"\ndefault_branch = true\nblock_force_push = true\nbranch_patterns = [\"refs/heads/main\"]\n",
             "[[rule]]\nname = \"bad-exclude\"\ndefault_branch = true\nblock_force_push = true\nexclude = [\"main\"]\n",

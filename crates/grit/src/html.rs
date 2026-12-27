@@ -4466,13 +4466,9 @@ fn rule_card_html(
     let metadata_html = match &rule.commit_metadata {
         None => "None".to_string(),
         Some(metadata) => {
-            let fields: [(&str, &[String]); 6] = [
-                ("author email", &metadata.author_email),
-                ("committer email", &metadata.committer_email),
-                ("author name", &metadata.author_name),
-                ("committer name", &metadata.committer_name),
+            let fields: [(&str, &[String]); 2] = [
+                ("email", &metadata.email),
                 ("message subject", &metadata.message_subject),
-                ("message body", &metadata.message_body),
             ];
             let parts = fields
                 .into_iter()
@@ -4531,8 +4527,8 @@ fn rule_card_html(
          </dl>\
          <div class=\"rule-flags\" aria-label=\"Restrictions\">{flags}</div>\
          <div class=\"rule-regexes\">\
-         <div class=\"rule-regex-row\"><strong>Branch name regexes</strong> {branch_name_patterns}</div>\
-         <div class=\"rule-regex-row\"><strong>Commit metadata regexes</strong> {metadata}</div>\
+         <div class=\"rule-regex-row\"><strong>Branch name allowlist</strong> {branch_name_patterns}</div>\
+         <div class=\"rule-regex-row\"><strong>Commit metadata allowlists</strong> {metadata}</div>\
          </div>{manage_html}</article>",
         name = escape(&rule.name),
         enforcement_class = enforcement_class,
@@ -4543,9 +4539,9 @@ fn rule_card_html(
         exclude = patterns_html(&rule.exclude),
         flags = [
             flag_html("Block force pushes", rule.block_force_push),
-            flag_html("Restrict creations", rule.restrict_creations),
-            flag_html("Restrict updates", rule.restrict_updates),
-            flag_html("Restrict deletions", rule.restrict_deletions),
+            flag_html("Block creations", rule.restrict_creations),
+            flag_html("Block updates", rule.restrict_updates),
+            flag_html("Block deletions", rule.restrict_deletions),
         ]
         .join(""),
         branch_name_patterns = patterns_html(&rule.branch_name_patterns),
@@ -4595,7 +4591,7 @@ fn rule_form_fields_html(prefix: &str, rule: &RuleSpec) -> String {
          <fieldset class=\"rule-fieldset\"><legend>Targets</legend>{default_branch}{branch_patterns}{tag_patterns}{exclude}</fieldset>\
          <fieldset class=\"rule-fieldset\"><legend>Restrictions</legend><div class=\"rule-checkbox-grid\">{block_force_push}{restrict_creations}{restrict_updates}{restrict_deletions}</div></fieldset>\
          {branch_name_patterns}\
-         <fieldset class=\"rule-fieldset\"><legend>Commit metadata regexes</legend><div class=\"rule-form-grid\">{author_email}{committer_email}{author_name}{committer_name}{message_subject}{message_body}</div></fieldset>",
+         <fieldset class=\"rule-fieldset\"><legend>Commit metadata allowlists</legend><div class=\"rule-form-grid\">{email}{message_subject}</div></fieldset>",
         name_id = escape(&field_id("name")),
         name = escape(&rule.name),
         enforcement_id = escape(&field_id("enforcement")),
@@ -4630,67 +4626,35 @@ fn rule_form_fields_html(prefix: &str, rule: &RuleSpec) -> String {
         ),
         restrict_creations = checkbox(
             "restrict_creations",
-            "Restrict creations",
+            "Block creations",
             rule.restrict_creations
         ),
-        restrict_updates = checkbox(
-            "restrict_updates",
-            "Restrict updates",
-            rule.restrict_updates
-        ),
+        restrict_updates = checkbox("restrict_updates", "Block updates", rule.restrict_updates),
         restrict_deletions = checkbox(
             "restrict_deletions",
-            "Restrict deletions",
+            "Block deletions",
             rule.restrict_deletions
         ),
         branch_name_patterns = textarea(
             "branch_name_patterns",
-            "Branch name regexes",
+            "Branch name allowlist",
             &rule.branch_name_patterns,
             "^feature/[a-z0-9._-]+$",
-            "Full-match regexes, one per line; requires a branch target.",
+            "Full-match regex allowlist, one per line; a new branch name must match one of these. Requires a branch target.",
         ),
-        author_email = textarea(
-            "author_email",
-            "Author email regexes",
-            &metadata.author_email,
+        email = textarea(
+            "email",
+            "Email address allowlist",
+            &metadata.email,
             "^[^@]+@example\\.com$",
-            "One full-match regex per line."
-        ),
-        committer_email = textarea(
-            "committer_email",
-            "Committer email regexes",
-            &metadata.committer_email,
-            "",
-            "One full-match regex per line."
-        ),
-        author_name = textarea(
-            "author_name",
-            "Author name regexes",
-            &metadata.author_name,
-            "",
-            "One full-match regex per line."
-        ),
-        committer_name = textarea(
-            "committer_name",
-            "Committer name regexes",
-            &metadata.committer_name,
-            "",
-            "One full-match regex per line."
+            "Full-match regex allowlist, one per line; both author and committer email addresses must match one of these."
         ),
         message_subject = textarea(
             "message_subject",
-            "Message subject regexes",
+            "Message subject allowlist",
             &metadata.message_subject,
             "^(feat|fix): .+",
-            "One full-match regex per line."
-        ),
-        message_body = textarea(
-            "message_body",
-            "Message body regexes",
-            &metadata.message_body,
-            "",
-            "One full-match regex per line."
+            "Full-match regex allowlist, one per line; every introduced commit subject must match one of these."
         ),
     )
 }
@@ -4728,12 +4692,8 @@ fn parse_rule_form(pairs: &[(String, String)]) -> Result<RuleSpec, String> {
         }
     };
     let metadata = CommitMetadataRule {
-        author_email: form_pattern_list(pairs, "author_email"),
-        committer_email: form_pattern_list(pairs, "committer_email"),
-        author_name: form_pattern_list(pairs, "author_name"),
-        committer_name: form_pattern_list(pairs, "committer_name"),
+        email: form_pattern_list(pairs, "email"),
         message_subject: form_pattern_list(pairs, "message_subject"),
-        message_body: form_pattern_list(pairs, "message_body"),
     };
     Ok(RuleSpec {
         name,
