@@ -65,6 +65,23 @@ impl Action {
         }
     }
 
+    /// Plain-language description of what the action permits, for bindings UI.
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            Action::OrgRead => "Can view the organisation and its repositories",
+            Action::OrgManage => "Can edit organisation settings and manage bindings",
+            Action::RepoCreate => "Can create repositories in the organisation",
+            Action::RepoManage => "Can configure, rename and delete repositories",
+            Action::ContentsRead => "Can read branches, tags, commits and files",
+            Action::ContentsWrite => "Can push commits, branches and tags",
+            Action::RefForce => "Can force-push refs (also needs push access)",
+            Action::RefDelete => "Can delete branches and tags",
+            Action::ReleaseRead => "Can view releases and release assets",
+            Action::ReleaseWrite => "Can create, edit and delete releases and assets",
+            Action::RuleManage => "Can manage repository rules",
+        }
+    }
+
     pub const fn is_ref_scoped(self) -> bool {
         matches!(
             self,
@@ -530,6 +547,25 @@ mod tests {
         identity.issuer = "https://idp.example".to_string();
         identity.anonymous = false;
         identity
+    }
+
+    #[test]
+    fn every_action_has_a_distinct_human_label() {
+        let mut labels = std::collections::HashSet::new();
+        for action in Action::ALL {
+            let label = action.human_label();
+            assert!(
+                label.starts_with("Can "),
+                "{} label should start with `Can `: {label}",
+                action.as_str()
+            );
+            assert!(
+                labels.insert(label),
+                "duplicate label for {}: {label}",
+                action.as_str()
+            );
+        }
+        assert_eq!(labels.len(), Action::ALL.len());
     }
 
     #[test]

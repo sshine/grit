@@ -1520,17 +1520,28 @@ async fn template_child_rules_api_html_cli_flow() -> Result<()> {
 
     let repo_page = get(&harness.router, "/r/acme/child", Some("carol-read")).await?;
     assert_eq!(repo_page.status, StatusCode::OK);
-    ensure!(repo_page.text().contains("href=\"/r/acme/child/rules\""));
-    let rules_page = get(&harness.router, "/r/acme/child/rules", Some("carol-read")).await?;
+    ensure!(repo_page.text().contains("href=\"/r/acme/child/settings\""));
+    let rules_page = get(
+        &harness.router,
+        "/r/acme/child/settings/rules",
+        Some("carol-read"),
+    )
+    .await?;
     assert_eq!(rules_page.status, StatusCode::OK, "{}", rules_page.text());
     let read_only_html = rules_page.text();
-    ensure!(read_only_html.contains("class=\"repo-tab active\" href=\"/r/acme/child/rules\""));
+    ensure!(read_only_html.contains("href=\"/r/acme/child/settings/rules\""));
+    ensure!(read_only_html.contains("class=\"active\" href=\"/r/acme/child/settings/rules\""));
     ensure!(read_only_html.contains("Read-only"));
     ensure!(read_only_html.contains("protect-copy"));
     ensure!(read_only_html.contains("rules/child.toml"));
     ensure!(!read_only_html.contains("name=\"operation\""));
 
-    let manager_page = get(&harness.router, "/r/acme/child/rules", Some("bob-rule")).await?;
+    let manager_page = get(
+        &harness.router,
+        "/r/acme/child/settings/rules",
+        Some("bob-rule"),
+    )
+    .await?;
     assert_eq!(
         manager_page.status,
         StatusCode::OK,
@@ -1538,14 +1549,14 @@ async fn template_child_rules_api_html_cli_flow() -> Result<()> {
         manager_page.text()
     );
     let manager_html = manager_page.text();
-    ensure!(manager_html.contains("action=\"/r/acme/child/rules\""));
+    ensure!(manager_html.contains("action=\"/r/acme/child/settings/rules\""));
     ensure!(manager_html.contains("name=\"operation\" value=\"create\""));
     ensure!(manager_html.contains(&format!("name=\"base_commit\" value=\"{new_base}\"")));
     ensure!(!manager_html.contains("Read-only"));
 
     let invalid_form = post_form(
         &harness.router,
-        "/r/acme/child/rules",
+        "/r/acme/child/settings/rules",
         Some("bob-rule"),
         &form_body(&[
             ("operation", "create"),
@@ -1565,7 +1576,7 @@ async fn template_child_rules_api_html_cli_flow() -> Result<()> {
 
     let created_form = post_form(
         &harness.router,
-        "/r/acme/child/rules",
+        "/r/acme/child/settings/rules",
         Some("bob-rule"),
         &form_body(&[
             ("operation", "create"),
@@ -1583,7 +1594,10 @@ async fn template_child_rules_api_html_cli_flow() -> Result<()> {
         "{}",
         created_form.text()
     );
-    assert_eq!(created_form.header("location"), Some("/r/acme/child/rules"));
+    assert_eq!(
+        created_form.header("location"),
+        Some("/r/acme/child/settings/rules")
+    );
     let after_html = get(&harness.router, api_uri, Some("bob-rule"))
         .await?
         .json()?;

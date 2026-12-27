@@ -5,12 +5,13 @@ config-repository editor.
 
 ## Server integration
 
-The server page at `/r/{org}/{repo}/config` should contain:
+The server page at `/r/{org}/{repo}/settings/code` (optionally with
+`?file=repos/<repo>.toml` or `?file=org.toml`) should contain:
 
 ```html
 <link rel="stylesheet" href="/ui/editor.css">
 
-<div id="grit-config-app" data-org="acme" data-repo="_config"></div>
+<div id="grit-config-app" data-org="acme" data-repo="_config" data-initial-file="repos/widget.toml"></div>
 <script type="module" src="/ui/app.js"></script>
 ```
 

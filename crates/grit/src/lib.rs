@@ -17,5 +17,6 @@ pub mod rbac_migrations;
 pub mod releases;
 pub mod rules;
 pub mod server;
+pub mod settings_schema;
 pub mod store;
 pub mod webauth;

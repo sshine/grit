@@ -55,7 +55,13 @@ prefer the canonical term below and treat the other word as a bug.
   cards on repository pages: `about`, `contributors`, `releases`, `languages`
   or `command_line`. `_root/_config/config.toml` lists the visible components
   and their order in `display.repo_sidebar`; omitting a component hides it, and
-  the list may be empty.
+  the list may be empty. The root settings wizard exposes this list as an
+  ordered-list control.
+- **settings projection** — The typed view of a configuration model shared by
+  the TOML schema and the server-rendered Settings wizard. Every model field is
+  explicitly projected to a wizard control, `WizardPending` (temporarily
+  code-only and visibly flagged), or `CodeOnly` (intentionally code-only), so
+  adding a TOML field without accounting for the wizard is a compile error.
 - **config repository (`_config`)** — The reserved, hidden repository
   `org/_config` that is the GitOps source of truth for an organisation's
   settings, bindings, rules and repository definitions (`org.toml`,

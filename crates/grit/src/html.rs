@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -14,20 +16,23 @@ use crate::config_files::{
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::gitops::GitOpsError;
 use crate::model::{
-    Action, Identity, LanguageStat, OrgRecord, ReleaseRecord, RepoRecord, VisibilityPreset,
+    Action, Identity, LanguageStat, OrgRecord, ReleaseRecord, RepoRecord, SubjectRef,
+    VisibilityPreset,
 };
 use crate::releases::format_bytes;
 use crate::rules::{CommitMetadataRule, RuleEnforcement, RuleSpec};
 use crate::server::{
     AppState, CreateRepoOptions, CreateRepoTemplate, RevisionTarget, SESSION_COOKIE,
     TemplateConfigMode, authenticate_html, authorize_read, authorize_rules_manage,
-    authorize_rules_read, config_settings_editable, config_write_allowed, create_repo_for_org,
-    evaluate_access, identity_manages_any_org, load_repo_rules_doc,
-    load_repo_rules_doc_with_source, map_access_error, policy_allows, repo_creatable_orgs,
+    authorize_rules_read, config_settings_editable, create_repo_for_org, evaluate_access,
+    identity_manages_any_org, load_repo_rules_doc, load_repo_rules_doc_with_source,
+    map_access_error, policy_allows, repo_creatable_orgs, repo_settings_editable,
     require_any_org_manage, require_config_settings_manage, require_mutations_enabled,
-    resolve_revision, save_repo_rules, verify_identity, visible_release_by_tag,
-    visible_release_count, visible_releases_for,
+    require_repo_settings_manage, resolve_revision, save_repo_rules, verify_identity,
+    visible_release_by_tag, visible_release_count, visible_releases_for,
 };
+use crate::settings_schema::{Section, WizardControl, WizardProjection};
+use crate::store::ProfileSummary;
 
 static UI_JS: &[u8] = include_bytes!("../assets/app.js");
 static UI_WASM: &[u8] = include_bytes!("../assets/app_bg.wasm");
@@ -70,6 +75,35 @@ fn login_href() -> String {
         .append_pair("next", &next)
         .finish();
     escape(&format!("/login?{query}"))
+}
+
+/// Binding lists are rendered and parsed by the dedicated binding editor
+/// below; this placeholder keeps the enclosing TOML model exhaustively
+/// projected without duplicating the binding UI.
+struct ExternalBindingsControl;
+
+impl<T: Clone> WizardControl<T> for ExternalBindingsControl {
+    fn render(&self, _name: &str, _value: &T, _disabled: bool, _code_base_url: &str) -> String {
+        String::new()
+    }
+
+    fn apply(&self, _form: &[(String, String)], _name: &str, current: &T) -> Result<T, String> {
+        Ok(current.clone())
+    }
+}
+
+crate::impl_wizard_projection! {
+    config_files::OrgFile, "org.toml", {
+        org => Section::<config_files::OrgSettings>::new("General"),
+        bindings => ExternalBindingsControl,
+    }
+}
+
+crate::impl_wizard_projection! {
+    config_files::RepoFile, "repos/<name>.toml", {
+        repo => Section::<config_files::RepoSection>::new("Repository"),
+        bindings => ExternalBindingsControl,
+    }
 }
 
 pub async fn ui_js() -> Response {
@@ -165,16 +199,11 @@ pub struct RepoPageQuery {
     #[serde(rename = "ref")]
     rev: Option<String>,
     path: Option<String>,
-    view: Option<String>,
 }
 
-fn show_config_editor(view: Option<&str>, can_edit: bool) -> bool {
-    let normalized = view.map(str::to_ascii_lowercase);
-    match normalized.as_deref() {
-        Some("repo" | "repository" | "code") => false,
-        Some("edit" | "config" | "editor") => true,
-        _ => can_edit,
-    }
+#[derive(Deserialize, Default)]
+pub struct SettingsCodeQuery {
+    file: Option<String>,
 }
 
 pub async fn landing(
@@ -289,10 +318,7 @@ pub async fn landing(
     let profile_bio = if identity.anonymous {
         site.description.clone()
     } else {
-        format!(
-            "Signed in with {} via OIDC. Manage appearance in settings.",
-            identity.issuer
-        )
+        format!("Signed in with {} via OIDC.", identity.issuer)
     };
     let hidden_toggle = if show_hidden {
         "<a class=\"btn btn-sm\" href=\"/\">Hide hidden repositories</a>"
@@ -366,7 +392,6 @@ pub async fn landing(
          <div class=\"profile-tabs-row\">\
          <nav class=\"profile-tabs\" aria-label=\"Profile\">\
          <a class=\"profile-tab active\" href=\"/\">Repositories <span class=\"counter\">{}</span></a>\
-         <a class=\"profile-tab\" href=\"/settings\">Settings</a>\
          </nav></div>\
          <div class=\"repo-list-toolbar\">\
          <input type=\"search\" data-repo-filter placeholder=\"Find a repository...\" aria-label=\"Find a repository\" value=\"{}\">\
@@ -541,15 +566,6 @@ pub async fn org_page(
     } else {
         escape(org.description.trim())
     };
-    let settings_tab = if config_settings_editable(&state, &identity, &org).unwrap_or(false) {
-        format!(
-            "<a class=\"profile-tab\" href=\"/r/{}/{}?view=settings\">Settings</a>",
-            escape_url(&org.name),
-            CONFIG_REPO
-        )
-    } else {
-        String::new()
-    };
     let org_avatar = format!(
         "<span class=\"gh-avatar gh-avatar-xl\" aria-hidden=\"true\">{}</span>",
         escape(&initial_from_name(&org.name))
@@ -566,7 +582,6 @@ pub async fn org_page(
          <div class=\"profile-tabs-row\">\
          <nav class=\"profile-tabs\" aria-label=\"Organisation\">\
          <a class=\"profile-tab active\" href=\"{}\">Repositories <span class=\"counter\">{}</span></a>\
-         {}\
          </nav></div>\
          <div class=\"repo-list-toolbar\">\
          <input type=\"search\" data-repo-filter placeholder=\"Find a repository...\" aria-label=\"Find a repository\" value=\"{}\">\
@@ -578,7 +593,6 @@ pub async fn org_page(
         org_description,
         escape(&org_path),
         total,
-        settings_tab,
         escape(query.q.as_deref().unwrap_or_default()),
         hidden_toggle,
         list_html
@@ -616,14 +630,6 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
         "Not signed in".to_string()
     } else {
         format!("@{}", identity_handle(&identity))
-    };
-    let account_note = if identity.anonymous {
-        format!(
-            "<a class=\"btn btn-sm\" href=\"{}\">Sign in</a>",
-            login_href()
-        )
-    } else {
-        "<span class=\"badge\">Signed in</span>".to_string()
     };
     let themes = [
         (
@@ -690,10 +696,13 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
          <div><div class=\"account-name\">{}</div><div class=\"account-handle\">{}</div></div>\
          </div>\
          <nav class=\"settings-nav\" aria-label=\"Settings\">\
-         <a href=\"/\">{} Repositories</a>\
          <a class=\"active\" href=\"/settings\">{} Appearance</a>\
-         <a href=\"/r/_root/_config\">{} Configuration</a>\
-         </nav>{}\
+         <div class=\"settings-nav-group\">\
+         <span class=\"settings-nav-heading\">{} Configuration</span>\
+         <a class=\"settings-nav-sub\" href=\"/r/_root/_config/settings\">Click in menus</a>\
+         <a class=\"settings-nav-sub\" href=\"/r/_root/_config/settings/code?file=config.toml\">Edit as code</a>\
+         </div>\
+         </nav>\
          </aside>\
          <section class=\"settings-main\">\
          <h1>Theme preferences</h1>\
@@ -710,10 +719,8 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
         settings_avatar,
         escape(&display),
         escape(&handle),
-        icon("repo"),
         icon("eye"),
         icon("lock"),
-        account_note,
         cards
     );
     html_response(
@@ -890,21 +897,6 @@ pub async fn repo_page(
         }
         None => return not_found_response(&state, &identity),
     };
-    if repo.name == CONFIG_REPO {
-        let normalized_view = query.view.as_deref().map(str::to_ascii_lowercase);
-        if normalized_view.as_deref() == Some("settings") {
-            return render_config_settings_page(&state, &identity, &org, &repo, None, None).await;
-        }
-        if normalized_view.as_deref() != Some("repo")
-            && normalized_view.as_deref() != Some("repository")
-            && normalized_view.as_deref() != Some("code")
-        {
-            let can_edit = config_write_allowed(&state, &identity, &org, &repo).unwrap_or(false);
-            if show_config_editor(query.view.as_deref(), can_edit) {
-                return render_config_page(&state, &identity, &org, &repo).await;
-            }
-        }
-    }
     let target = match resolve_revision(&state, &repo, query.rev.as_deref()).await {
         Ok(target) => target,
         Err(error) => {
@@ -2143,10 +2135,11 @@ fn render_diff(old: &str, new: &str) -> String {
     output
 }
 
-pub async fn config_page(
+pub async fn repo_settings_code_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org_name, repo_name)): Path<(String, String)>,
+    Query(query): Query<SettingsCodeQuery>,
 ) -> Response {
     let identity = match authenticate_html(&state, &headers).await {
         Ok(identity) => identity,
@@ -2162,108 +2155,93 @@ pub async fn config_page(
             );
         }
     };
-    let org = match state.store.find_org(&org_name).ok().flatten() {
-        Some(org) => org,
-        None if org_name == crate::config_files::ROOT_ORG => {
-            let Ok(org) = state.gitops.ensure_root_org().await else {
-                return html_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &page(
-                        &state,
-                        "Server error",
-                        Some(&identity),
-                        "<p>Could not load root organisation.</p>",
-                    ),
-                );
+    let (org, display_repo, config_repo) = if repo_name == CONFIG_REPO {
+        let (org, repo) =
+            match resolve_config_repo_page(&state, &identity, &org_name, &repo_name).await {
+                Ok(value) => value,
+                Err(response) => return response,
             };
-            let names = state
-                .store
-                .list_orgs()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|org| org.name != crate::config_files::ROOT_ORG)
-                .map(|org| org.name)
-                .collect::<std::collections::BTreeSet<_>>();
-            let _ = state.gitops.ensure_root_config(&names).await;
-            org
-        }
-        None => {
+        let config_repo = repo.clone();
+        (org, repo, config_repo)
+    } else {
+        let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
             return not_found_response(&state, &identity);
-        }
-    };
-    if repo_name != CONFIG_REPO {
-        return not_found_response(&state, &identity);
-    }
-    let repo = match state.store.find_repo(&org.name, CONFIG_REPO).ok().flatten() {
-        Some(repo) => repo,
-        None => match state.gitops.ensure_org_config(&org, None).await {
+        };
+        let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+            return not_found_response(&state, &identity);
+        };
+        let config_repo = match state.gitops.ensure_org_config(&org, None).await {
             Ok(repo) => repo,
             Err(error) => {
-                return html_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &page(
-                        &state,
-                        "Server error",
-                        Some(&identity),
-                        &format!("<p>{}</p>", escape(&error.to_string())),
-                    ),
-                );
+                return internal_page_response(&state, &identity, &error.to_string());
             }
-        },
+        };
+        (org, repo, config_repo)
     };
-    render_config_page(&state, &identity, &org, &repo).await
-}
-
-async fn render_config_page(
-    state: &AppState,
-    identity: &Identity,
-    org: &OrgRecord,
-    repo: &RepoRecord,
-) -> Response {
-    if let Err(error) =
-        evaluate_access(state, identity, org, Some(repo), Action::ContentsRead, None)
-    {
+    if let Err(error) = evaluate_access(
+        &state,
+        &identity,
+        &org,
+        Some(&display_repo),
+        Action::ContentsRead,
+        None,
+    ) {
         let error = map_access_error(error, identity.anonymous);
-        return render_access_error(state, error, identity);
+        return render_access_error(&state, error, &identity);
     }
-    let target = RevisionTarget::Ref(repo.default_branch.clone());
-    let visible_refs = visible_refs_for(state, identity, org, repo)
+    let default_file = if display_repo.name == CONFIG_REPO {
+        if org.name == config_files::ROOT_ORG {
+            "config.toml".to_string()
+        } else {
+            "org.toml".to_string()
+        }
+    } else {
+        config_files::repo_file_path(&display_repo.name)
+    };
+    let initial_file = query
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|file| !file.is_empty())
+        .map(str::to_string)
+        .unwrap_or(default_file);
+    let target = RevisionTarget::Ref(display_repo.default_branch.clone());
+    let visible_refs = visible_refs_for(&state, &identity, &org, &display_repo)
         .await
         .unwrap_or_default();
     let header = repo_header_html(
-        state,
-        identity,
-        org,
-        repo,
+        &state,
+        &identity,
+        &org,
+        &display_repo,
         &target,
         &visible_refs,
-        "edit",
+        "code",
         "",
     );
-    let body = format!(
-        "{}<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\"></div>\
+    let sidebar = repo_settings_sidebar_html(&org, &display_repo, "code");
+    let main = format!(
+        "<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\" data-initial-file=\"{}\"></div>\
          <script type=\"module\" src=\"/ui/app.js\"></script>",
-        header,
         escape(&org.name),
-        escape(&repo.name)
+        escape(&config_repo.name),
+        escape(&initial_file)
     );
-    let page = document_page(
-        state,
-        &format!("{}/{} — Configuration", org.name, repo.name),
-        identity,
-        Some(PageContext::Repo {
-            org: &org.name,
-            repo: &repo.name,
-            suffix: None,
-        }),
-        &body,
-    );
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    (StatusCode::OK, headers, page).into_response()
+    let body = format!("{}{}", header, settings_layout_html(&sidebar, &main));
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &state,
+            &format!("{}/{} — Settings", org.name, display_repo.name),
+            &identity,
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &display_repo.name,
+                suffix: Some("Settings"),
+            }),
+            &body,
+        ),
+    )
 }
 
 async fn resolve_config_repo_page(
@@ -2378,6 +2356,25 @@ fn parse_form_pairs(body: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn form_pairs_with_aliases(
+    pairs: &[(String, String)],
+    aliases: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut updated = pairs.to_vec();
+    for (alias, canonical) in aliases {
+        if updated.iter().any(|(key, _)| key == canonical) {
+            continue;
+        }
+        let values = updated
+            .iter()
+            .filter(|(key, _)| key == alias)
+            .map(|(_, value)| (canonical.to_string(), value.clone()))
+            .collect::<Vec<_>>();
+        updated.extend(values);
+    }
+    updated
+}
+
 fn form_value(pairs: &[(String, String)], key: &str) -> Option<String> {
     pairs
         .iter()
@@ -2396,12 +2393,6 @@ fn form_bool(pairs: &[(String, String)], key: &str) -> bool {
         .rev()
         .find(|(name, _)| name == key)
         .is_some_and(|(_, value)| matches!(value.as_str(), "true" | "on" | "1" | "yes"))
-}
-
-fn form_bool_alias(pairs: &[(String, String)], keys: &[&str]) -> bool {
-    keys.iter()
-        .find(|key| pairs.iter().any(|(name, _)| name == *key))
-        .is_some_and(|key| form_bool(pairs, key))
 }
 
 fn form_values(pairs: &[(String, String)], key: &str) -> Vec<String> {
@@ -3039,7 +3030,7 @@ pub async fn create_org_form(
         .await
     {
         Ok(org) => {
-            let location = format!("/r/{}/{}?view=settings", escape_url(&org.name), CONFIG_REPO);
+            let location = format!("/r/{}/{}/settings", escape_url(&org.name), CONFIG_REPO);
             redirect_response(&location, None)
         }
         Err(error) => {
@@ -3051,31 +3042,61 @@ pub async fn create_org_form(
 }
 
 #[derive(Clone, Default)]
-struct BindingRowValues {
-    subject: String,
+struct BindingActionValues {
     action: String,
     ref_pattern: String,
+}
+
+#[derive(Clone, Default)]
+struct BindingGroupValues {
+    subject: String,
+    actions: Vec<BindingActionValues>,
 }
 
 #[derive(Clone)]
 enum SettingsFormValues {
     Org {
-        description: String,
-        visibility: String,
-        default_branch: String,
-        immutable_releases: bool,
-        bindings: Vec<BindingRowValues>,
+        org_file: config_files::OrgFile,
+        defaults: config_files::RepoDefaultsFile,
+        bindings: Vec<BindingGroupValues>,
         base_commit: String,
     },
     Root {
-        site_title: String,
-        site_subtitle: String,
-        site_description: String,
-        allow_mutations: bool,
-        hide_underscore_repos: bool,
-        hide_unauthorized_pages: bool,
+        config: RootConfigFile,
         base_commit: String,
     },
+}
+
+fn push_binding_action(
+    groups: &mut Vec<BindingGroupValues>,
+    subject: String,
+    action: String,
+    ref_pattern: String,
+) {
+    let group_index = match groups.iter().position(|group| group.subject == subject) {
+        Some(index) => index,
+        None => {
+            groups.push(BindingGroupValues {
+                subject,
+                actions: Vec::new(),
+            });
+            groups.len() - 1
+        }
+    };
+    groups[group_index].actions.push(BindingActionValues {
+        action,
+        ref_pattern,
+    });
+}
+
+fn group_binding_rows(
+    bindings: impl IntoIterator<Item = (String, String, String)>,
+) -> Vec<BindingGroupValues> {
+    let mut groups = Vec::new();
+    for (subject, action, ref_pattern) in bindings {
+        push_binding_action(&mut groups, subject, action, ref_pattern);
+    }
+    groups
 }
 
 async fn load_settings_values(
@@ -3092,12 +3113,7 @@ async fn load_settings_values(
     if org.name == config_files::ROOT_ORG {
         let bundle = config_files::validate_root_files(&files)?;
         Ok(SettingsFormValues::Root {
-            site_title: bundle.config.site.title,
-            site_subtitle: bundle.config.site.subtitle,
-            site_description: bundle.config.site.description,
-            allow_mutations: bundle.config.gitops.allow_mutations,
-            hide_underscore_repos: bundle.config.display.hide_underscore_repos,
-            hide_unauthorized_pages: bundle.config.display.hide_unauthorized_pages,
+            config: bundle.config,
             base_commit: head,
         })
     } else {
@@ -3106,40 +3122,110 @@ async fn load_settings_values(
                 .get(ORG_FILE)
                 .ok_or_else(|| format!("{ORG_FILE} is required"))?,
         )?;
-        let defaults = config_files::parse_repo_defaults(
+        let mut defaults = config_files::parse_repo_defaults(
             files
                 .get(DEFAULTS_FILE)
                 .ok_or_else(|| format!("{DEFAULTS_FILE} is required"))?,
         )?;
-        let bindings = org_file
-            .bindings
-            .into_iter()
-            .map(|binding| BindingRowValues {
-                subject: binding.subject,
-                action: binding.action,
-                ref_pattern: binding.ref_pattern.unwrap_or_default(),
-            })
-            .collect();
-        let default_branch = defaults
-            .repo
-            .default_branch
-            .unwrap_or_else(|| "main".to_string());
-        let default_branch = default_branch
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&default_branch)
-            .to_string();
+        if defaults.repo.visibility.is_none() {
+            defaults.repo.visibility = Some("internal".to_string());
+        }
+        if defaults.repo.default_branch.is_none() {
+            defaults.repo.default_branch = Some("main".to_string());
+        }
+        if defaults.repo.archived.is_none() {
+            defaults.repo.archived = Some(false);
+        }
+        if defaults.repo.immutable_releases.is_none() {
+            defaults.repo.immutable_releases = Some(false);
+        }
+        let bindings = group_binding_rows(org_file.bindings.iter().map(|binding| {
+            (
+                binding.subject.clone(),
+                binding.action.clone(),
+                binding.ref_pattern.clone().unwrap_or_default(),
+            )
+        }));
         Ok(SettingsFormValues::Org {
-            description: org_file.org.description,
-            visibility: defaults
-                .repo
-                .visibility
-                .unwrap_or_else(|| "internal".to_string()),
-            default_branch,
-            immutable_releases: defaults.repo.immutable_releases.unwrap_or(false),
+            org_file,
+            defaults,
             bindings,
             base_commit: head,
         })
     }
+}
+
+fn binding_profile_summaries(
+    state: &AppState,
+    bindings: &[BindingGroupValues],
+) -> BTreeMap<String, ProfileSummary> {
+    let mut profiles = BTreeMap::new();
+    for group in bindings {
+        let subject = group.subject.trim();
+        if subject.is_empty() || profiles.contains_key(subject) {
+            continue;
+        }
+        let Ok(SubjectRef::User(id)) = SubjectRef::from_str(subject) else {
+            continue;
+        };
+        if let Ok(Some(profile)) = state.store.find_profile_summary_by_subject(&id) {
+            profiles.insert(subject.to_string(), profile);
+        }
+    }
+    profiles
+}
+
+fn repo_settings_code_url(org: &OrgRecord, repo: &RepoRecord) -> String {
+    let base = format!(
+        "/r/{}/{}/settings/code",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    );
+    let file = if repo.name == CONFIG_REPO {
+        if org.name == config_files::ROOT_ORG {
+            "config.toml".to_string()
+        } else {
+            "org.toml".to_string()
+        }
+    } else {
+        config_files::repo_file_path(&repo.name)
+    };
+    format!("{}?file={}", base, escape_url(&file))
+}
+
+fn repo_settings_sidebar_html(org: &OrgRecord, repo: &RepoRecord, active: &str) -> String {
+    let base = format!("/r/{}/{}", escape_url(&org.name), escape_url(&repo.name));
+    let settings_class = if active == "settings" { "active" } else { "" };
+    let rules_class = if active == "rules" { "active" } else { "" };
+    let code_class = if active == "code" { "active" } else { "" };
+    let general_label = if repo.name == CONFIG_REPO {
+        if org.name == config_files::ROOT_ORG {
+            "Instance settings"
+        } else {
+            "Organisation settings"
+        }
+    } else {
+        "General"
+    };
+    format!(
+        "<aside class=\"settings-sidebar\">\
+         <nav class=\"settings-nav\" aria-label=\"Repository settings\">\
+         <a class=\"{settings_class}\" href=\"{base}/settings\">{} {general_label}</a>\
+         <a class=\"{rules_class}\" href=\"{base}/settings/rules\">{} Rules <span class=\"counter\">{}</span></a>\
+         <a class=\"{code_class}\" href=\"{code_url}\">{} Edit as code</a>\
+         </nav></aside>",
+        icon("settings"),
+        icon("lock"),
+        repo.rules.len(),
+        icon("edit"),
+        code_url = escape(&repo_settings_code_url(org, repo)),
+    )
+}
+
+fn settings_layout_html(sidebar: &str, main: &str) -> String {
+    format!(
+        "<div class=\"settings-layout\">{sidebar}<section class=\"settings-main\">{main}</section></div>"
+    )
 }
 
 async fn render_config_settings_page(
@@ -3200,52 +3286,39 @@ async fn render_config_settings_page(
             )
         })
         .unwrap_or_default();
+    let binding_profiles = match &values {
+        SettingsFormValues::Org { bindings, .. } => binding_profile_summaries(state, bindings),
+        SettingsFormValues::Root { .. } => BTreeMap::new(),
+    };
     let form_html = match &values {
         SettingsFormValues::Org {
-            description,
-            visibility,
-            default_branch,
-            immutable_releases,
+            org_file,
+            defaults,
             bindings,
             base_commit,
         } => render_org_settings_form(
             org,
-            description,
-            visibility,
-            default_branch,
-            *immutable_releases,
+            org_file,
+            defaults,
             bindings,
+            &binding_profiles,
             base_commit,
             can_edit,
         ),
         SettingsFormValues::Root {
-            site_title,
-            site_subtitle,
-            site_description,
-            allow_mutations,
-            hide_underscore_repos,
-            hide_unauthorized_pages,
+            config,
             base_commit,
-        } => render_root_settings_form(
-            org,
-            site_title,
-            site_subtitle,
-            site_description,
-            *allow_mutations,
-            *hide_underscore_repos,
-            *hide_unauthorized_pages,
-            base_commit,
-            can_edit,
-        ),
+        } => render_root_settings_form(org, config, base_commit, can_edit),
     };
-    let body = format!(
-        "{}<div class=\"config-settings\">{}<h1>{}</h1>{}{}</div>",
-        header,
+    let sidebar = repo_settings_sidebar_html(org, repo, "settings");
+    let main = format!(
+        "<div class=\"config-settings\">{}<h1>{}</h1>{}{}</div>",
         banner,
         escape(heading),
         error_html,
         form_html
     );
+    let body = format!("{}{}", header, settings_layout_html(&sidebar, &main));
     let status = error
         .as_ref()
         .map(|(status, _)| *status)
@@ -3266,170 +3339,589 @@ async fn render_config_settings_page(
     )
 }
 
-fn binding_row_html(row: &BindingRowValues, disabled: &str) -> String {
-    let mut action_options = String::new();
-    for action in Action::ALL {
-        let selected = if row.action == action.as_str() {
-            " selected"
-        } else {
-            ""
+fn binding_action_human_label(action: &str) -> String {
+    Action::from_str(action.trim())
+        .map(|action| action.human_label().to_string())
+        .unwrap_or_else(|_| action.to_string())
+}
+
+fn binding_action_options_html() -> String {
+    Action::ALL
+        .into_iter()
+        .map(|action| {
+            format!(
+                r#"<option value="{value}" data-human-label="{human}" data-ref-scoped="{ref_scoped}">{value}</option>"#,
+                value = action.as_str(),
+                human = escape(action.human_label()),
+                ref_scoped = if action.is_ref_scoped() { "true" } else { "false" },
+            )
+        })
+        .collect()
+}
+
+struct BindingSubjectDisplay {
+    primary: String,
+    secondary: String,
+    avatar_html: String,
+}
+
+fn binding_subject_display(
+    subject: &str,
+    profile: Option<&ProfileSummary>,
+) -> BindingSubjectDisplay {
+    let raw = subject.trim();
+    let profile = match SubjectRef::from_str(raw) {
+        Ok(SubjectRef::User(_)) => profile,
+        _ => None,
+    };
+    let email = profile
+        .and_then(|profile| profile.email.as_deref())
+        .map(str::trim)
+        .filter(|email| !email.is_empty());
+    let display_name = profile
+        .and_then(|profile| profile.display_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let (primary, secondary) = if let Some(email) = email {
+        let secondary = match display_name {
+            Some(name) => format!("{name} · {raw}"),
+            None => raw.to_string(),
         };
-        action_options.push_str(&format!(
-            "<option value=\"{}\"{}>{}</option>",
-            action.as_str(),
-            selected,
-            action.as_str()
+        (email.to_string(), secondary)
+    } else {
+        (raw.to_string(), display_name.unwrap_or("").to_string())
+    };
+    let avatar_html = match profile
+        .and_then(|profile| profile.avatar_key.as_deref())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => format!(
+            r#"<img class="gh-avatar gh-avatar-sm gh-avatar-img" src="/ui/avatar/{}" alt="">"#,
+            escape_url(key)
+        ),
+        None => avatar_name_html(&primary, "gh-avatar-sm"),
+    };
+    BindingSubjectDisplay {
+        primary,
+        secondary,
+        avatar_html,
+    }
+}
+
+fn binding_group_html(
+    index: &str,
+    group: &BindingGroupValues,
+    profiles: &BTreeMap<String, ProfileSummary>,
+    disabled: &str,
+) -> String {
+    let remove_icon = icon("xmark");
+    let subject_raw = group.subject.as_str();
+    let subject_trimmed = subject_raw.trim();
+    let (header, add_label) = if subject_trimmed.is_empty() {
+        let header = format!(
+            r#"<div class="binding-group-header">
+<input class="form-control binding-subject-input" type="text" name="binding_group.{index}.subject" value="{subject}" placeholder="user:alice, group:devs, authenticated…" aria-label="Subject"{disabled}>
+<button type="button" class="btn btn-sm binding-remove" data-remove-group aria-label="Remove subject"{disabled}>{remove_icon}</button>
+</div>"#,
+            index = escape(index),
+            subject = escape(subject_raw),
+            remove_icon = remove_icon,
+        );
+        (header, "subject".to_string())
+    } else {
+        let display = binding_subject_display(subject_raw, profiles.get(subject_trimmed));
+        let secondary = if display.secondary.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<span class="binding-identity-secondary">{}</span>"#,
+                escape(&display.secondary)
+            )
+        };
+        let header = format!(
+            r#"<div class="binding-group-header">
+{avatar}
+<div class="binding-identity">
+<span class="binding-identity-primary">{primary}</span>
+{secondary}</div>
+<input type="hidden" name="binding_group.{index}.subject" value="{subject}">
+<button type="button" class="btn btn-sm binding-remove" data-remove-group aria-label="Remove subject {primary_attr}"{disabled}>{remove_icon}</button>
+</div>"#,
+            avatar = display.avatar_html,
+            primary = escape(&display.primary),
+            primary_attr = escape(&display.primary),
+            secondary = secondary,
+            index = escape(index),
+            subject = escape(subject_raw),
+            disabled = disabled,
+            remove_icon = remove_icon,
+        );
+        (header, display.primary)
+    };
+    let mut pills = String::new();
+    for action in &group.actions {
+        let action_raw = action.action.as_str();
+        let parsed_action = Action::from_str(action_raw.trim()).ok();
+        let ref_scoped = parsed_action.is_some_and(|action| action.is_ref_scoped());
+        let human_label = binding_action_human_label(action_raw);
+        let aria_label = if human_label == action_raw {
+            action_raw.to_string()
+        } else {
+            format!("{action_raw} — {human_label}")
+        };
+        let ref_input = if ref_scoped {
+            format!(
+                r#"<input class="form-control binding-ref-input" type="text" name="binding_group.{index}.ref.{action}" value="{ref_pattern}" placeholder="any ref (optional)" aria-label="Ref pattern for {action}"{disabled}>"#,
+                index = escape(index),
+                action = escape(action_raw),
+                ref_pattern = escape(&action.ref_pattern),
+                disabled = disabled,
+            )
+        } else {
+            String::new()
+        };
+        pills.push_str(&format!(
+            r#"<div class="binding-pill" data-binding-pill data-action="{action}" data-ref-scoped="{ref_scoped}">
+<input type="hidden" name="binding_group.{index}.action.{action}" value="1">
+<span class="binding-pill-label" tabindex="0" data-tooltip="{human_label}" aria-label="{aria_label}">
+<span class="action-technical">{action}</span>
+</span>
+{ref_input}<button type="button" class="binding-pill-remove" data-remove-pill aria-label="Remove {action}"{disabled}>{remove_icon}</button>
+</div>"#,
+            index = escape(index),
+            action = escape(action_raw),
+            ref_scoped = if ref_scoped { "true" } else { "false" },
+            human_label = escape(&human_label),
+            aria_label = escape(&aria_label),
+            ref_input = ref_input,
+            disabled = disabled,
+            remove_icon = remove_icon,
         ));
     }
+    let action_options = binding_action_options_html();
     format!(
-        r#"<div class="binding-row" data-binding-row>
-<input class="form-control" type="text" name="binding_subject" value="{subject}" placeholder="user:alice" aria-label="Binding subject"{disabled}>
-<select class="form-control" name="binding_action" aria-label="Binding action"{disabled}>{action_options}</select>
-<input class="form-control" type="text" name="binding_ref_pattern" value="{ref_pattern}" placeholder="refs/heads/* (optional)" aria-label="Ref pattern"{disabled}>
-<button type="button" class="btn btn-sm binding-remove" data-remove-binding aria-label="Remove binding"{disabled}>{remove_icon}</button>
+        r#"<div class="binding-group" data-binding-group data-binding-index="{index}">
+{header}
+<div class="binding-pills" data-binding-pills>{pills}</div>
+<div class="binding-pill-add">
+<select class="form-control binding-add-action" data-add-action aria-label="Add action for {add_label}"{disabled}>
+<option value="">Add action…</option>{action_options}</select>
+</div>
 </div>"#,
-        subject = escape(&row.subject),
+        index = escape(index),
+        header = header,
+        pills = pills,
+        add_label = escape(&add_label),
         action_options = action_options,
-        ref_pattern = escape(&row.ref_pattern),
         disabled = disabled,
-        remove_icon = icon("xmark"),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_org_settings_form(
     org: &OrgRecord,
-    description: &str,
-    visibility: &str,
-    default_branch: &str,
-    immutable_releases: bool,
-    bindings: &[BindingRowValues],
+    org_file: &config_files::OrgFile,
+    defaults: &config_files::RepoDefaultsFile,
+    bindings: &[BindingGroupValues],
+    profiles: &BTreeMap<String, ProfileSummary>,
     base_commit: &str,
     can_edit: bool,
 ) -> String {
     let disabled = if can_edit { "" } else { " disabled" };
-    let immutable_releases_checked = if immutable_releases { " checked" } else { "" };
-    let mut binding_rows = String::new();
-    for row in bindings {
-        binding_rows.push_str(&binding_row_html(row, disabled));
+    let code_url = format!("/r/{}/_config/settings/code", escape_url(&org.name));
+    let org_fields = org_file.render_fields("", !can_edit, &code_url);
+    let defaults_fields = defaults.render_fields("", !can_edit, &code_url);
+    let mut binding_groups = String::new();
+    for (index, group) in bindings.iter().enumerate() {
+        binding_groups.push_str(&binding_group_html(
+            &index.to_string(),
+            group,
+            profiles,
+            disabled,
+        ));
     }
-    let template_row = binding_row_html(
-        &BindingRowValues {
-            subject: String::new(),
-            action: Action::OrgRead.as_str().to_string(),
-            ref_pattern: String::new(),
-        },
+    let template_group = binding_group_html(
+        "__INDEX__",
+        &BindingGroupValues::default(),
+        &BTreeMap::new(),
         "",
     );
-    let action = format!("/r/{}/{}?view=settings", escape_url(&org.name), CONFIG_REPO);
+    let action = format!("/r/{}/{}/settings", escape_url(&org.name), CONFIG_REPO);
     format!(
         r#"<form class="settings-form" method="post" action="{action}">
 <input type="hidden" name="base_commit" value="{base_commit}">
 <input type="hidden" name="bindings_present" value="1">
-<section class="creation-card settings-card">
-<h2>General</h2>
-<div class="form-field">
-<label class="field-label" for="org-description">Organisation description</label>
-<textarea class="form-control" id="org-description" name="description"{disabled}>{description}</textarea>
-</div>
-</section>
-<section class="creation-card settings-card">
-<h2>Repository defaults</h2>
-<div class="form-field">
-<label class="field-label" for="org-visibility">Default repository visibility</label>
-<select class="form-control" id="org-visibility" name="visibility"{disabled}>{visibility_options}</select>
-{visibility_descriptions}
-</div>
-<div class="form-field">
-<label class="field-label" for="org-default-branch">Default repository branch</label>
-<input class="form-control" id="org-default-branch" name="default_branch" type="text" value="{default_branch}"{disabled}>
-<span class="field-hint">Saved as a full ref under <code>refs/heads/</code>.</span>
-</div>
-<div class="form-field">
-<label class="checkbox-field" for="org-immutable-releases"><input type="hidden" name="immutable_releases" value="false"><input id="org-immutable-releases" type="checkbox" name="immutable_releases" value="true"{immutable_releases_checked}{disabled}><span>Default release immutability</span></label>
-<span class="field-hint">When enabled, published releases and their tags become immutable; drafts remain mutable.</span>
-</div>
-</section>
-<section class="creation-card settings-card">
+{org_fields}
+{defaults_fields}
+<section class="creation-card settings-card" data-binding-section>
 <h2>Organisation RBAC bindings</h2>
-<p class="field-hint">Bindings apply to the whole organisation. Ref patterns are only valid for ref-scoped actions.</p>
-<div class="binding-rows" data-binding-rows>{binding_rows}</div>
-<template data-binding-row-template>{template_row}</template>
-<div class="binding-actions">
-<button type="button" class="btn btn-sm" data-add-binding{disabled}>{add_icon} Add binding</button>
-</div>
+<p class="field-hint">Bindings apply to the whole organisation. Subjects group their actions; ref patterns only narrow ref-scoped actions, and leaving a ref pattern empty allows all refs.</p>
+<div class="binding-groups" data-binding-groups>{binding_groups}</div>
+<template data-new-subject-template>{template_group}</template>
+<div class="binding-actions"><button type="button" class="btn btn-sm" data-add-group{disabled}>{add_icon} Add subject</button></div>
 </section>
 <div class="form-actions"><button type="submit" class="btn btn-primary"{disabled}>Save settings</button></div>
 </form>"#,
         action = escape(&action),
         base_commit = escape(base_commit),
+        org_fields = org_fields,
+        defaults_fields = defaults_fields,
         disabled = disabled,
-        description = escape(description),
-        visibility_options = visibility_options_html(visibility),
-        visibility_descriptions = visibility_descriptions_html(),
-        default_branch = escape(default_branch),
-        immutable_releases_checked = immutable_releases_checked,
-        binding_rows = binding_rows,
-        template_row = template_row,
+        binding_groups = binding_groups,
+        template_group = template_group,
         add_icon = icon("plus"),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_root_settings_form(
     org: &OrgRecord,
-    site_title: &str,
-    site_subtitle: &str,
-    site_description: &str,
-    allow_mutations: bool,
-    hide_underscore_repos: bool,
-    hide_unauthorized_pages: bool,
+    config: &RootConfigFile,
     base_commit: &str,
     can_edit: bool,
 ) -> String {
     let disabled = if can_edit { "" } else { " disabled" };
-    let checked = |value: bool| if value { " checked" } else { "" };
-    let action = format!("/r/{}/{}?view=settings", escape_url(&org.name), CONFIG_REPO);
+    let action = format!("/r/{}/{}/settings", escape_url(&org.name), CONFIG_REPO);
+    let code_url = format!("/r/{}/_config/settings/code", escape_url(&org.name));
+    let fields = config.render_fields("", !can_edit, &code_url);
     format!(
         r#"<form class="settings-form" method="post" action="{action}">
 <input type="hidden" name="base_commit" value="{base_commit}">
-<section class="creation-card settings-card">
-<h2>Site</h2>
-<div class="form-field">
-<label class="field-label" for="root-site-title">Site title</label>
-<input class="form-control" id="root-site-title" name="site_title" type="text" value="{site_title}"{disabled}>
-</div>
-<div class="form-field">
-<label class="field-label" for="root-site-subtitle">Site subtitle</label>
-<input class="form-control" id="root-site-subtitle" name="site_subtitle" type="text" value="{site_subtitle}"{disabled}>
-</div>
-<div class="form-field">
-<label class="field-label" for="root-site-description">Site description</label>
-<textarea class="form-control" id="root-site-description" name="site_description"{disabled}>{site_description}</textarea>
-</div>
-</section>
-<section class="creation-card settings-card">
-<h2>GitOps</h2>
-<label class="checkbox-field"><input type="hidden" name="allow_mutations" value="false"><input type="checkbox" name="allow_mutations" value="true"{allow_mutations_checked}{disabled}><span>Allow configuration changes via API / CLI / web</span></label>
-<span class="field-hint">When disabled, only git pushes to <code>_config</code> can change configuration.</span>
-</section>
-<section class="creation-card settings-card">
-<h2>Display</h2>
-<label class="checkbox-field"><input type="hidden" name="hide_underscore_repos" value="false"><input type="checkbox" name="hide_underscore_repos" value="true"{hide_underscore_checked}{disabled}><span>Hide underscore-prefixed repositories</span></label>
-<label class="checkbox-field"><input type="hidden" name="hide_unauthorized_pages" value="false"><input type="checkbox" name="hide_unauthorized_pages" value="true"{hide_unauthorized_checked}{disabled}><span>Hide unauthorized pages behind 404</span></label>
-</section>
+{fields}
 <div class="form-actions"><button type="submit" class="btn btn-primary"{disabled}>Save settings</button></div>
 </form>"#,
         action = escape(&action),
         base_commit = escape(base_commit),
+        fields = fields,
         disabled = disabled,
-        site_title = escape(site_title),
-        site_subtitle = escape(site_subtitle),
-        site_description = escape(site_description),
-        allow_mutations_checked = checked(allow_mutations),
-        hide_underscore_checked = checked(hide_underscore_repos),
-        hide_unauthorized_checked = checked(hide_unauthorized_pages),
     )
+}
+
+#[derive(Clone)]
+struct RepoFormValues {
+    description: String,
+    visibility: String,
+    default_branch: String,
+    archived: bool,
+    immutable_releases: bool,
+    config_from: Option<String>,
+    bindings: Vec<BindingSpec>,
+    base_commit: String,
+}
+
+async fn ensure_org_config_repo_for_settings(
+    state: &AppState,
+    org: &OrgRecord,
+) -> Result<RepoRecord, String> {
+    if let Some(repo) = state
+        .store
+        .find_repo(&org.name, CONFIG_REPO)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(repo);
+    }
+    state
+        .gitops
+        .ensure_org_config(org, None)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_repo_form_values(
+    state: &AppState,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<RepoFormValues, String> {
+    let config_repo = ensure_org_config_repo_for_settings(state, org).await?;
+    let (head, files) = state
+        .gitops
+        .load_files(&config_repo)
+        .await
+        .map_err(|error| error.to_string())?;
+    let path = config_files::repo_file_path(&repo.name);
+    let repo_file = config_files::parse_repo_file(
+        &path,
+        files
+            .get(&path)
+            .ok_or_else(|| format!("`{path}` is missing from {}/{}", org.name, CONFIG_REPO))?,
+    )?;
+    Ok(RepoFormValues {
+        description: repo_file.repo.description.clone(),
+        visibility: repo.visibility.clone(),
+        default_branch: repo
+            .default_branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&repo.default_branch)
+            .to_string(),
+        archived: repo.archived,
+        immutable_releases: repo.immutable_releases,
+        config_from: repo_file.repo.config_from.clone(),
+        bindings: repo_file
+            .bindings
+            .iter()
+            .map(|binding| BindingSpec {
+                subject: binding.subject.clone(),
+                action: binding.action.clone(),
+                ref_pattern: binding.ref_pattern.clone(),
+            })
+            .collect(),
+        base_commit: head.unwrap_or_default(),
+    })
+}
+
+fn render_repo_settings_form(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    values: &RepoFormValues,
+    can_edit: bool,
+) -> String {
+    let disabled = if can_edit { "" } else { " disabled" };
+    let action = format!(
+        "/r/{}/{}/settings",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    );
+    let code_url = repo_settings_code_url(org, repo);
+    let repo_file = config_files::RepoFile {
+        repo: config_files::RepoSection {
+            description: values.description.clone(),
+            storage_key: None,
+            extends: None,
+            config_from: values.config_from.clone(),
+            visibility: Some(values.visibility.clone()),
+            default_branch: Some(values.default_branch.clone()),
+            archived: Some(values.archived),
+            immutable_releases: Some(values.immutable_releases),
+        },
+        bindings: values.bindings.clone(),
+    };
+    let fields = repo_file.render_fields("", !can_edit, &code_url);
+    format!(
+        r#"<form class="settings-form" method="post" action="{action}">
+<input type="hidden" name="base_commit" value="{base_commit}">
+{fields}
+<section class="creation-card settings-card">
+<h2>Repository bindings</h2>
+<div class="wizard-pending"><strong>Not yet editable in this form — edit as code:</strong> repository bindings. <a href="{code_url}">Edit <code>{repo_file_path}</code></a></div>
+</section>
+<div class="form-actions"><button type="submit" class="btn btn-primary"{disabled}>Save settings</button></div>
+</form>"#,
+        action = escape(&action),
+        base_commit = escape(&values.base_commit),
+        fields = fields,
+        code_url = escape(&code_url),
+        repo_file_path = escape(&config_files::repo_file_path(&repo.name)),
+        disabled = disabled,
+    )
+}
+
+async fn render_repo_settings_page(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    overrides: Option<RepoFormValues>,
+    error: Option<(StatusCode, String)>,
+) -> Response {
+    if let Err(error) =
+        evaluate_access(state, identity, org, Some(repo), Action::ContentsRead, None)
+    {
+        let error = map_access_error(error, identity.anonymous);
+        return render_access_error(state, error, identity);
+    }
+    let values = match overrides {
+        Some(values) => values,
+        None => match load_repo_form_values(state, org, repo).await {
+            Ok(values) => values,
+            Err(message) => return internal_page_response(state, identity, &message),
+        },
+    };
+    let can_edit = repo_settings_editable(state, identity, org, repo).unwrap_or(false);
+    let target = RevisionTarget::Ref(repo.default_branch.clone());
+    let visible_refs = visible_refs_for(state, identity, org, repo)
+        .await
+        .unwrap_or_default();
+    let header = repo_header_html(
+        state,
+        identity,
+        org,
+        repo,
+        &target,
+        &visible_refs,
+        "settings",
+        "",
+    );
+    let sidebar = repo_settings_sidebar_html(org, repo, "settings");
+    let error_html = error
+        .as_ref()
+        .map(|(_, message)| {
+            format!(
+                "<div class=\"form-error\" role=\"alert\">{}</div>",
+                escape(message)
+            )
+        })
+        .unwrap_or_default();
+    let main = if let Some(source) = values.config_from.as_deref() {
+        let source_url = format!(
+            "/r/{}/{}/settings",
+            escape_url(&org.name),
+            escape_url(source)
+        );
+        format!(
+            "<div class=\"config-settings\"><h1>Repository settings</h1>\
+             <div class=\"flash settings-banner\" role=\"status\">Settings for this repository are inherited from <code>config_from</code> source <a href=\"{}\">{}/{}</a>. Edit them on the source repository instead. <a href=\"{}\">Edit <code>{}</code> as code</a>.</div>{}</div>",
+            escape(&source_url),
+            escape(&org.name),
+            escape(source),
+            escape(&repo_settings_code_url(org, repo)),
+            escape(&config_files::repo_file_path(&repo.name)),
+            error_html
+        )
+    } else {
+        let banner = if can_edit {
+            String::new()
+        } else {
+            "<div class=\"flash settings-banner\" role=\"status\">Read-only: you need <code>repo:manage</code> on this repository or <code>org:manage</code> to change settings.</div>".to_string()
+        };
+        format!(
+            "<div class=\"config-settings\">{}<h1>Repository settings</h1>{}{}</div>",
+            banner,
+            error_html,
+            render_repo_settings_form(org, repo, &values, can_edit)
+        )
+    };
+    let body = format!("{}{}", header, settings_layout_html(&sidebar, &main));
+    html_response(
+        error
+            .as_ref()
+            .map(|(status, _)| *status)
+            .unwrap_or(StatusCode::OK),
+        &document_page(
+            state,
+            &format!("{}/{} — Settings", org.name, repo.name),
+            identity,
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: Some("Settings"),
+            }),
+            &body,
+        ),
+    )
+}
+
+pub async fn repo_settings_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    if repo_name == CONFIG_REPO {
+        let (org, repo) =
+            match resolve_config_repo_page(&state, &identity, &org_name, &repo_name).await {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+        return render_config_settings_page(&state, &identity, &org, &repo, None, None).await;
+    }
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    render_repo_settings_page(&state, &identity, &org, &repo, None, None).await
+}
+
+#[derive(Default)]
+struct NewBindingGroupBuilder {
+    subject: Option<String>,
+    actions: Vec<String>,
+    ref_patterns: BTreeMap<String, String>,
+}
+
+fn parse_new_binding_groups(pairs: &[(String, String)]) -> Vec<BindingGroupValues> {
+    let mut builders: BTreeMap<usize, NewBindingGroupBuilder> = BTreeMap::new();
+    for (key, value) in pairs {
+        let Some(rest) = key.strip_prefix("binding_group.") else {
+            continue;
+        };
+        let Some((index_text, field)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(index) = index_text.parse::<usize>() else {
+            continue;
+        };
+        if field == "subject" {
+            builders.entry(index).or_default().subject = Some(value.clone());
+        } else if let Some(action) = field.strip_prefix("action.") {
+            let builder = builders.entry(index).or_default();
+            if !builder.actions.iter().any(|existing| existing == action) {
+                builder.actions.push(action.to_string());
+            }
+        } else if let Some(action) = field.strip_prefix("ref.") {
+            builders
+                .entry(index)
+                .or_default()
+                .ref_patterns
+                .insert(action.to_string(), value.clone());
+        }
+    }
+    builders
+        .into_values()
+        .map(|builder| {
+            let NewBindingGroupBuilder {
+                subject,
+                actions,
+                ref_patterns,
+            } = builder;
+            let actions = actions
+                .into_iter()
+                .map(|action| {
+                    let ref_pattern = ref_patterns.get(&action).cloned().unwrap_or_default();
+                    BindingActionValues {
+                        action,
+                        ref_pattern,
+                    }
+                })
+                .collect();
+            BindingGroupValues {
+                subject: subject.unwrap_or_default(),
+                actions,
+            }
+        })
+        .collect()
+}
+
+fn parse_legacy_binding_groups(pairs: &[(String, String)]) -> Vec<BindingGroupValues> {
+    let subjects = form_values_alias(pairs, &["binding_subject", "subject"]);
+    let actions = form_values_alias(pairs, &["binding_action", "action"]);
+    let patterns = form_values_alias(pairs, &["binding_ref_pattern", "ref_pattern"]);
+    let count = subjects.len().max(actions.len()).max(patterns.len());
+    let mut groups = Vec::new();
+    for index in 0..count {
+        let subject = subjects.get(index).cloned().unwrap_or_default();
+        let action = actions.get(index).cloned().unwrap_or_default();
+        let ref_pattern = patterns.get(index).cloned().unwrap_or_default();
+        if subject.trim().is_empty() && ref_pattern.trim().is_empty() {
+            continue;
+        }
+        push_binding_action(&mut groups, subject.trim().to_string(), action, ref_pattern);
+    }
+    groups
 }
 
 pub async fn repo_settings_post(
@@ -3459,6 +3951,169 @@ pub async fn repo_settings_post(
             "Sign in with OIDC to change configuration settings.",
         );
     }
+    if repo_name != CONFIG_REPO {
+        let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+            return not_found_response(&state, &identity);
+        };
+        let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+            return not_found_response(&state, &identity);
+        };
+        if let Err(error) = require_repo_settings_manage(&state, &identity, &org, &repo) {
+            return access_denied_page(&state, &identity, error.status, &error.message);
+        }
+        if let Err(error) = require_mutations_enabled(&state, &headers) {
+            return access_denied_page(&state, &identity, error.status, &error.message);
+        }
+        let pairs = parse_form_pairs(&body);
+        let base_commit = form_value_alias(&pairs, &["base_commit", "base"]).unwrap_or_default();
+        let base = if base_commit.trim().is_empty() {
+            None
+        } else {
+            Some(base_commit.as_str())
+        };
+        let mut values = match load_repo_form_values(&state, &org, &repo).await {
+            Ok(values) => values,
+            Err(message) => return internal_page_response(&state, &identity, &message),
+        };
+        if values.config_from.is_some() {
+            return render_repo_settings_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                Some(values),
+                Some((
+                    StatusCode::BAD_REQUEST,
+                    "inherited configuration cannot be edited on this repository".to_string(),
+                )),
+            )
+            .await;
+        }
+        let repo_pairs = form_pairs_with_aliases(
+            &pairs,
+            &[
+                ("description", "repo.description"),
+                ("repo_description", "repo.description"),
+                ("visibility", "repo.visibility"),
+                ("repo_visibility", "repo.visibility"),
+                ("default_visibility", "repo.visibility"),
+                ("default_repo_visibility", "repo.visibility"),
+                ("default_branch", "repo.default_branch"),
+                ("repo_default_branch", "repo.default_branch"),
+                ("default_repo_branch", "repo.default_branch"),
+                ("archived", "repo.archived"),
+                ("repo_archived", "repo.archived"),
+                ("immutable_releases", "repo.immutable_releases"),
+                ("repo_immutable_releases", "repo.immutable_releases"),
+            ],
+        );
+        let config_repo = match ensure_org_config_repo_for_settings(&state, &org).await {
+            Ok(repo) => repo,
+            Err(message) => return internal_page_response(&state, &identity, &message),
+        };
+        let (_, config_files_map) = match state.gitops.load_files(&config_repo).await {
+            Ok(value) => value,
+            Err(error) => return internal_page_response(&state, &identity, &error.to_string()),
+        };
+        let path = config_files::repo_file_path(&repo.name);
+        let mut repo_file = match config_files_map
+            .get(&path)
+            .ok_or_else(|| format!("{path} is missing"))
+            .and_then(|text| config_files::parse_repo_file(&path, text))
+        {
+            Ok(value) => value,
+            Err(message) => return internal_page_response(&state, &identity, &message),
+        };
+        if let Err(message) = repo_file.apply_fields(&repo_pairs, "") {
+            values.base_commit = base_commit.clone();
+            return render_repo_settings_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                Some(values),
+                Some((StatusCode::BAD_REQUEST, message)),
+            )
+            .await;
+        }
+        if let Some(branch) = repo_file.repo.default_branch.as_deref() {
+            match config_files::normalize_branch(branch) {
+                Ok(normalized) => repo_file.repo.default_branch = Some(normalized),
+                Err(message) => {
+                    values.base_commit = base_commit.clone();
+                    return render_repo_settings_page(
+                        &state,
+                        &identity,
+                        &org,
+                        &repo,
+                        Some(values),
+                        Some((StatusCode::BAD_REQUEST, message)),
+                    )
+                    .await;
+                }
+            }
+        }
+        values.description = repo_file.repo.description.clone();
+        values.visibility = repo_file
+            .repo
+            .visibility
+            .clone()
+            .unwrap_or(values.visibility);
+        let next_default_branch = repo_file
+            .repo
+            .default_branch
+            .as_deref()
+            .map(|branch| {
+                branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch)
+                    .to_string()
+            })
+            .unwrap_or_else(|| values.default_branch.clone());
+        values.default_branch = next_default_branch;
+        values.archived = repo_file.repo.archived.unwrap_or(values.archived);
+        values.immutable_releases = repo_file
+            .repo
+            .immutable_releases
+            .unwrap_or(values.immutable_releases);
+        values.bindings = repo_file.bindings.clone();
+        values.base_commit = base_commit.clone();
+        let location = format!(
+            "/r/{}/{}/settings",
+            escape_url(&org.name),
+            escape_url(&repo.name)
+        );
+        return match state
+            .gitops
+            .update_repo_settings_document(
+                &org,
+                &config_repo,
+                &repo.name,
+                base,
+                &repo_file,
+                &identity.commit_identity(),
+            )
+            .await
+        {
+            Ok(_) => redirect_response(&location, None),
+            Err(GitOpsError::Conflict(message)) if message == "no changes to commit" => {
+                redirect_response(&location, None)
+            }
+            Err(error) => {
+                let error = crate::server::ApiError::from(error);
+                let status = error.status;
+                render_repo_settings_page(
+                    &state,
+                    &identity,
+                    &org,
+                    &repo,
+                    Some(values),
+                    Some((status, error.message)),
+                )
+                .await
+            }
+        };
+    }
     let (org, repo) = match resolve_config_repo_page(&state, &identity, &org_name, &repo_name).await
     {
         Ok(value) => value,
@@ -3478,58 +4133,61 @@ pub async fn repo_settings_post(
         Some(base_commit.as_str())
     };
     let location = format!(
-        "/r/{}/{}?view=settings",
+        "/r/{}/{}/settings",
         escape_url(&org.name),
         escape_url(&repo.name)
     );
 
+    let root_pairs = form_pairs_with_aliases(
+        &pairs,
+        &[
+            ("site_title", "site.title"),
+            ("title", "site.title"),
+            ("site_subtitle", "site.subtitle"),
+            ("subtitle", "site.subtitle"),
+            ("site_description", "site.description"),
+            ("description", "site.description"),
+            ("allow_mutations", "gitops.allow_mutations"),
+            ("gitops_allow_mutations", "gitops.allow_mutations"),
+            ("hide_underscore_repos", "display.hide_underscore_repos"),
+            (
+                "display_hide_underscore_repos",
+                "display.hide_underscore_repos",
+            ),
+            ("hide_unauthorized_pages", "display.hide_unauthorized_pages"),
+            (
+                "display_hide_unauthorized_pages",
+                "display.hide_unauthorized_pages",
+            ),
+        ],
+    );
     if org.name == config_files::ROOT_ORG {
-        let values = SettingsFormValues::Root {
-            site_title: form_value_alias(&pairs, &["site_title", "title"]).unwrap_or_default(),
-            site_subtitle: form_value_alias(&pairs, &["site_subtitle", "subtitle"])
-                .unwrap_or_default(),
-            site_description: form_value_alias(&pairs, &["site_description", "description"])
-                .unwrap_or_default(),
-            allow_mutations: form_bool_alias(
-                &pairs,
-                &["allow_mutations", "gitops_allow_mutations"],
-            ),
-            hide_underscore_repos: form_bool_alias(
-                &pairs,
-                &["hide_underscore_repos", "display_hide_underscore_repos"],
-            ),
-            hide_unauthorized_pages: form_bool_alias(
-                &pairs,
-                &["hide_unauthorized_pages", "display_hide_unauthorized_pages"],
-            ),
-            base_commit: base_commit.clone(),
+        let (_, files) = match state.gitops.load_files(&repo).await {
+            Ok(value) => value,
+            Err(error) => return internal_page_response(&state, &identity, &error.to_string()),
         };
-        let config = match &values {
-            SettingsFormValues::Root {
-                site_title,
-                site_subtitle,
-                site_description,
-                allow_mutations,
-                hide_underscore_repos,
-                hide_unauthorized_pages,
-                ..
-            } => RootConfigFile {
-                schema_version: 0,
-                gitops: config_files::GitopsSettings {
-                    allow_mutations: *allow_mutations,
-                },
-                display: config_files::DisplaySettings {
-                    hide_underscore_repos: *hide_underscore_repos,
-                    hide_unauthorized_pages: *hide_unauthorized_pages,
-                    repo_sidebar: config_files::default_repo_sidebar(),
-                },
-                site: config_files::SiteSettings {
-                    title: site_title.clone(),
-                    subtitle: site_subtitle.clone(),
-                    description: site_description.clone(),
-                },
-            },
-            SettingsFormValues::Org { .. } => unreachable!(),
+        let mut config = match config_files::validate_root_files(&files) {
+            Ok(bundle) => bundle.config,
+            Err(message) => return internal_page_response(&state, &identity, &message),
+        };
+        if let Err(message) = config.apply_fields(&root_pairs, "") {
+            let values = SettingsFormValues::Root {
+                config,
+                base_commit: base_commit.clone(),
+            };
+            return render_config_settings_page(
+                &state,
+                &identity,
+                &org,
+                &repo,
+                Some(values),
+                Some((StatusCode::BAD_REQUEST, message)),
+            )
+            .await;
+        }
+        let values = SettingsFormValues::Root {
+            config: config.clone(),
+            base_commit: base_commit.clone(),
         };
         return match state
             .gitops
@@ -3556,105 +4214,80 @@ pub async fn repo_settings_post(
         };
     }
 
-    let bindings_subjects = form_values_alias(&pairs, &["binding_subject", "subject"]);
-    let bindings_actions = form_values_alias(&pairs, &["binding_action", "action"]);
-    let bindings_patterns = form_values_alias(&pairs, &["binding_ref_pattern", "ref_pattern"]);
-    let binding_count = bindings_subjects
-        .len()
-        .max(bindings_actions.len())
-        .max(bindings_patterns.len());
-    let mut binding_rows = Vec::with_capacity(binding_count);
-    for index in 0..binding_count {
-        binding_rows.push(BindingRowValues {
-            subject: bindings_subjects.get(index).cloned().unwrap_or_default(),
-            action: bindings_actions.get(index).cloned().unwrap_or_default(),
-            ref_pattern: bindings_patterns.get(index).cloned().unwrap_or_default(),
-        });
-    }
-    if binding_rows.is_empty() && form_value(&pairs, "bindings_present").is_none() {
-        match state.gitops.load_files(&repo).await {
-            Ok((_, files)) => {
-                if let Some(text) = files.get(ORG_FILE)
-                    && let Ok(current) = config_files::parse_org_file(text)
-                {
-                    binding_rows = current
-                        .bindings
-                        .into_iter()
-                        .map(|binding| BindingRowValues {
-                            subject: binding.subject,
-                            action: binding.action,
-                            ref_pattern: binding.ref_pattern.unwrap_or_default(),
-                        })
-                        .collect();
-                }
-            }
-            Err(error) => {
-                return internal_page_response(&state, &identity, &error.to_string());
-            }
-        }
-    }
-    let values = SettingsFormValues::Org {
-        description: form_value_alias(&pairs, &["description", "org_description"])
-            .unwrap_or_default(),
-        visibility: form_value_alias(
-            &pairs,
-            &[
-                "visibility",
-                "repo_visibility",
-                "default_visibility",
-                "default_repo_visibility",
-            ],
+    let org_pairs = form_pairs_with_aliases(
+        &pairs,
+        &[
+            ("description", "org.description"),
+            ("org_description", "org.description"),
+            ("visibility", "repo.visibility"),
+            ("repo_visibility", "repo.visibility"),
+            ("default_visibility", "repo.visibility"),
+            ("default_repo_visibility", "repo.visibility"),
+            ("default_branch", "repo.default_branch"),
+            ("repo_default_branch", "repo.default_branch"),
+            ("default_repo_branch", "repo.default_branch"),
+            ("immutable_releases", "repo.immutable_releases"),
+            ("repo_immutable_releases", "repo.immutable_releases"),
+            ("archived", "repo.archived"),
+            ("repo_archived", "repo.archived"),
+        ],
+    );
+    let (_, files) = match state.gitops.load_files(&repo).await {
+        Ok(value) => value,
+        Err(error) => return internal_page_response(&state, &identity, &error.to_string()),
+    };
+    let mut org_file = match files
+        .get(ORG_FILE)
+        .ok_or_else(|| format!("{ORG_FILE} is required"))
+        .and_then(|text| config_files::parse_org_file(text))
+    {
+        Ok(value) => value,
+        Err(message) => return internal_page_response(&state, &identity, &message),
+    };
+    let mut defaults = match files
+        .get(DEFAULTS_FILE)
+        .ok_or_else(|| format!("{DEFAULTS_FILE} is required"))
+        .and_then(|text| config_files::parse_repo_defaults(text))
+    {
+        Ok(value) => value,
+        Err(message) => return internal_page_response(&state, &identity, &message),
+    };
+    let has_new_binding_fields = pairs
+        .iter()
+        .any(|(key, _)| key.starts_with("binding_group."));
+    let has_legacy_binding_fields = pairs.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "binding_subject"
+                | "subject"
+                | "binding_action"
+                | "action"
+                | "binding_ref_pattern"
+                | "ref_pattern"
         )
-        .unwrap_or_else(|| "internal".to_string()),
-        default_branch: form_value_alias(
-            &pairs,
-            &[
-                "default_branch",
-                "repo_default_branch",
-                "default_repo_branch",
-            ],
-        )
-        .unwrap_or_default(),
-        immutable_releases: form_bool_alias(
-            &pairs,
-            &["immutable_releases", "repo_immutable_releases"],
-        ),
-        bindings: binding_rows,
+    });
+    let binding_groups = if has_new_binding_fields {
+        parse_new_binding_groups(&pairs)
+    } else if has_legacy_binding_fields {
+        parse_legacy_binding_groups(&pairs)
+    } else if form_value(&pairs, "bindings_present").is_none() {
+        group_binding_rows(org_file.bindings.iter().map(|binding| {
+            (
+                binding.subject.clone(),
+                binding.action.clone(),
+                binding.ref_pattern.clone().unwrap_or_default(),
+            )
+        }))
+    } else {
+        Vec::new()
+    };
+    let mut values = SettingsFormValues::Org {
+        org_file: org_file.clone(),
+        defaults: defaults.clone(),
+        bindings: binding_groups.clone(),
         base_commit: base_commit.clone(),
     };
-    let (description, visibility_value, default_branch, immutable_releases, binding_rows) =
-        match &values {
-            SettingsFormValues::Org {
-                description,
-                visibility,
-                default_branch,
-                immutable_releases,
-                bindings,
-                ..
-            } => (
-                description.clone(),
-                visibility.clone(),
-                default_branch.clone(),
-                *immutable_releases,
-                bindings.clone(),
-            ),
-            SettingsFormValues::Root { .. } => unreachable!(),
-        };
-    let visibility = match visibility_value.parse::<VisibilityPreset>() {
-        Ok(visibility) => visibility,
-        Err(error) => {
-            return render_config_settings_page(
-                &state,
-                &identity,
-                &org,
-                &repo,
-                Some(values),
-                Some((StatusCode::BAD_REQUEST, error)),
-            )
-            .await;
-        }
-    };
-    if let Err(message) = config_files::normalize_branch(&default_branch) {
+    if let Err(message) = org_file.apply_fields(&org_pairs, "") {
         return render_config_settings_page(
             &state,
             &identity,
@@ -3665,47 +4298,115 @@ pub async fn repo_settings_post(
         )
         .await;
     }
+    if let Err(message) = defaults.apply_fields(&org_pairs, "") {
+        return render_config_settings_page(
+            &state,
+            &identity,
+            &org,
+            &repo,
+            Some(values),
+            Some((StatusCode::BAD_REQUEST, message)),
+        )
+        .await;
+    }
+    if let Some(branch) = defaults.repo.default_branch.as_deref() {
+        match config_files::normalize_branch(branch) {
+            Ok(normalized) => defaults.repo.default_branch = Some(normalized),
+            Err(message) => {
+                values = SettingsFormValues::Org {
+                    org_file: org_file.clone(),
+                    defaults: defaults.clone(),
+                    bindings: binding_groups.clone(),
+                    base_commit: base_commit.clone(),
+                };
+                return render_config_settings_page(
+                    &state,
+                    &identity,
+                    &org,
+                    &repo,
+                    Some(values),
+                    Some((StatusCode::BAD_REQUEST, message)),
+                )
+                .await;
+            }
+        }
+    }
+    values = SettingsFormValues::Org {
+        org_file: org_file.clone(),
+        defaults: defaults.clone(),
+        bindings: binding_groups.clone(),
+        base_commit: base_commit.clone(),
+    };
     let mut specs = Vec::new();
-    for row in &binding_rows {
-        let subject = row.subject.trim();
-        let action = row.action.trim();
-        let ref_pattern = row.ref_pattern.trim();
-        if subject.is_empty() && ref_pattern.is_empty() {
+    for group in &binding_groups {
+        let subject = group.subject.trim();
+        let actions: Vec<&BindingActionValues> = group
+            .actions
+            .iter()
+            .filter(|entry| !entry.action.trim().is_empty())
+            .collect();
+        if subject.is_empty() && actions.is_empty() {
             continue;
         }
-        let spec = BindingSpec {
-            subject: subject.to_string(),
-            action: action.to_string(),
-            ref_pattern: if ref_pattern.is_empty() {
-                None
-            } else {
-                Some(ref_pattern.to_string())
-            },
-        };
-        if let Err(message) = spec.validate() {
+        if !subject.is_empty() && actions.is_empty() {
             return render_config_settings_page(
                 &state,
                 &identity,
                 &org,
                 &repo,
                 Some(values),
-                Some((StatusCode::BAD_REQUEST, message)),
+                Some((
+                    StatusCode::BAD_REQUEST,
+                    format!("subject `{subject}` needs at least one action"),
+                )),
             )
             .await;
         }
-        specs.push(spec);
+        for entry in actions {
+            let action = entry.action.trim();
+            let parsed_action = Action::from_str(action).ok();
+            let ref_pattern = entry.ref_pattern.trim();
+            let ref_pattern = if parsed_action.is_some_and(|action| action.is_ref_scoped())
+                && !ref_pattern.is_empty()
+            {
+                Some(ref_pattern.to_string())
+            } else {
+                None
+            };
+            let spec = BindingSpec {
+                subject: subject.to_string(),
+                action: action.to_string(),
+                ref_pattern,
+            };
+            if let Err(message) = spec.validate() {
+                return render_config_settings_page(
+                    &state,
+                    &identity,
+                    &org,
+                    &repo,
+                    Some(values),
+                    Some((StatusCode::BAD_REQUEST, message)),
+                )
+                .await;
+            }
+            specs.push(spec);
+        }
     }
+    org_file.bindings = specs;
+    let values = SettingsFormValues::Org {
+        org_file: org_file.clone(),
+        defaults: defaults.clone(),
+        bindings: binding_groups,
+        base_commit: base_commit.clone(),
+    };
     match state
         .gitops
-        .update_org_settings(
+        .update_org_settings_documents(
             &org,
             &repo,
             base,
-            &description,
-            visibility,
-            &default_branch,
-            immutable_releases,
-            &specs,
+            &org_file,
+            &defaults,
             &identity.commit_identity(),
         )
         .await
@@ -3949,7 +4650,7 @@ pub async fn rules_page_post(
         }
     };
     let location = format!(
-        "/r/{}/{}/rules",
+        "/r/{}/{}/settings/rules",
         escape_url(&org.name),
         escape_url(&repo.name)
     );
@@ -4032,12 +4733,16 @@ async fn render_rules_page(
     let inherited_from = doc.config_from.as_deref();
     let can_manage = doc.can_manage && inherited_from.is_none();
     let action = format!(
-        "/r/{}/{}/rules",
+        "/r/{}/{}/settings/rules",
         escape_url(&org.name),
         escape_url(&repo.name)
     );
     let (banner, description) = if let Some(source) = inherited_from {
-        let source_url = format!("/r/{}/{}/rules", escape_url(&org.name), escape_url(source));
+        let source_url = format!(
+            "/r/{}/{}/settings/rules",
+            escape_url(&org.name),
+            escape_url(source)
+        );
         let source_label = format!("{}/{}", org.name, source);
         (
             format!(
@@ -4123,13 +4828,15 @@ async fn render_rules_page(
     } else {
         String::new()
     };
-    let body = format!(
-        "{}<div class=\"config-settings rules-page\">\
+    let sidebar = repo_settings_sidebar_html(org, repo, "rules");
+    let main = format!(
+        "<div class=\"config-settings rules-page\">\
          {}<h1>Rules</h1>\
          <p class=\"field-hint\">{}</p>\
          {}{}{}</div>",
-        header, banner, description, error_html, list_html, create_html
+        banner, description, error_html, list_html, create_html
     );
+    let body = format!("{}{}", header, settings_layout_html(&sidebar, &main));
     let status = error
         .as_ref()
         .map(|(status, _)| *status)
@@ -5221,12 +5928,6 @@ fn repo_header_html(
     let branches_url = branches_page_url(org, repo);
     let tags_url = tags_page_url(org, repo);
     let releases_url = releases_page_url(org, repo);
-    let rules_url = format!(
-        "/r/{}/{}/rules",
-        escape_url(&org.name),
-        escape_url(&repo.name)
-    );
-    let rules_count = repo.rules.len();
     let release_count = visible_release_count(state, identity, org, repo);
     let clone_url = format!(
         "{}/{}/{}.git",
@@ -5256,7 +5957,11 @@ fn repo_header_html(
     let releases_active = if active == "releases" { " active" } else { "" };
     let branches_active = if active == "branches" { " active" } else { "" };
     let tags_active = if active == "tags" { " active" } else { "" };
-    let rules_active = if active == "rules" { " active" } else { "" };
+    let settings_active = if matches!(active, "settings" | "rules" | "code" | "edit") {
+        " active"
+    } else {
+        ""
+    };
     let mut ref_links = String::new();
     for reference in visible_refs.iter().take(30) {
         let url = if active == "commits" {
@@ -5278,8 +5983,7 @@ fn repo_header_html(
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Rules <span class=\"counter\">{}</span></a>",
+         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
         code_active,
         escape(&root_url),
         icon("code"),
@@ -5299,36 +6003,18 @@ fn repo_header_html(
         escape(&tags_url),
         icon("tag"),
         tag_label,
-        tag_count,
-        rules_active,
-        escape(&rules_url),
-        icon("lock"),
-        rules_count
+        tag_count
     );
-    if repo.name == CONFIG_REPO {
-        let edit_active = if active == "edit" { " active" } else { "" };
-        let edit_url = format!(
-            "/r/{}/{}?view=edit",
-            escape_url(&org.name),
-            escape_url(&repo.name)
-        );
-        let settings_active = if active == "settings" { " active" } else { "" };
-        let settings_url = format!(
-            "/r/{}/{}?view=settings",
-            escape_url(&org.name),
-            escape_url(&repo.name)
-        );
-        tabs.push_str(&format!(
-            "<a class=\"repo-tab{}\" href=\"{}\">{} Edit</a>\
-             <a class=\"repo-tab{}\" href=\"{}\">{} Settings</a>",
-            edit_active,
-            escape(&edit_url),
-            icon("edit"),
-            settings_active,
-            escape(&settings_url),
-            icon("settings")
-        ));
-    }
+    let settings_url = format!(
+        "/r/{}/{}/settings",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    );
+    tabs.push_str(&format!(
+        "<a class=\"repo-tab{settings_active}\" href=\"{}\">{} Settings</a>",
+        escape(&settings_url),
+        icon("settings")
+    ));
     tabs.push_str("</nav>");
     format!(
         "<header class=\"repo-header\">\
@@ -5905,9 +6591,6 @@ fn repo_path_url(
         url.push_str("&path=");
         url.push_str(&escape_url(path));
     }
-    if repo.name == CONFIG_REPO {
-        url.push_str("&view=repo");
-    }
     url
 }
 
@@ -6164,7 +6847,8 @@ fn document_page(
         )
     } else {
         format!(
-            "<a class=\"gh-account\" href=\"/settings\">{}<span>{}</span></a>\
+            "<span class=\"gh-account\">{}<span>{}</span></span>\
+             <a class=\"btn btn-sm\" href=\"/settings\">Settings</a>\
              <a class=\"btn btn-sm\" href=\"/logout\">Sign out</a>",
             identity_avatar_html(identity, "gh-avatar-sm"),
             escape(&identity_display(identity))
@@ -6449,14 +7133,5 @@ mod tests {
         assert_eq!(format_language_percentage(0.04), "<0.1%");
         assert_eq!(format_language_percentage(0.0), "0.0%");
         assert_eq!(format_language_percentage(99.44), "99.4%");
-    }
-
-    #[test]
-    fn config_repo_view_defaults_to_edit_only_when_writable() {
-        assert!(!show_config_editor(None, false));
-        assert!(show_config_editor(None, true));
-        assert!(!show_config_editor(Some("repo"), true));
-        assert!(show_config_editor(Some("edit"), false));
-        assert!(show_config_editor(Some("config"), false));
     }
 }

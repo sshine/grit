@@ -936,13 +936,15 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     let repo_page = get(&harness.router, "/r/acme/widget", None).await?;
     assert_eq!(repo_page.status, StatusCode::OK);
     let repo_html = repo_page.text();
-    assert!(repo_html.contains("href=\"/r/acme/widget/rules\""));
-    assert!(repo_html.contains("Rules <span class=\"counter\">1</span>"));
+    assert!(repo_html.contains("href=\"/r/acme/widget/settings\""));
+    assert!(!repo_html.contains("href=\"/r/acme/widget/settings/rules\""));
 
-    let read_only = get(&harness.router, "/r/acme/widget/rules", None).await?;
+    let read_only = get(&harness.router, "/r/acme/widget/settings/rules", None).await?;
     assert_eq!(read_only.status, StatusCode::OK, "{}", read_only.text());
     let read_only_html = read_only.text();
-    assert!(read_only_html.contains("class=\"repo-tab active\" href=\"/r/acme/widget/rules\""));
+    assert!(read_only_html.contains("href=\"/r/acme/widget/settings/rules\""));
+    assert!(read_only_html.contains("class=\"active\" href=\"/r/acme/widget/settings/rules\""));
+    assert!(read_only_html.contains("Rules <span class=\"counter\">1</span>"));
     assert!(read_only_html.contains("Read-only"));
     assert!(read_only_html.contains("protect-main"));
     assert!(read_only_html.contains(">Active</span>"));
@@ -966,10 +968,15 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     assert!(!read_only_html.contains("name=\"operation\""));
     assert!(!read_only_html.contains("name=\"base_commit\""));
 
-    let manager = get(&harness.router, "/r/acme/widget/rules", Some("bob-rule")).await?;
+    let manager = get(
+        &harness.router,
+        "/r/acme/widget/settings/rules",
+        Some("bob-rule"),
+    )
+    .await?;
     assert_eq!(manager.status, StatusCode::OK, "{}", manager.text());
     let manager_html = manager.text();
-    assert!(manager_html.contains("action=\"/r/acme/widget/rules\""));
+    assert!(manager_html.contains("action=\"/r/acme/widget/settings/rules\""));
     assert!(manager_html.contains(&format!("name=\"base_commit\" value=\"{base}\"")));
     assert!(manager_html.contains("name=\"operation\" value=\"create\""));
     assert!(manager_html.contains("name=\"operation\" value=\"update\""));
@@ -1006,13 +1013,16 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     ]);
     let created = post_form(
         &harness.router,
-        "/r/acme/widget/rules",
+        "/r/acme/widget/settings/rules",
         Some("bob-rule"),
         &create_body,
     )
     .await?;
     assert_eq!(created.status, StatusCode::FOUND, "{}", created.text());
-    assert_eq!(created.header("location"), Some("/r/acme/widget/rules"));
+    assert_eq!(
+        created.header("location"),
+        Some("/r/acme/widget/settings/rules")
+    );
     let after_create = get(&harness.router, api_uri, None).await?.json()?;
     assert_eq!(after_create["rules"].as_array().map(Vec::len), Some(2));
     let new_rule = after_create["rules"]
@@ -1052,7 +1062,7 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     ]);
     let edited = post_form(
         &harness.router,
-        "/r/acme/widget/rules",
+        "/r/acme/widget/settings/rules",
         Some("alice-owner"),
         &edit_body,
     )
@@ -1076,7 +1086,7 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     ]);
     let deleted = post_form(
         &harness.router,
-        "/r/acme/widget/rules",
+        "/r/acme/widget/settings/rules",
         Some("bob-rule"),
         &delete_body,
     )
@@ -1097,7 +1107,7 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     ]);
     let deleted_last = post_form(
         &harness.router,
-        "/r/acme/widget/rules",
+        "/r/acme/widget/settings/rules",
         Some("alice-owner"),
         &delete_last,
     )
@@ -1107,7 +1117,7 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     assert_eq!(after_last["rules"], json!([]));
     let files = harness.backend.latest_files(&config_repo.storage_key);
     assert!(!files.contains_key(&rule_file_path("widget")));
-    let empty_page = get(&harness.router, "/r/acme/widget/rules", None).await?;
+    let empty_page = get(&harness.router, "/r/acme/widget/settings/rules", None).await?;
     assert!(empty_page.text().contains("No rules are configured"));
     Ok(())
 }
@@ -1116,7 +1126,7 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
 async fn rules_html_validation_errors_permissions_cas_and_mutation_gate() -> Result<()> {
     let RulesFixture { harness, .. } = rules_fixture().await?;
     let api_uri = "/api/v1/orgs/acme/repos/widget/rules";
-    let page_uri = "/r/acme/widget/rules";
+    let page_uri = "/r/acme/widget/settings/rules";
     let config_repo = harness
         .store
         .find_repo("acme", CONFIG_REPO)?

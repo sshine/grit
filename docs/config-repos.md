@@ -337,41 +337,58 @@ management rights.
   replaces the header name for commit attribution. If Loki is unreachable or no
   event appears before the wait expires, the commit falls back to `helm`.
 
-## Web editor and settings wizard
+## Settings, web editor, and settings wizard
 
-`_config` repositories use the same repository header and tabs as regular
-repositories, with extra **Edit** and **Settings** tabs after the regular
-repository tabs (Code, Commits, Releases, Branches, Tags and Rules). Callers
-who may modify configuration land in the Leptos client-side editor at
-`/r/{org}/_config`; callers without edit rights land in the regular repository
-view instead. `?view=repo` explicitly opens the regular repository view and
-`?view=edit` opens the editor (read-only when the caller cannot modify it).
-`/r/{org}/_config/config` continues to open the editor directly.
+Every repository has a **Settings** tab at
+`/r/{org}/{repo}/settings` with a left-hand settings sidebar.
 
-The editor loads the files and `can_edit`/`editable` flags from
-`GET /api/v1/orgs/{org}/repos/{repo}/config` and saves through
-`PUT /api/v1/orgs/{org}/repos/{repo}/config` with `base_commit` compare-and-swap.
-It is editable when the caller may write the selected file, greyed out when
-read-only, and denied by the page's normal access check when the caller cannot
-read the repository at all. Read-only repositories show a single top banner;
-the save bar is pinned to the viewport with a count of unapplied changes, and
-leaving with unapplied changes triggers a browser warning. The frontend source
-and rebuild instructions live in `crates/grit-ui/`.
+- For ordinary repositories, the sidebar has **General** (the repository
+  settings wizard for `repos/<repo>.toml`), **Rules**
+  (`/r/{org}/{repo}/settings/rules`), and **Edit as code**
+  (`/r/{org}/{repo}/settings/code?file=repos/<repo>.toml`).
+- For organisation and root `_config` repositories, the sidebar has
+  **Organisation settings** or **Instance settings**, **Rules**, and **Edit as
+  code** (`?file=org.toml` or `?file=config.toml`). There is no separate Edit
+  tab; the editor is a mode of the Settings surface.
 
-The Settings tab opens the server-rendered graphical wizard at
-`/r/{org}/_config?view=settings` (and `/r/_root/_config?view=settings`); an
-organisation's overview also links to its settings for callers allowed to
-manage it. The organisation form edits the organisation description and
-organisation `[[binding]]` entries in `org.toml`, plus the default repository
-visibility, default branch and default release immutability in `defaults.toml`,
-preserving other defaults fields such as `archived`; saving requires
-`org:manage` on the organisation. The instance form edits the `[site]` title,
-subtitle and description, `gitops.allow_mutations`,
-`display.hide_underscore_repos` and `display.hide_unauthorized_pages` in
-`config.toml`, preserving `schema_version` and the other root files; saving
-requires `org:manage` on at least one organisation. Both forms use `base_commit`
-compare-and-swap, are disabled with a read-only banner for callers who can read
-but not manage, and require configuration mutations to be enabled.
+The root `/settings` page has a left-hand sidebar with **Appearance** and a
+**Configuration** group containing **Click in menus**
+(`/r/_root/_config/settings`) and **Edit as code**
+(`/r/_root/_config/settings/code?file=config.toml`). The header has an
+explicit Settings button for signed-in callers; the account name is not a
+link, and profile and organisation pages do not show their own Settings tabs.
+
+The server-rendered wizard is built from the typed settings model through
+`WizardProjection` controls, so every TOML field is explicitly projected. New
+fields must specify a control or one of the deliberate markers:
+
+- `WizardPending`: temporarily editable only as code; renders a visible notice
+  and an **Edit as code** link to the focused file instead of silently hiding
+  the field.
+- `CodeOnly`: intentionally code-only (for example `schema_version`,
+  `storage_key`, `extends` and `config_from`).
+
+The organisation form edits `org.toml` and `defaults.toml` with the binding
+editor; the instance form edits `config.toml`, including the ordered-list
+control for `display.repo_sidebar`; the repository form edits
+`repos/<repo>.toml`. All forms apply only submitted fields to the existing
+parsed models, preserving fields untouched by the wizard, use `base_commit`
+compare-and-swap, show validator diagnostics, and require configuration
+mutations to be enabled. Read-only callers get disabled controls and a
+read-only banner.
+
+The code editor loads files and `can_edit`/`editable` flags from
+`GET /api/v1/orgs/{org}/repos/_config/config` and saves through
+`PUT /api/v1/orgs/{org}/repos/_config/config` with `base_commit`
+compare-and-swap. Its route passes `data-initial-file` from the `file` query
+parameter so Settings entry points focus `repos/<repo>.toml`, `config.toml`,
+`org.toml`, or `defaults.toml`. It is editable when the caller may write the
+selected file, greyed out when read-only, and denied by the page's normal
+access check when the caller cannot read the repository at all. Read-only
+repositories show a single top banner; the save bar is pinned to the viewport
+with a count of unapplied changes, and leaving with unapplied changes triggers
+a browser warning. The frontend source and rebuild instructions live in
+`crates/grit-ui/`.
 
 ## Rules management
 
@@ -396,8 +413,10 @@ managed through:
   `--file -` for stdin, or `--clear`) validates a local `[[rule]]` file and
   commits it with `base_commit` CAS; an empty file or `rule = []` also removes
   the rules file, and `--message` sets the configuration commit message.
-- The server-rendered rules page at `/r/{org}/{repo}/rules`, linked from the
-  repository tab bar with a rule counter, with read-only rendering for callers
-  without management rights and create/edit/delete forms using `base_commit`
-  CAS. For a `config_from` child, the page shows the inherited rules read-only
-  with a link to the source repository's Rules page instead of edit forms.
+- The server-rendered rules page at `/r/{org}/{repo}/settings/rules`, listed
+  in the repository Settings sidebar with a rule counter, with read-only
+  rendering for callers without management rights and create/edit/delete forms
+  using `base_commit` CAS. Rules live only under Settings, not as a top-level
+  repository tab or `/rules` route. For a `config_from` child, the page shows
+  the inherited rules read-only with a link to the source repository's Rules
+  page instead of edit forms.

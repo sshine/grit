@@ -285,8 +285,17 @@ impl AppState {
                 axum::routing::get(crate::html::release_page),
             )
             .route(
-                "/r/{org}/{repo}/rules",
+                "/r/{org}/{repo}/settings",
+                axum::routing::get(crate::html::repo_settings_page)
+                    .post(crate::html::repo_settings_post),
+            )
+            .route(
+                "/r/{org}/{repo}/settings/rules",
                 axum::routing::get(crate::html::rules_page).post(crate::html::rules_page_post),
+            )
+            .route(
+                "/r/{org}/{repo}/settings/code",
+                axum::routing::get(crate::html::repo_settings_code_page),
             )
             .route("/", axum::routing::get(crate::html::landing))
             .route("/orgs/{org}", axum::routing::get(crate::html::org_page))
@@ -299,11 +308,7 @@ impl AppState {
             .route("/logout", axum::routing::get(crate::html::logout))
             .route(
                 "/r/{org}/{repo}",
-                axum::routing::get(crate::html::repo_page).post(crate::html::repo_settings_post),
-            )
-            .route(
-                "/r/{org}/{repo}/config",
-                axum::routing::get(crate::html::config_page),
+                axum::routing::get(crate::html::repo_page),
             )
             .route(
                 "/new",
@@ -993,13 +998,58 @@ pub(crate) fn identity_manages_org(
     policy_allows(state, identity, org, None, Action::OrgManage, None)
 }
 
-fn identity_manages_repo(
+pub(crate) fn identity_manages_repo(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,
     repo: &RepoRecord,
 ) -> Result<bool, ApiError> {
     policy_allows(state, identity, org, Some(repo), Action::RepoManage, None)
+}
+
+/// Whether the caller may edit repository settings for `repo`: `org:manage`,
+/// or `repo:manage` on the target repository. Configuration repositories use
+/// the organisation/root settings permission.
+pub(crate) fn repo_settings_editable(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<bool, ApiError> {
+    if identity.anonymous {
+        return Ok(false);
+    }
+    if org.name == ROOT_ORG {
+        return identity_manages_any_org(state, identity);
+    }
+    if repo.name == CONFIG_REPO {
+        return identity_manages_org(state, identity, org);
+    }
+    if identity_manages_org(state, identity, org)? {
+        return Ok(true);
+    }
+    identity_manages_repo(state, identity, org, repo)
+}
+
+pub(crate) fn require_repo_settings_manage(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<(), ApiError> {
+    if identity.anonymous {
+        return Err(ApiError::unauthorized(
+            "sign in to change repository settings",
+        ));
+    }
+    if repo_settings_editable(state, identity, org, repo)? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(format!(
+            "caller lacks `repo:manage` on `{}/{}` or `org:manage`",
+            org.name, repo.name
+        )))
+    }
 }
 
 pub(crate) fn identity_manages_any_org(

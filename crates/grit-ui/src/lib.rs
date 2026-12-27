@@ -80,7 +80,7 @@ impl ConfigData {
 }
 
 #[component]
-fn App(org: String, repo: String) -> impl IntoView {
+fn App(org: String, repo: String, initial_file: String) -> impl IntoView {
     let data = RwSignal::new(None::<ConfigData>);
     let loading = RwSignal::new(true);
     let load_error = RwSignal::new(None::<String>);
@@ -94,7 +94,9 @@ fn App(org: String, repo: String) -> impl IntoView {
     // Fetch the initial configuration (or retry after an error).
     let fetch_org = org.clone();
     let fetch_repo = repo.clone();
+    let fetch_initial_file = initial_file.clone();
     Effect::new(move |_| {
+        let initial_file = fetch_initial_file.clone();
         let _ = retry_tick.get();
         loading.set(true);
         load_error.set(None);
@@ -106,9 +108,14 @@ fn App(org: String, repo: String) -> impl IntoView {
             match api::fetch_config(&org, &repo).await {
                 Ok(response) => {
                     let config = ConfigData::from_response(response, &org, &repo);
-                    let first_path = config.files.first().map(|file| file.path.clone());
+                    let selected = config
+                        .files
+                        .iter()
+                        .find(|file| file.path == initial_file)
+                        .or_else(|| config.files.first())
+                        .map(|file| file.path.clone());
                     data.set(Some(config));
-                    selected_path.set(first_path);
+                    selected_path.set(selected);
                     save_error.set(None);
                     saving.set(false);
                     revision.update(|value| *value += 1);
@@ -560,6 +567,11 @@ pub fn main() -> Result<(), JsValue> {
         .unwrap_or_default()
         .trim()
         .to_string();
+    let initial_file = app_root
+        .get_attribute("data-initial-file")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if org.is_empty() || repo.is_empty() {
         app_root.set_class_name("grit-app");
         app_root.set_inner_html(
@@ -570,7 +582,15 @@ pub fn main() -> Result<(), JsValue> {
 
     mount_to(
         app_root,
-        move || view! { <App org=org.clone() repo=repo.clone() /> },
+        move || {
+            view! {
+                <App
+                    org=org.clone()
+                    repo=repo.clone()
+                    initial_file=initial_file.clone()
+                />
+            }
+        },
     )
     .forget();
     Ok(())
