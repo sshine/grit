@@ -1392,6 +1392,74 @@ impl GitOps {
         .await
     }
 
+    /// Update one repository's `repos/<name>.toml` file in the organisation
+    /// `_config` repository.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_repo_settings(
+        &self,
+        org: &OrgRecord,
+        config_repo: &RepoRecord,
+        repo_name: &str,
+        base: Option<&str>,
+        description: &str,
+        visibility: VisibilityPreset,
+        default_branch: &str,
+        archived: bool,
+        immutable_releases: bool,
+        bindings: &[BindingSpec],
+        identity: &CommitIdentity,
+    ) -> Result<CreatedCommit, GitOpsError> {
+        if org.name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "use root settings for the reserved `_root` organisation".to_string(),
+            ));
+        }
+        let default_branch =
+            config_files::normalize_branch(default_branch).map_err(GitOpsError::Config)?;
+        let (_, mut files) = self.load_files(config_repo).await?;
+        let path = config_files::repo_file_path(repo_name);
+        let repo_text = files
+            .get(&path)
+            .ok_or_else(|| GitOpsError::Config(format!("{path} is required")))?;
+        let mut repo_file =
+            config_files::parse_repo_file(&path, repo_text).map_err(GitOpsError::Config)?;
+        if let Some(source) = repo_file.repo.config_from.as_deref() {
+            return Err(GitOpsError::Config(format!(
+                "repository `{repo_name}` inherits its configuration from `{source}`; edit `{}` instead",
+                config_files::repo_file_path(source)
+            )));
+        }
+        let mut validated = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let validated_binding = binding.validate().map_err(GitOpsError::Config)?;
+            validated.push(BindingSpec {
+                subject: validated_binding.subject,
+                action: validated_binding.action.to_string(),
+                ref_pattern: validated_binding.ref_pattern,
+            });
+        }
+        repo_file.repo.description = description.to_string();
+        repo_file.repo.visibility = Some(visibility.as_str().to_string());
+        repo_file.repo.default_branch = Some(default_branch);
+        repo_file.repo.archived = Some(archived);
+        repo_file.repo.immutable_releases = Some(immutable_releases);
+        repo_file.bindings = validated;
+        files.insert(
+            path,
+            config_files::render_repo_file(&repo_file).map_err(GitOpsError::Config)?,
+        );
+        self.commit_tree(
+            org,
+            config_repo,
+            base,
+            &files,
+            false,
+            "Update repository settings",
+            identity,
+        )
+        .await
+    }
+
     /// Update `_root/_config/config.toml` in one root configuration commit,
     /// preserving all other root configuration files.
     pub async fn update_root_settings(

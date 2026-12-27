@@ -736,3 +736,61 @@
     initDropdowns();
   });
 })();
+
+(function () {
+  function initSettingsOrderedLists() {
+    document.querySelectorAll("[data-ordered-list]").forEach(function (list) {
+      if (list.getAttribute("data-ordered-ready") === "true") {
+        return;
+      }
+      list.setAttribute("data-ordered-ready", "true");
+      list.addEventListener("click", function (event) {
+        const button = event.target.closest
+          ? event.target.closest("[data-move-up], [data-move-down]")
+          : null;
+        if (!button || button.disabled) {
+          return;
+        }
+        const row = button.closest("[data-ordered-row]");
+        if (!row || row.parentElement !== list) {
+          return;
+        }
+        if (button.hasAttribute("data-move-up")) {
+          const previous = row.previousElementSibling;
+          if (previous && previous.hasAttribute("data-ordered-row")) {
+            list.insertBefore(row, previous);
+          }
+        } else {
+          const next = row.nextElementSibling;
+          if (next && next.hasAttribute("data-ordered-row")) {
+            list.insertBefore(next, row);
+          }
+        }
+        updateSettingsOrderedList(list);
+      });
+      updateSettingsOrderedList(list);
+    });
+  }
+
+  function updateSettingsOrderedList(list) {
+    const rows = Array.from(list.querySelectorAll("[data-ordered-row]"));
+    rows.forEach(function (row, index) {
+      const up = row.querySelector('[data-move-up]');
+      const down = row.querySelector('[data-move-down]');
+      if (up) {
+        up.disabled = index === 0;
+      }
+      if (down) {
+        down.disabled = index === rows.length - 1;
+      }
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initSettingsOrderedLists);
+  } else {
+    initSettingsOrderedLists();
+  }
+
+  window.__gritInitSettingsOrderedLists = initSettingsOrderedLists;
+})();
