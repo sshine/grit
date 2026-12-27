@@ -389,56 +389,6 @@
     });
   }
 
-  const STORAGE_BINDING_HUMAN = "grit-binding-human-readable";
-
-  function storedBindingHuman() {
-    try {
-      const raw = localStorage.getItem(STORAGE_BINDING_HUMAN);
-      return raw === "1" || raw === "true";
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function saveBindingHuman(value) {
-    try {
-      localStorage.setItem(STORAGE_BINDING_HUMAN, value ? "1" : "0");
-    } catch (_) {}
-  }
-
-  function updateBindingOptionLabels(selects, human) {
-    selects.forEach(function (select) {
-      Array.from(select.options).forEach(function (option) {
-        if (!option.value) {
-          return;
-        }
-        const label = human
-          ? option.getAttribute("data-human-label") || option.value
-          : option.value;
-        if (option.textContent !== label) {
-          option.textContent = label;
-        }
-      });
-    });
-  }
-
-  function updateBindingSectionLabels(section, human) {
-    updateBindingOptionLabels(
-      Array.from(section.querySelectorAll("[data-add-action]")),
-      human
-    );
-    Array.from(
-      section.querySelectorAll("template[data-new-subject-template]")
-    ).forEach(function (template) {
-      if (template.content) {
-        updateBindingOptionLabels(
-          Array.from(template.content.querySelectorAll("[data-add-action]")),
-          human
-        );
-      }
-    });
-  }
-
   function syncBindingGroup(group) {
     const select = group.querySelector("[data-add-action]");
     if (!select) {
@@ -464,19 +414,6 @@
     if (!sections.length) {
       return;
     }
-    let human = storedBindingHuman();
-
-    function applyHuman(humanValue) {
-      human = humanValue;
-      sections.forEach(function (section) {
-        const toggle = section.querySelector("[data-binding-human-toggle]");
-        if (toggle) {
-          toggle.checked = human;
-        }
-        section.classList.toggle("show-human-actions", human);
-        updateBindingSectionLabels(section, human);
-      });
-    }
 
     function addPill(group, select) {
       const action = select.value;
@@ -496,6 +433,10 @@
       }
       const index = group.getAttribute("data-binding-index") || "0";
       const humanLabel = option.getAttribute("data-human-label") || action;
+      const ariaLabel =
+        humanLabel && humanLabel !== action
+          ? action + " — " + humanLabel
+          : action;
       const refScoped = option.getAttribute("data-ref-scoped") === "true";
 
       const pill = document.createElement("div");
@@ -512,14 +453,13 @@
 
       const label = document.createElement("span");
       label.className = "binding-pill-label";
+      label.setAttribute("tabindex", "0");
+      label.setAttribute("data-tooltip", humanLabel);
+      label.setAttribute("aria-label", ariaLabel);
       const technical = document.createElement("span");
       technical.className = "action-technical";
       technical.textContent = action;
-      const humanSpan = document.createElement("span");
-      humanSpan.className = "action-human";
-      humanSpan.textContent = humanLabel;
       label.appendChild(technical);
-      label.appendChild(humanSpan);
       pill.appendChild(label);
 
       if (refScoped) {
@@ -577,10 +517,6 @@
       if (!newGroup) {
         return;
       }
-      updateBindingOptionLabels(
-        Array.from(newGroup.querySelectorAll("[data-add-action]")),
-        human
-      );
       syncBindingGroup(newGroup);
       const subjectInput =
         newGroup.querySelector(".binding-subject-input") ||
@@ -594,11 +530,6 @@
       section.addEventListener("change", function (event) {
         const target = event.target;
         if (!target || !target.matches) {
-          return;
-        }
-        if (target.matches("[data-binding-human-toggle]")) {
-          saveBindingHuman(target.checked);
-          applyHuman(target.checked);
           return;
         }
         if (target.matches("[data-add-action]")) {
@@ -654,8 +585,6 @@
         syncBindingGroup
       );
     });
-
-    applyHuman(human);
   }
 
   function formatTimezoneOffset(minutes) {

@@ -3419,6 +3419,11 @@ fn binding_group_html(
         let parsed_action = Action::from_str(action_raw.trim()).ok();
         let ref_scoped = parsed_action.is_some_and(|action| action.is_ref_scoped());
         let human_label = binding_action_human_label(action_raw);
+        let aria_label = if human_label == action_raw {
+            action_raw.to_string()
+        } else {
+            format!("{action_raw} — {human_label}")
+        };
         let ref_input = if ref_scoped {
             format!(
                 r#"<input class="form-control binding-ref-input" type="text" name="binding_group.{index}.ref.{action}" value="{ref_pattern}" placeholder="any ref (optional)" aria-label="Ref pattern for {action}"{disabled}>"#,
@@ -3433,9 +3438,8 @@ fn binding_group_html(
         pills.push_str(&format!(
             r#"<div class="binding-pill" data-binding-pill data-action="{action}" data-ref-scoped="{ref_scoped}">
 <input type="hidden" name="binding_group.{index}.action.{action}" value="1">
-<span class="binding-pill-label">
+<span class="binding-pill-label" tabindex="0" data-tooltip="{human_label}" aria-label="{aria_label}">
 <span class="action-technical">{action}</span>
-<span class="action-human">{human_label}</span>
 </span>
 {ref_input}<button type="button" class="binding-pill-remove" data-remove-pill aria-label="Remove {action}"{disabled}>{remove_icon}</button>
 </div>"#,
@@ -3443,6 +3447,7 @@ fn binding_group_html(
             action = escape(action_raw),
             ref_scoped = if ref_scoped { "true" } else { "false" },
             human_label = escape(&human_label),
+            aria_label = escape(&aria_label),
             ref_input = ref_input,
             disabled = disabled,
             remove_icon = remove_icon,
@@ -3528,7 +3533,6 @@ fn render_org_settings_form(
 <section class="creation-card settings-card" data-binding-section>
 <h2>Organisation RBAC bindings</h2>
 <p class="field-hint">Bindings apply to the whole organisation. Subjects group their actions; ref patterns only narrow ref-scoped actions, and leaving a ref pattern empty allows all refs.</p>
-<label class="checkbox-field binding-human-toggle" for="binding-human-readable"><input type="checkbox" id="binding-human-readable" data-binding-human-toggle><span>Show human-readable actions</span></label>
 <div class="binding-groups" data-binding-groups>{binding_groups}</div>
 <template data-new-subject-template>{template_group}</template>
 <div class="binding-actions"><button type="button" class="btn btn-sm" data-add-group{disabled}>{add_icon} Add subject</button></div>

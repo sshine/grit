@@ -2182,10 +2182,20 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     assert!(settings_html.contains("name=\"binding_group.0.action."));
     assert!(settings_html.contains("data-add-group"));
     assert!(settings_html.contains("data-new-subject-template"));
-    assert!(settings_html.contains("Show human-readable actions"));
-    assert!(settings_html.contains("binding-human-toggle"));
-    assert!(settings_html.contains("class=\"action-human\""));
+    assert!(!settings_html.contains("Show human-readable actions"));
+    assert!(!settings_html.contains("binding-human-toggle"));
+    assert!(!settings_html.contains("data-binding-human-toggle"));
+    assert!(!settings_html.contains("binding-human-readable"));
+    assert!(!settings_html.contains("action-human"));
+    assert!(!settings_html.contains("show-human-actions"));
+    assert!(settings_html.contains(
+        "<span class=\"binding-pill-label\" tabindex=\"0\" data-tooltip=\"Can view the organisation and its repositories\" aria-label=\"org:read — Can view the organisation and its repositories\">"
+    ));
+    assert!(settings_html.contains("<span class=\"action-technical\">org:read</span>"));
     assert!(settings_html.contains("Can view the organisation and its repositories"));
+    assert!(settings_html.contains(
+        "<option value=\"contents:write\" data-human-label=\"Can push commits, branches and tags\" data-ref-scoped=\"true\">contents:write</option>"
+    ));
 
     let read_only = get(
         &harness.router,
@@ -2198,8 +2208,11 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     assert_eq!(read_only_html.matches("settings-banner").count(), 1);
     assert!(read_only_html.contains("Read-only"));
     assert!(read_only_html.contains("disabled"));
+    assert!(!read_only_html.contains("data-binding-human-toggle"));
+    assert!(!read_only_html.contains("binding-human-readable"));
+    assert!(!read_only_html.contains("Show human-readable actions"));
     assert!(read_only_html.contains(
-        "<input type=\"checkbox\" id=\"binding-human-readable\" data-binding-human-toggle>"
+        "data-tooltip=\"Can view the organisation and its repositories\" aria-label=\"org:read — Can view the organisation and its repositories\""
     ));
 
     let (head, before_files) = harness.state.gitops.load_files(&config_repo).await?;
@@ -2386,7 +2399,9 @@ async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()
     assert!(initial_html.contains("data-binding-group"));
     assert!(initial_html.contains("name=\"binding_group.0.subject\""));
     assert!(initial_html.contains("data-add-group"));
-    assert!(initial_html.contains("Show human-readable actions"));
+    assert!(!initial_html.contains("Show human-readable actions"));
+    assert!(!initial_html.contains("data-binding-human-toggle"));
+    assert!(!initial_html.contains("show-human-actions"));
     let config_repo = harness
         .store
         .find_repo("acme", CONFIG_REPO)?
@@ -2492,8 +2507,17 @@ async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()
     );
     assert!(html.contains("aria-label=\"Add action for user:alice\""));
     assert!(html.contains("aria-label=\"Add action for group:devs\""));
-    assert!(html.contains("Can view the organisation and its repositories"));
-    assert!(html.contains("Can push commits, branches and tags"));
+    assert!(html.contains("<span class=\"action-technical\">org:read</span>"));
+    assert!(html.contains("<span class=\"action-technical\">contents:write</span>"));
+    assert!(html.contains(
+        "data-tooltip=\"Can view the organisation and its repositories\" aria-label=\"org:read — Can view the organisation and its repositories\""
+    ));
+    assert!(html.contains(
+        "data-tooltip=\"Can push commits, branches and tags\" aria-label=\"contents:write — Can push commits, branches and tags\""
+    ));
+    assert!(!html.contains("class=\"action-human\""));
+    assert!(!html.contains("data-binding-human-toggle"));
+    assert!(!html.contains("show-human-actions"));
     assert!(html.contains("name=\"binding_group.__INDEX__.subject\""));
     assert!(html.contains("data-binding-index=\"__INDEX__\""));
 
