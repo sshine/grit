@@ -31,7 +31,28 @@ struct Endpoints {
 
 struct Pending {
     verifier: String,
+    return_to: String,
     created: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedLogin {
+    pub access_token: String,
+    pub return_to: String,
+}
+
+/// Keep browser sign-in on the same origin and default to the home page.
+pub fn sanitize_return_to(raw: &str) -> String {
+    let candidate = raw.trim();
+    if candidate.is_empty()
+        || !candidate.starts_with('/')
+        || candidate.starts_with("//")
+        || candidate.contains('\\')
+        || candidate.chars().any(char::is_control)
+    {
+        return "/".to_string();
+    }
+    candidate.to_string()
 }
 
 /// Browser authorization-code + PKCE flow for the crude HTML UI.
@@ -100,7 +121,8 @@ impl WebAuth {
         Ok(endpoints)
     }
 
-    pub async fn start(&self, redirect_uri: &str) -> Result<String, WebAuthError> {
+    pub async fn start(&self, redirect_uri: &str, return_to: &str) -> Result<String, WebAuthError> {
+        let return_to = sanitize_return_to(return_to);
         if let Ok(mut pending) = self.pending.lock() {
             pending.retain(|_, value| value.created.elapsed() < PENDING_TTL);
         }
@@ -134,6 +156,7 @@ impl WebAuth {
                 state,
                 Pending {
                     verifier,
+                    return_to,
                     created: Instant::now(),
                 },
             );
@@ -145,14 +168,18 @@ impl WebAuth {
         state: &str,
         code: &str,
         redirect_uri: &str,
-    ) -> Result<String, WebAuthError> {
-        let pending = self
+    ) -> Result<CompletedLogin, WebAuthError> {
+        let Pending {
+            verifier,
+            return_to,
+            created,
+        } = self
             .pending
             .lock()
             .map_err(|_| WebAuthError::Request("pending-login lock poisoned".to_string()))?
             .remove(state)
             .ok_or(WebAuthError::InvalidState)?;
-        if pending.created.elapsed() > PENDING_TTL {
+        if created.elapsed() > PENDING_TTL {
             return Err(WebAuthError::InvalidState);
         }
         let endpoints = self.endpoints().await?;
@@ -161,7 +188,7 @@ impl WebAuth {
             ("code", code.to_string()),
             ("redirect_uri", redirect_uri.to_string()),
             ("client_id", self.client_id.clone()),
-            ("code_verifier", pending.verifier),
+            ("code_verifier", verifier),
         ];
         let response = self
             .http
@@ -190,7 +217,10 @@ impl WebAuth {
         if token.access_token.is_empty() {
             return Err(WebAuthError::Exchange("empty access token".to_string()));
         }
-        Ok(token.access_token)
+        Ok(CompletedLogin {
+            access_token: token.access_token,
+            return_to,
+        })
     }
 }
 

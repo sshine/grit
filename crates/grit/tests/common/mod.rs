@@ -1133,6 +1133,14 @@ impl Harness {
     }
 
     pub fn from_store_with_asset_limit(store: Arc<Store>, asset_max_bytes: u64) -> Result<Self> {
+        Self::from_store_with_oidc_issuer(store, asset_max_bytes, TEST_ISSUER.to_string())
+    }
+
+    pub fn from_store_with_oidc_issuer(
+        store: Arc<Store>,
+        asset_max_bytes: u64,
+        oidc_issuer: String,
+    ) -> Result<Self> {
         let verifier = Arc::new(TestVerifier::with_defaults());
         let backend = Arc::new(FakeBackend::new());
         let (signer, key) = HookSigner::new([7u8; 32])?;
@@ -1150,7 +1158,7 @@ impl Harness {
             HOOK_URL,
             "http://grit.test".to_string(),
             OidcPublicConfig {
-                issuer: TEST_ISSUER.to_string(),
+                issuer: oidc_issuer,
                 client_id: "grit-cli".to_string(),
                 audience: "grit".to_string(),
             },

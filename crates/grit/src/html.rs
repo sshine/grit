@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -42,6 +43,34 @@ static LOGO_128: &[u8] = include_bytes!("../assets/logo-128.png");
 static LOGO_256: &[u8] = include_bytes!("../assets/logo-256.png");
 static LOGO_512: &[u8] = include_bytes!("../assets/logo-512.png");
 static LOGO_1024: &[u8] = include_bytes!("../assets/logo-1024.png");
+
+tokio::task_local! {
+    /// Request path and query captured by the server middleware so rendered
+    /// sign-in links can return the browser to the page it came from.
+    static RETURN_PATH: String;
+}
+
+pub async fn with_return_path<F: Future>(path: String, future: F) -> F::Output {
+    RETURN_PATH.scope(path, future).await
+}
+
+fn login_href() -> String {
+    let raw_path = RETURN_PATH
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "/".to_string());
+    let path = raw_path
+        .split_once('?')
+        .map_or(raw_path.as_str(), |(path, _)| path);
+    let next = if matches!(path, "/login" | "/auth/callback") {
+        "/".to_string()
+    } else {
+        crate::webauth::sanitize_return_to(&raw_path)
+    };
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("next", &next)
+        .finish();
+    escape(&format!("/login?{query}"))
+}
 
 pub async fn ui_js() -> Response {
     static_response("application/javascript; charset=utf-8", UI_JS)
@@ -589,9 +618,12 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
         format!("@{}", identity_handle(&identity))
     };
     let account_note = if identity.anonymous {
-        "<a class=\"btn btn-sm\" href=\"/login\">Sign in</a>"
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">Sign in</a>",
+            login_href()
+        )
     } else {
-        "<span class=\"badge\">Signed in</span>"
+        "<span class=\"badge\">Signed in</span>".to_string()
     };
     let themes = [
         (
@@ -696,6 +728,11 @@ pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) ->
     )
 }
 
+#[derive(Deserialize, Default)]
+pub struct LoginQuery {
+    next: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct CallbackQuery {
     code: Option<String>,
@@ -704,9 +741,10 @@ pub struct CallbackQuery {
     error_description: Option<String>,
 }
 
-pub async fn login(State(state): State<AppState>) -> Response {
+pub async fn login(State(state): State<AppState>, Query(query): Query<LoginQuery>) -> Response {
+    let return_to = crate::webauth::sanitize_return_to(query.next.as_deref().unwrap_or("/"));
     let redirect_uri = format!("{}/auth/callback", state.public_url.trim_end_matches('/'));
-    match state.web_auth.start(&redirect_uri).await {
+    match state.web_auth.start(&redirect_uri, &return_to).await {
         Ok(location) => redirect_response(&location, None),
         Err(error) => html_response(
             StatusCode::BAD_GATEWAY,
@@ -748,12 +786,12 @@ pub async fn auth_callback(
         );
     };
     let redirect_uri = format!("{}/auth/callback", state.public_url.trim_end_matches('/'));
-    let token = match state
+    let completed = match state
         .web_auth
         .finish(&login_state, &code, &redirect_uri)
         .await
     {
-        Ok(token) => token,
+        Ok(completed) => completed,
         Err(error) => {
             return html_response(
                 StatusCode::UNAUTHORIZED,
@@ -766,7 +804,7 @@ pub async fn auth_callback(
             );
         }
     };
-    if let Err(error) = verify_identity(&state, &token).await {
+    if let Err(error) = verify_identity(&state, &completed.access_token).await {
         return html_response(
             StatusCode::UNAUTHORIZED,
             &page(
@@ -782,9 +820,11 @@ pub async fn auth_callback(
     } else {
         ""
     };
-    let cookie =
-        format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600{secure}");
-    redirect_response("/", Some(&cookie))
+    let cookie = format!(
+        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600{secure}",
+        completed.access_token
+    );
+    redirect_response(&completed.return_to, Some(&cookie))
 }
 
 pub async fn logout(State(state): State<AppState>) -> Response {
@@ -2307,8 +2347,9 @@ fn sign_in_required_page(state: &AppState, message: &str) -> Response {
             "Unauthorized",
             None,
             &format!(
-                "<h1>Sign in required</h1><p>{}</p><p><a class=\"btn btn-sm\" href=\"/login\">Sign in</a></p>",
-                escape(message)
+                "<h1>Sign in required</h1><p>{}</p><p><a class=\"btn btn-sm\" href=\"{}\">Sign in</a></p>",
+                escape(message),
+                login_href()
             ),
         ),
     )
@@ -4484,7 +4525,10 @@ fn command_section(
     let show = format!("grit --server {server} repo show --org {org_name} --name {repo_name}");
     let refs = format!("grit --server {server} refs --org {org_name} --repo {repo_name}");
     let identity_line = if identity.anonymous {
-        "<p>Not signed in. <a href=\"/login\">Sign in</a>.</p>".to_string()
+        format!(
+            "<p>Not signed in. <a href=\"{}\">Sign in</a>.</p>",
+            login_href()
+        )
     } else {
         format!(
             "<p>Signed in as <code>{}</code>.</p>",
@@ -6114,7 +6158,10 @@ fn document_page(
     let site_description = escape(&site.description);
     let context_html = header_context_html(context);
     let account = if identity.anonymous {
-        "<a class=\"btn btn-sm\" href=\"/login\">Sign in</a>".to_string()
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">Sign in</a>",
+            login_href()
+        )
     } else {
         format!(
             "<a class=\"gh-account\" href=\"/settings\">{}<span>{}</span></a>\

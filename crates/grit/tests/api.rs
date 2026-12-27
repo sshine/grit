@@ -952,7 +952,9 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     assert!(html.contains("git clone http://grit.test/acme/widget.git"));
     assert!(html.contains("grit --server http://grit.test repo show --org acme --name widget"));
     assert!(html.contains("grit --server http://grit.test refs --org acme --repo widget"));
-    assert!(html.contains("Not signed in. <a href=\"/login\">Sign in</a>."));
+    assert!(
+        html.contains("Not signed in. <a href=\"/login?next=%2Fr%2Facme%2Fwidget\">Sign in</a>.")
+    );
     assert!(html.contains("class=\"gh-header\""));
     assert!(html.contains(&format!(
         "<span class=\"gh-version\">v{}</span>",
@@ -960,7 +962,7 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     )));
     assert!(html.contains("<a href=\"/orgs/acme\">acme</a>"));
     assert!(html.contains("<a href=\"/r/acme/widget\">widget</a>"));
-    assert!(html.contains("href=\"/login\">Sign in</a>"));
+    assert!(html.contains("href=\"/login?next=%2Fr%2Facme%2Fwidget\">Sign in</a>"));
     assert!(html.contains("href=\"/ui/site.css\""));
     assert!(html.contains("class=\"repo-tabs\""));
     assert!(html.contains("class=\"readme-box\""));

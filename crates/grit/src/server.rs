@@ -330,8 +330,19 @@ impl AppState {
             )
         });
         let spec = Arc::new(api);
-        router.layer(Extension(spec)).with_state(self)
+        router
+            .layer(Extension(spec))
+            .with_state(self)
+            .layer(axum::middleware::from_fn(capture_return_path))
     }
+}
+
+async fn capture_return_path(request: AxumRequest, next: axum::middleware::Next) -> Response {
+    let path = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_string(), |value| value.as_str().to_string());
+    crate::html::with_return_path(path, next.run(request)).await
 }
 
 /// OpenAPI metadata for the public grit API.
