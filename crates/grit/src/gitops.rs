@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config_files::{
-    self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG,
+    self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, OrgFile, ROOT_CONFIG_FILE, ROOT_ORG,
     ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE, RepoDefaults,
     RepoDefaultsFile, RepoFile, RepoSection, RootConfigBundle, RootConfigFile,
     is_reserved_repo_name, repo_file_path,
@@ -1392,6 +1392,82 @@ impl GitOps {
         .await
     }
 
+    /// Update `org.toml` and `defaults.toml` from parsed settings models in
+    /// one organisation configuration commit.
+    pub async fn update_org_settings_documents(
+        &self,
+        org: &OrgRecord,
+        repo: &RepoRecord,
+        base: Option<&str>,
+        org_file: &OrgFile,
+        defaults: &RepoDefaultsFile,
+        identity: &CommitIdentity,
+    ) -> Result<CreatedCommit, GitOpsError> {
+        if org.name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "use root settings for the reserved `_root` organisation".to_string(),
+            ));
+        }
+        let (_, mut files) = self.load_files(repo).await?;
+        files.insert(
+            ORG_FILE.to_string(),
+            config_files::render_org_file(org_file).map_err(GitOpsError::Config)?,
+        );
+        files.insert(
+            DEFAULTS_FILE.to_string(),
+            config_files::render_repo_defaults(defaults).map_err(GitOpsError::Config)?,
+        );
+        self.commit_tree(
+            org,
+            repo,
+            base,
+            &files,
+            false,
+            "Update organisation settings",
+            identity,
+        )
+        .await
+    }
+
+    /// Update one repository's `repos/<name>.toml` file from a parsed
+    /// repository configuration model in one organisation configuration commit.
+    pub async fn update_repo_settings_document(
+        &self,
+        org: &OrgRecord,
+        config_repo: &RepoRecord,
+        repo_name: &str,
+        base: Option<&str>,
+        repo_file: &RepoFile,
+        identity: &CommitIdentity,
+    ) -> Result<CreatedCommit, GitOpsError> {
+        if org.name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "use root settings for the reserved `_root` organisation".to_string(),
+            ));
+        }
+        if repo_file.repo.config_from.is_some() {
+            return Err(GitOpsError::Config(format!(
+                "repository `{repo_name}` inherits its configuration from a config_from source and cannot be edited directly"
+            )));
+        }
+        let (_, mut files) = self.load_files(config_repo).await?;
+        let path = config_files::repo_file_path(repo_name);
+        files.insert(
+            path,
+            config_files::render_repo_file(repo_file).map_err(GitOpsError::Config)?,
+        );
+        self.commit_tree(
+            org,
+            config_repo,
+            base,
+            &files,
+            false,
+            "Update repository settings",
+            identity,
+        )
+        .await
+    }
+
     /// Update one repository's `repos/<name>.toml` file in the organisation
     /// `_config` repository.
     #[allow(clippy::too_many_arguments)]
@@ -1474,8 +1550,6 @@ impl GitOps {
         let current = config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
         let mut config = config;
         config.schema_version = current.config.schema_version;
-        // The settings wizard does not edit the sidebar order; preserve it.
-        config.display.repo_sidebar = current.config.display.repo_sidebar;
         files.insert(
             ROOT_CONFIG_FILE.to_string(),
             config_files::render_root_config(&config).map_err(GitOpsError::Config)?,

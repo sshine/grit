@@ -268,7 +268,7 @@ org_meta="$(curl -sS -o "$DIR/new-org-response.html" -w '%{http_code} %{redirect
     --data-urlencode 'description=Beta organisation' \
     --data-urlencode visibility=internal \
     --data-urlencode default_branch=develop)"
-[ "$org_meta" = "302 http://127.0.0.1:${GRIT_PORT}/r/beta/_config?view=settings" ] || {
+[ "$org_meta" = "302 http://127.0.0.1:${GRIT_PORT}/r/beta/_config/settings" ] || {
     echo "unexpected /new/org form response: $org_meta" >&2
     exit 1
 }
@@ -337,9 +337,23 @@ valid_rules_json="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
     -X PUT "http://127.0.0.1:${GRIT_PORT}/api/v1/orgs/acme/repos/widget/rules" \
     -d "{\"base_commit\":\"${rules_base}\",\"message\":\"e2e rules update\",\"rules\":[{\"name\":\"protect-main\",\"enforcement\":\"active\",\"default_branch\":true,\"block_force_push\":true,\"restrict_deletions\":true}]}")"
 echo "$valid_rules_json" | grep '"name":"protect-main"' >/dev/null
-curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget" | grep 'href="/r/acme/widget/rules"' >/dev/null
-curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/rules" | grep 'protect-main' >/dev/null
-curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/rules" | grep 'rules/widget.toml' >/dev/null
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget" | grep 'href="/r/acme/widget/settings"' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/settings" \
+    | grep 'href="/r/acme/widget/settings/rules"' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/settings" \
+    | grep 'name="repo.description"' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/settings/code" \
+    | grep 'data-initial-file="repos/widget.toml"' >/dev/null
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/settings/rules" | grep 'protect-main' >/dev/null
+curl -fsS "http://127.0.0.1:${GRIT_PORT}/r/acme/widget/settings/rules" | grep 'rules/widget.toml' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/settings" | grep 'Click in menus' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/r/_root/_config/settings" \
+    | grep 'name="display.repo_sidebar__order"' >/dev/null
 curl -fsS -H "Authorization: Bearer $TOKEN" \
     "http://127.0.0.1:${GRIT_PORT}/new?org=acme" | grep 'name="template_repo"' >/dev/null
 expect_grit_output '"name": "protect-main"' rules list --org acme --repo widget

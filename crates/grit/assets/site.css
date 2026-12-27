@@ -3419,8 +3419,19 @@ textarea.form-control {
 }
 
 .wizard-pending a,
-.wizard-code-only a {
+.wizard-code-only a,
+.wizard-code-link {
   color: var(--accent);
+}
+
+.wizard-notice {
+  margin: 6px 0;
+  color: var(--fg-muted);
+}
+
+.wizard-code-link {
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .wizard-pending-label {
@@ -3436,9 +3447,12 @@ textarea.form-control {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.ordered-row {
+.ordered-list-row {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3448,19 +3462,23 @@ textarea.form-control {
   background: var(--bg);
 }
 
-.ordered-row-label {
+.ordered-list-label {
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.ordered-row-controls {
+.ordered-list-actions {
   display: inline-flex;
   gap: 4px;
 }
 
-.ordered-row-controls button {
+.ordered-list-move {
   min-width: 28px;
   padding: 0 6px;
+}
+
+.ordered-list-readonly .ordered-list-row {
+  background: var(--bg-muted);
 }
 
 @media (max-width: 760px) {

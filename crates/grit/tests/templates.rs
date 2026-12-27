@@ -569,7 +569,7 @@ restrict_updates = true
     for (repo, source) in [("synced", "template"), ("grandchild", "synced")] {
         let page = get(
             &harness.router,
-            &format!("/r/acme/{repo}/rules"),
+            &format!("/r/acme/{repo}/settings/rules"),
             Some("alice-owner"),
         )
         .await?;
@@ -578,7 +578,7 @@ restrict_updates = true
         assert!(html.contains("protect-updates"), "{html}");
         assert!(html.contains("config_from"), "{html}");
         assert!(
-            html.contains(&format!("href=\"/r/acme/{source}/rules\"")),
+            html.contains(&format!("href=\"/r/acme/{source}/settings/rules\"")),
             "{html}"
         );
         assert!(html.contains(&format!("acme/{source}")), "{html}");
@@ -596,14 +596,14 @@ restrict_updates = true
 
     let source_page = get(
         &harness.router,
-        "/r/acme/template/rules",
+        "/r/acme/template/settings/rules",
         Some("alice-owner"),
     )
     .await?;
     assert_eq!(source_page.status, StatusCode::OK, "{}", source_page.text());
     let source_html = source_page.text();
     assert!(
-        source_html.contains("action=\"/r/acme/template/rules\""),
+        source_html.contains("action=\"/r/acme/template/settings/rules\""),
         "{source_html}"
     );
     assert!(

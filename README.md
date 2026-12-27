@@ -320,19 +320,19 @@ All API routes live under `/api/v1` except health, hooks and HTML. Responses are
 | `POST /api/enroute/hooks` | Signed protobuf hook calls from Enroute |
 | `POST /internal/defaults` | Signed Helm defaults update from the chart Job |
 | `GET /` | GitHub-style profile/repositories page of readable repositories |
-| `GET /settings` | Appearance settings page with light/dark/high-contrast themes |
-| `GET /r/{org}/{repo}?ref=&path=` | GitHub-style repository page, directory/file view or `_config` editor/settings |
+| `GET /settings` | Root settings page: Appearance and Configuration sidebar (Click in menus / Edit as code) |
+| `GET /r/{org}/{repo}?ref=&path=` | GitHub-style repository page and directory/file view |
 | `GET /new` | Server-rendered new repository form for signed-in callers |
 | `GET /new/org` | Server-rendered new organisation form for callers with `org:manage` |
-| `POST /r/{org}/{repo}?view=settings` | Save `_config` organisation or root settings with `base_commit` CAS |
+| `GET/POST /r/{org}/{repo}/settings` | Repository Settings wizard (repository fields or org/root config wizard) |
+| `GET/POST /r/{org}/{repo}/settings/rules` | Repository Rules section in Settings: rule list and create/edit/delete forms with `base_commit` CAS |
+| `GET /r/{org}/{repo}/settings/code?file=` | Settings code editor focused on the selected `_config` file |
 | `GET /r/{org}/{repo}/commits?ref=&page=` | Paginated commits page |
 | `GET /r/{org}/{repo}/commit/{commit}` | Commit message and rendered diff page |
 | `GET /r/{org}/{repo}/branches` | Branches overview |
 | `GET /r/{org}/{repo}/tags` | Tags overview |
 | `GET /r/{org}/{repo}/releases` | Releases page with sections, right-hand TOC, search and storage usage |
 | `GET /r/{org}/{repo}/releases/{tag}` | Dedicated release page with the same release section |
-| `GET/POST /r/{org}/{repo}/rules` | Repository Rules tab: rule list and create/edit/delete forms with `base_commit` CAS |
-| `GET /r/{org}/{repo}/config` | Explicit route for the `_config` editor |
 | `GET /ui/site.css`, `GET /ui/site.js` | Shared GitHub-like site styles and small interaction helpers |
 | `GET /ui/logo/{16,32,64,128,256,512,1024}.png` | Grit logo resizes with transparent background |
 
@@ -454,7 +454,7 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 
 ## Known limits
 
-- The general HTML view is still deliberately crude; the API and CLI are the primary interface, apart from the Leptos configuration editor for `_config` repositories.
+- The general HTML view is still deliberately crude; the API and CLI are the primary interface, apart from the unified Settings wizard and the Leptos code editor for focused configuration files.
 - There is no external Terraform/OpenTofu provider yet; the GitOps configuration repositories and TOML schema are the built-in interface.
 - There are no issues, pull requests, reviews or wikis. Releases support the lean GitHub-style core without discussions, reactions, immutable release attestations or generated source archives.
 - Release assets are streamed to disk beside SQLite and default to a 256 MiB per-asset upload limit; there is no resumable upload or object storage backend yet.

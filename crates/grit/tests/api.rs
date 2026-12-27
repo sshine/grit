@@ -1516,7 +1516,7 @@ async fn html_org_overview_lists_readable_repositories() -> Result<()> {
     assert!(html.contains("href=\"/r/acme/widget\""));
     assert!(html.contains("data-repo-row"));
     assert!(html.contains(">widget</a>"));
-    assert!(!html.contains("/r/acme/_config?view=settings"));
+    assert!(!html.contains("/r/acme/_config/settings"));
 
     let missing = get(&harness.router, "/orgs/missing", None).await?;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);

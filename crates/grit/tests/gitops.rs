@@ -712,7 +712,7 @@ async fn hidden_repositories_and_root_config_are_filtered_and_show_hidden_works(
 
     let page = get(
         &harness.router,
-        "/r/acme/_config/config",
+        "/r/acme/_config/settings/code",
         Some("alice-owner"),
     )
     .await?;
@@ -722,15 +722,21 @@ async fn hidden_repositories_and_root_config_are_filtered_and_show_hidden_works(
     assert!(html.contains("data-org=\"acme\""));
     assert!(html.contains("/ui/app.js"));
     assert!(html.contains("class=\"repo-header\""));
-    assert!(html.contains("class=\"repo-tab active\" href=\"/r/acme/_config?view=edit\">"));
-    assert!(html.contains("href=\"/r/acme/_config?ref=refs/heads/main&amp;view=repo\">"));
-    assert!(html.contains(" Edit</a>"));
+    assert!(html.contains("class=\"repo-tab active\" href=\"/r/acme/_config/settings\">"));
+    assert!(html.contains("class=\"active\" href=\"/r/acme/_config/settings/code?file=org.toml\""));
+    assert!(!html.contains("> Edit</a>"));
+    assert!(html.contains("data-initial-file=\"org.toml\""));
 
-    // An editor defaults authorized users to the config editor, while the
-    // query parameter opens the regular repository view.
+    // The configuration repository has one Settings tab; the editor is its
+    // explicit "Edit as code" mode rather than the default repository view.
     let owner_default = get(&harness.router, "/r/acme/_config", Some("alice-owner")).await?;
     assert_eq!(owner_default.status, StatusCode::OK);
-    assert!(owner_default.text().contains("id=\"grit-config-app\""));
+    let owner_default_html = owner_default.text();
+    assert!(!owner_default_html.contains("id=\"grit-config-app\""));
+    assert!(owner_default_html.contains("class=\"repo-tabs\""));
+    assert!(owner_default_html.contains("href=\"/r/acme/_config/settings\""));
+    assert!(owner_default_html.contains("config.toml"));
+    assert!(owner_default_html.contains("org.toml"));
     let owner_repo = get(
         &harness.router,
         "/r/acme/_config?view=repo",
@@ -738,24 +744,16 @@ async fn hidden_repositories_and_root_config_are_filtered_and_show_hidden_works(
     )
     .await?;
     assert_eq!(owner_repo.status, StatusCode::OK);
-    let owner_repo_html = owner_repo.text();
-    assert!(!owner_repo_html.contains("grit-config-app"));
-    assert!(owner_repo_html.contains("class=\"repo-tabs\""));
-    assert!(owner_repo_html.contains("href=\"/r/acme/_config?view=edit\">"));
-    assert!(owner_repo_html.contains("config.toml"));
-    assert!(owner_repo_html.contains("org.toml"));
 
-    // Readers who cannot modify configuration get the regular repository view
-    // by default, but may still inspect the read-only editor explicitly.
     let read_only_page = get(&harness.router, "/r/acme/_config", Some("alice-read")).await?;
     assert_eq!(read_only_page.status, StatusCode::OK);
     let read_only_html = read_only_page.text();
     assert!(!read_only_html.contains("grit-config-app"));
     assert!(read_only_html.contains("class=\"repo-tabs\""));
-    assert!(read_only_html.contains("href=\"/r/acme/_config?view=edit\">"));
+    assert!(read_only_html.contains("href=\"/r/acme/_config/settings\""));
     let read_only_editor = get(
         &harness.router,
-        "/r/acme/_config?view=edit",
+        "/r/acme/_config/settings/code",
         Some("alice-read"),
     )
     .await?;
@@ -1028,7 +1026,7 @@ async fn repo_sidebar_order_comes_from_root_config_and_preserves_settings() -> R
         .to_string();
     let saved = post_form(
         &harness.router,
-        "/r/_root/_config?view=settings",
+        "/r/_root/_config/settings",
         Some("alice-owner"),
         &form_body(&[
             ("base_commit", &head),
@@ -1951,10 +1949,7 @@ async fn new_organization_form_and_api_seed_root_and_org_config() -> Result<()> 
     )
     .await?;
     assert_eq!(created.status, StatusCode::FOUND);
-    assert_eq!(
-        created.header("location"),
-        Some("/r/beta/_config?view=settings")
-    );
+    assert_eq!(created.header("location"), Some("/r/beta/_config/settings"));
     let root_commits = harness.backend.commits(&root_repo.storage_key);
     assert_eq!(root_commits.len(), root_commits_before + 1);
     let root_last = root_commits
@@ -2142,36 +2137,32 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     let normal_html = normal_repo_page.text();
     assert!(!normal_html.contains("view=settings"));
     assert!(normal_html.contains("class=\"repo-tabs\""));
+    assert!(normal_html.contains("href=\"/r/acme/widget/settings\""));
+    assert!(!normal_html.contains("href=\"/r/acme/widget/rules\""));
 
     let edit_page = get(
         &harness.router,
-        "/r/acme/_config?view=edit",
+        "/r/acme/_config/settings/code",
         Some("alice-owner"),
     )
     .await?;
     assert_eq!(edit_page.status, StatusCode::OK);
     let edit_html = edit_page.text();
-    assert!(edit_html.contains("href=\"/r/acme/_config?view=settings\""));
-    let edit_index = edit_html
-        .find("> Edit</a>")
-        .ok_or_else(|| anyhow!("Edit tab missing"))?;
-    let settings_index = edit_html
-        .find("> Settings</a>")
-        .ok_or_else(|| anyhow!("Settings tab missing"))?;
-    assert!(edit_index < settings_index);
+    assert!(edit_html.contains("href=\"/r/acme/_config/settings\""));
+    assert!(edit_html.contains("id=\"grit-config-app\""));
+    assert!(!edit_html.contains("> Edit</a>"));
+    assert_eq!(edit_html.matches("> Settings</a>").count(), 1);
 
     let settings_page = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
     )
     .await?;
     assert_eq!(settings_page.status, StatusCode::OK);
     let settings_html = settings_page.text();
-    assert!(
-        settings_html.contains("class=\"repo-tab active\" href=\"/r/acme/_config?view=settings\"")
-    );
-    assert!(settings_html.contains("action=\"/r/acme/_config?view=settings\""));
+    assert!(settings_html.contains("class=\"repo-tab active\" href=\"/r/acme/_config/settings\""));
+    assert!(settings_html.contains("action=\"/r/acme/_config/settings\""));
     assert!(settings_html.contains("Organisation description"));
     assert!(settings_html.contains("Default repository visibility"));
     assert!(settings_html.contains("Default repository branch"));
@@ -2199,7 +2190,7 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
 
     let read_only = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-read"),
     )
     .await?;
@@ -2241,16 +2232,13 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     ]);
     let saved = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &body,
     )
     .await?;
     assert_eq!(saved.status, StatusCode::FOUND);
-    assert_eq!(
-        saved.header("location"),
-        Some("/r/acme/_config?view=settings")
-    );
+    assert_eq!(saved.header("location"), Some("/r/acme/_config/settings"));
     let commits = harness.backend.commits(&config_repo.storage_key);
     assert_eq!(commits.len(), commits_before + 1);
     let last = commits.last().ok_or_else(|| anyhow!("missing commit"))?;
@@ -2313,7 +2301,7 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     let commit_count = commits.len();
     let stale = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &body,
     )
@@ -2341,7 +2329,7 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     ]);
     let invalid_binding_response = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &invalid_binding,
     )
@@ -2363,7 +2351,7 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     ]);
     let invalid_branch_response = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &invalid_branch,
     )
@@ -2372,7 +2360,7 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
 
     let forbidden = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-read"),
         &invalid_branch,
     )
@@ -2390,7 +2378,7 @@ async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()
     let (harness, org) = seeded_harness().await?;
     let initial_page = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
     )
     .await?;
@@ -2428,16 +2416,13 @@ async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()
     ]);
     let saved = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &body,
     )
     .await?;
     assert_eq!(saved.status, StatusCode::FOUND, "{}", saved.text());
-    assert_eq!(
-        saved.header("location"),
-        Some("/r/acme/_config?view=settings")
-    );
+    assert_eq!(saved.header("location"), Some("/r/acme/_config/settings"));
     assert_eq!(
         harness.backend.commits(&config_repo.storage_key).len(),
         commits_before + 1
@@ -2486,7 +2471,7 @@ async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()
 
     let rendered = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
     )
     .await?;
@@ -2535,7 +2520,7 @@ async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()
     ]);
     let rejected = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &needs_action,
     )
@@ -2561,7 +2546,7 @@ async fn org_settings_grouped_binding_form_round_trips_and_clears() -> Result<()
     ]);
     let cleared = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &clear,
     )
@@ -2635,7 +2620,7 @@ async fn org_settings_bindings_show_cached_profile_metadata() -> Result<()> {
 
     let page = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
     )
     .await?;
@@ -2679,13 +2664,13 @@ async fn org_settings_immutable_releases_round_trip() -> Result<()> {
         .ok_or_else(|| anyhow!("existing repo missing"))?;
     assert!(!existing_repo.immutable_releases);
 
-    let unchecked_editor = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\">";
-    let checked_editor = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\" checked>";
-    let unchecked_reader = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\" disabled>";
+    let unchecked_editor = "<input id=\"repo.immutable_releases\" type=\"checkbox\" name=\"repo.immutable_releases\" value=\"true\">";
+    let checked_editor = "<input id=\"repo.immutable_releases\" type=\"checkbox\" name=\"repo.immutable_releases\" value=\"true\" checked>";
+    let unchecked_reader = "<input id=\"repo.immutable_releases\" type=\"checkbox\" name=\"repo.immutable_releases\" value=\"true\" disabled>";
 
     let page = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
     )
     .await?;
@@ -2702,7 +2687,7 @@ async fn org_settings_immutable_releases_round_trip() -> Result<()> {
 
     let read_only = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-read"),
     )
     .await?;
@@ -2724,7 +2709,7 @@ async fn org_settings_immutable_releases_round_trip() -> Result<()> {
     ]);
     let invalid = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &invalid_binding,
     )
@@ -2751,16 +2736,13 @@ async fn org_settings_immutable_releases_round_trip() -> Result<()> {
     ]);
     let saved = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &valid,
     )
     .await?;
     assert_eq!(saved.status, StatusCode::FOUND);
-    assert_eq!(
-        saved.header("location"),
-        Some("/r/acme/_config?view=settings")
-    );
+    assert_eq!(saved.header("location"), Some("/r/acme/_config/settings"));
     assert_eq!(
         harness.backend.commits(&config_repo.storage_key).len(),
         commits_before + 1
@@ -2810,7 +2792,7 @@ async fn org_settings_immutable_releases_round_trip() -> Result<()> {
     );
     let checked_page = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
     )
     .await?;
@@ -2832,7 +2814,7 @@ async fn org_settings_immutable_releases_round_trip() -> Result<()> {
     let commits_before_uncheck = harness.backend.commits(&config_repo.storage_key).len();
     let unsaved = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &unchecked,
     )
@@ -2871,7 +2853,7 @@ async fn org_settings_immutable_releases_round_trip() -> Result<()> {
     );
     let unchecked_page = get(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
     )
     .await?;
@@ -2896,11 +2878,11 @@ async fn org_settings_immutable_releases_respects_cas_rbac_and_mutation_gate() -
         .find_repo("acme", CONFIG_REPO)?
         .ok_or_else(|| anyhow!("acme/_config missing"))?;
     let commits_before = harness.backend.commits(&config_repo.storage_key).len();
-    let checked_editor = "<input id=\"org-immutable-releases\" type=\"checkbox\" name=\"immutable_releases\" value=\"true\" checked>";
+    let checked_editor = "<input id=\"repo.immutable_releases\" type=\"checkbox\" name=\"repo.immutable_releases\" value=\"true\" checked>";
 
     let stale = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &form_body(&[
             ("base_commit", "0000000000000000000000000000000000000000"),
@@ -2936,7 +2918,7 @@ async fn org_settings_immutable_releases_respects_cas_rbac_and_mutation_gate() -
     ]);
     let forbidden = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-read"),
         &valid,
     )
@@ -2950,7 +2932,7 @@ async fn org_settings_immutable_releases_respects_cas_rbac_and_mutation_gate() -
     harness.store.set_setting_bool("allow_mutations", false)?;
     let blocked = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &valid,
     )
@@ -2980,29 +2962,33 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
 
     let page = get(
         &harness.router,
-        "/r/_root/_config?view=settings",
+        "/r/_root/_config/settings",
         Some("alice-owner"),
     )
     .await?;
     assert_eq!(page.status, StatusCode::OK);
     let html = page.text();
-    assert!(html.contains("class=\"repo-tab active\" href=\"/r/_root/_config?view=settings\""));
+    assert!(html.contains("class=\"repo-tab active\" href=\"/r/_root/_config/settings\""));
     assert!(html.contains("Instance settings"));
-    assert!(html.contains("name=\"site_title\""));
-    assert!(html.contains("name=\"site_subtitle\""));
-    assert!(html.contains("name=\"site_description\""));
-    assert!(html.contains("name=\"allow_mutations\""));
+    assert!(html.contains("name=\"site.title\""));
+    assert!(html.contains("name=\"site.subtitle\""));
+    assert!(html.contains("name=\"site.description\""));
+    assert!(html.contains("name=\"gitops.allow_mutations\""));
     assert!(html.contains("Allow configuration changes via API / CLI / web"));
-    assert!(html.contains(
-        "When disabled, only git pushes to <code>_config</code> can change configuration."
-    ));
-    assert!(html.contains("name=\"hide_underscore_repos\""));
-    assert!(html.contains("name=\"hide_unauthorized_pages\""));
+    assert!(html.contains("When disabled, only git pushes to _config can change configuration."));
+    assert!(html.contains("name=\"display.hide_underscore_repos\""));
+    assert!(html.contains("name=\"display.hide_unauthorized_pages\""));
+    assert!(html.contains("name=\"display.repo_sidebar\""));
+    assert!(html.contains("data-ordered-list"));
+    assert!(html.contains("data-move-up"));
+    assert!(html.contains("data-move-down"));
+    assert!(html.contains("data-component=\"about\""));
+    assert!(html.contains("data-component=\"languages\""));
     assert!(html.contains("value=\"grit\""));
 
     let read_only = get(
         &harness.router,
-        "/r/_root/_config?view=settings",
+        "/r/_root/_config/settings",
         Some("alice-read"),
     )
     .await?;
@@ -3029,16 +3015,13 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
     ]);
     let saved = post_form(
         &harness.router,
-        "/r/_root/_config?view=settings",
+        "/r/_root/_config/settings",
         Some("alice-owner"),
         &body,
     )
     .await?;
     assert_eq!(saved.status, StatusCode::FOUND);
-    assert_eq!(
-        saved.header("location"),
-        Some("/r/_root/_config?view=settings")
-    );
+    assert_eq!(saved.header("location"), Some("/r/_root/_config/settings"));
     let commits = harness.backend.commits(&root_repo.storage_key);
     assert_eq!(commits.len(), commits_before + 1);
     let last = commits
@@ -3088,7 +3071,7 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
     let commit_count = commits.len();
     let stale = post_form(
         &harness.router,
-        "/r/_root/_config?view=settings",
+        "/r/_root/_config/settings",
         Some("alice-owner"),
         &body,
     )
@@ -3106,7 +3089,7 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
 
     let forbidden = post_form(
         &harness.router,
-        "/r/_root/_config?view=settings",
+        "/r/_root/_config/settings",
         Some("alice-read"),
         &form_body(&[
             ("base_commit", &head),
@@ -3140,7 +3123,7 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
     ]);
     let disabled = post_form(
         &harness.router,
-        "/r/_root/_config?view=settings",
+        "/r/_root/_config/settings",
         Some("alice-owner"),
         &disable_mutations,
     )
@@ -3154,7 +3137,7 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
     let acme_commits_before = harness.backend.commits(&acme_repo.storage_key).len();
     let blocked = post_form(
         &harness.router,
-        "/r/acme/_config?view=settings",
+        "/r/acme/_config/settings",
         Some("alice-owner"),
         &form_body(&[
             ("base_commit", "whatever"),
@@ -3169,5 +3152,313 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
         harness.backend.commits(&acme_repo.storage_key).len(),
         acme_commits_before
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_settings_wizard_reorders_and_hides_sidebar_components() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+
+    let page = get(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("Right-hand bar components"));
+    assert!(html.contains("name=\"display.repo_sidebar__order\""));
+    assert!(html.contains("id=\"display.repo_sidebar-about\""));
+    assert!(html.contains("id=\"display.repo_sidebar-contributors\""));
+    assert!(html.contains("id=\"display.repo_sidebar-releases\""));
+    assert!(html.contains("id=\"display.repo_sidebar-languages\""));
+    assert!(html.contains("id=\"display.repo_sidebar-command_line\""));
+    let default_order = [
+        "about",
+        "contributors",
+        "releases",
+        "languages",
+        "command_line",
+    ];
+    let default_positions = default_order
+        .iter()
+        .map(|component| {
+            html.find(&format!("data-component=\"{component}\""))
+                .unwrap_or_else(|| panic!("missing component {component}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        default_positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "default ordered list order incorrect"
+    );
+    for component in default_order {
+        assert!(
+            html.contains(&format!(
+                "id=\"display.repo_sidebar-{component}\" type=\"checkbox\" name=\"display.repo_sidebar\" value=\"{component}\" checked"
+            )),
+            "component {component} should be checked by default"
+        );
+    }
+
+    let (head, _) = harness.state.gitops.load_files(&root_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("root head missing"))?;
+    let saved = post_form(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &head),
+            ("display.repo_sidebar__order", "command_line"),
+            ("display.repo_sidebar__order", "contributors"),
+            ("display.repo_sidebar__order", "releases"),
+            ("display.repo_sidebar__order", "languages"),
+            ("display.repo_sidebar__order", "about"),
+            ("display.repo_sidebar", "languages"),
+            ("display.repo_sidebar", "command_line"),
+            ("display.repo_sidebar", "about"),
+        ]),
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    assert_eq!(
+        harness.state.gitops.repo_sidebar()?,
+        vec![
+            config_files::RepoSidebarComponent::CommandLine,
+            config_files::RepoSidebarComponent::Languages,
+            config_files::RepoSidebarComponent::About,
+        ]
+    );
+
+    let page = get(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    let html = page.text();
+    let ordered = [
+        "command_line",
+        "languages",
+        "about",
+        "contributors",
+        "releases",
+    ];
+    let positions = ordered
+        .iter()
+        .map(|component| {
+            html.find(&format!("data-component=\"{component}\""))
+                .unwrap_or_else(|| panic!("missing component {component}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(html.contains(
+        "id=\"display.repo_sidebar-command_line\" type=\"checkbox\" name=\"display.repo_sidebar\" value=\"command_line\" checked"
+    ));
+    assert!(html.contains(
+        "id=\"display.repo_sidebar-contributors\" type=\"checkbox\" name=\"display.repo_sidebar\" value=\"contributors\">"
+    ));
+
+    let (head, _) = harness.state.gitops.load_files(&root_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("root head missing"))?;
+    let hidden = post_form(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &head),
+            ("display.repo_sidebar__order", "about"),
+            ("display.repo_sidebar__order", "contributors"),
+            ("display.repo_sidebar__order", "releases"),
+            ("display.repo_sidebar__order", "languages"),
+            ("display.repo_sidebar__order", "command_line"),
+        ]),
+    )
+    .await?;
+    assert_eq!(hidden.status, StatusCode::FOUND);
+    assert!(harness.state.gitops.repo_sidebar()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn repo_settings_wizard_rules_and_code_focus() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "widget", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let config_repo = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme/_config missing"))?;
+
+    let repo_page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(repo_page.status, StatusCode::OK);
+    let repo_html = repo_page.text();
+    assert!(repo_html.contains("href=\"/r/acme/widget/settings\""));
+    assert!(!repo_html.contains("href=\"/r/acme/widget/rules\""));
+
+    let settings_page = get(
+        &harness.router,
+        "/r/acme/widget/settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(settings_page.status, StatusCode::OK);
+    let html = settings_page.text();
+    assert!(html.contains("class=\"repo-tab active\" href=\"/r/acme/widget/settings\""));
+    assert!(html.contains("href=\"/r/acme/widget/settings/rules\""));
+    assert!(html.contains("href=\"/r/acme/widget/settings/code?file=repos/widget.toml\""));
+    assert!(html.contains("name=\"repo.description\""));
+    assert!(html.contains("name=\"repo.visibility\""));
+    assert!(html.contains("name=\"repo.default_branch\""));
+    assert!(html.contains("name=\"repo.archived\""));
+    assert!(html.contains("name=\"repo.immutable_releases\""));
+    assert!(html.contains("data-wizard-code-only"));
+    assert!(html.contains("Not yet editable in this form"));
+
+    let read_only = get(
+        &harness.router,
+        "/r/acme/widget/settings",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(read_only.status, StatusCode::OK);
+    let read_only_html = read_only.text();
+    assert!(read_only_html.contains("Read-only"));
+    assert!(read_only_html.contains("disabled"));
+
+    let (head, _) = harness.state.gitops.load_files(&config_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("config head missing"))?;
+    let saved = post_form(
+        &harness.router,
+        "/r/acme/widget/settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &head),
+            ("repo.description", "Updated widget"),
+            ("repo.visibility", "internal"),
+            ("repo.default_branch", "trunk"),
+            ("repo.archived", "false"),
+            ("repo.archived", "true"),
+            ("repo.immutable_releases", "false"),
+            ("repo.immutable_releases", "true"),
+        ]),
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    assert_eq!(saved.header("location"), Some("/r/acme/widget/settings"));
+    let latest = harness.backend.latest_files(&config_repo.storage_key);
+    let repo_file = config_files::parse_repo_file(
+        &repo_file_path("widget"),
+        std::str::from_utf8(
+            latest
+                .get(&repo_file_path("widget"))
+                .ok_or_else(|| anyhow!("widget config missing"))?,
+        )?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(repo_file.repo.description, "Updated widget");
+    assert_eq!(repo_file.repo.visibility.as_deref(), Some("internal"));
+    assert_eq!(
+        repo_file.repo.default_branch.as_deref(),
+        Some("refs/heads/trunk")
+    );
+    assert_eq!(repo_file.repo.archived, Some(true));
+    assert_eq!(repo_file.repo.immutable_releases, Some(true));
+    let record = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+    assert_eq!(record.visibility, "internal");
+    assert_eq!(record.default_branch, "refs/heads/trunk");
+    assert!(record.archived);
+    assert!(record.immutable_releases);
+
+    let code_page = get(
+        &harness.router,
+        "/r/acme/widget/settings/code",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(code_page.status, StatusCode::OK);
+    let code_html = code_page.text();
+    assert!(code_html.contains("data-org=\"acme\""));
+    assert!(code_html.contains("data-repo=\"_config\""));
+    assert!(code_html.contains("data-initial-file=\"repos/widget.toml\""));
+    assert!(
+        code_html.contains(
+            "class=\"active\" href=\"/r/acme/widget/settings/code?file=repos/widget.toml\""
+        )
+    );
+    let custom_file = get(
+        &harness.router,
+        "/r/acme/widget/settings/code?file=defaults.toml",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert!(
+        custom_file
+            .text()
+            .contains("data-initial-file=\"defaults.toml\"")
+    );
+
+    let old_rules = get(&harness.router, "/r/acme/widget/rules", Some("alice-owner")).await?;
+    assert_eq!(old_rules.status, StatusCode::NOT_FOUND);
+    let rules_page = get(
+        &harness.router,
+        "/r/acme/widget/settings/rules",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(rules_page.status, StatusCode::OK);
+    assert!(
+        rules_page
+            .text()
+            .contains("class=\"active\" href=\"/r/acme/widget/settings/rules\"")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_settings_navigation_sidebar_and_header_links() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+
+    let landing = get(&harness.router, "/", Some("alice-owner")).await?;
+    assert_eq!(landing.status, StatusCode::OK);
+    let landing_html = landing.text();
+    assert!(!landing_html.contains("<a class=\"profile-tab\" href=\"/settings\">Settings</a>"));
+    assert!(landing_html.contains("class=\"gh-account\""));
+    assert!(!landing_html.contains("class=\"gh-account\" href=\"/settings\""));
+    assert!(landing_html.contains("<a class=\"btn btn-sm\" href=\"/settings\">Settings</a>"));
+
+    let org_page = get(&harness.router, "/orgs/acme", Some("alice-owner")).await?;
+    assert_eq!(org_page.status, StatusCode::OK);
+    let org_html = org_page.text();
+    assert!(!org_html.contains("profile-tab\" href=\"/r/acme/_config/settings\""));
+
+    let settings = get(&harness.router, "/settings", Some("alice-owner")).await?;
+    assert_eq!(settings.status, StatusCode::OK);
+    let settings_html = settings.text();
+    assert!(settings_html.contains("class=\"active\" href=\"/settings\""));
+    assert!(settings_html.contains("Configuration"));
+    assert!(settings_html.contains("href=\"/r/_root/_config/settings\">Click in menus</a>"));
+    assert!(
+        settings_html
+            .contains("href=\"/r/_root/_config/settings/code?file=config.toml\">Edit as code</a>")
+    );
+    assert!(!settings_html.contains("> Repositories</a>"));
+    assert!(!settings_html.contains(">Signed in<"));
+    assert!(settings_html.contains("Theme preferences"));
     Ok(())
 }

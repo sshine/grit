@@ -647,6 +647,12 @@ fn encode_query_value(input: &str) -> String {
 }
 
 fn code_link(code_base_url: &str, file: &str) -> String {
+    let has_file = code_base_url
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair.starts_with("file=")));
+    if has_file {
+        return escape_html(code_base_url);
+    }
     let separator = if code_base_url.contains('?') {
         "&"
     } else {
@@ -1500,11 +1506,11 @@ mod tests {
             "schema_version",
             &CURRENT_SCHEMA_VERSION,
             true,
-            "/r/acme/_config?view=settings&tab=code",
+            "/r/acme/_config/settings/code?focus=editor",
         );
         assert!(
             html.contains(
-                r#"href="/r/acme/_config?view=settings&amp;tab=code&amp;file=config.toml""#
+                r#"href="/r/acme/_config/settings/code?focus=editor&amp;file=config.toml""#
             )
         );
     }
