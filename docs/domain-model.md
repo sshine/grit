@@ -118,11 +118,10 @@ prefer the canonical term below and treat the other word as a bug.
   and one or more restrictions: `block_force_push`, `restrict_creations`,
   `restrict_updates`, `restrict_deletions`, a `branch_name_patterns` full-match
   regex allowlist for newly created branch names, or full-match commit-metadata
-  regex allowlists (`author_email`, `committer_email`, `author_name`,
-  `committer_name`, `message_subject`, `message_body`) under
-  `[rule.commit_metadata]`. A rule needs at least one target and one
-  restriction; branch-name and commit-metadata allowlists require a branch
-  target, and an active rule's branch-name allowlist must accept the
+  regex allowlists (`email` for both author and committer email addresses, and
+  `message_subject`) under `[rule.commit_metadata]`. A rule needs at least one
+  target and one restriction; branch-name and commit-metadata allowlists require
+  a branch target, and an active rule's branch-name allowlist must accept the
   repository's default branch when the rule targets it; commit-metadata
   allowlists check commits introduced by branch pushes. The action that manages
   rules is `rule:manage`. Use **rule** consistently for this object.

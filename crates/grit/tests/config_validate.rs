@@ -66,12 +66,8 @@ restrict_deletions = true
 branch_name_patterns = ["^main$", "^release/[0-9]+$"]
 
 [rule.commit_metadata]
-author_email = ["^.+@simonshine\\.dk$"]
-committer_email = ["^.+@simonshine\\.dk$"]
-author_name = ["^Simon Shine$"]
-committer_name = ["^Simon Shine$"]
+email = ["^.+@simonshine\\.dk$"]
 message_subject = ["^(feat|fix): .+"]
-message_body = ["^.+$"]
 "#;
 
 const VALID_ROOT_FILES: &[(&str, &str)] = &[
@@ -441,12 +437,8 @@ fn ensure_eq_rules(rules: &[grit::rules::RuleSpec]) -> Result<()> {
         .commit_metadata
         .as_ref()
         .ok_or_else(|| anyhow!("commit_metadata missing"))?;
-    ensure!(metadata.author_email == ["^.+@simonshine\\.dk$"]);
-    ensure!(metadata.committer_email == ["^.+@simonshine\\.dk$"]);
-    ensure!(metadata.author_name == ["^Simon Shine$"]);
-    ensure!(metadata.committer_name == ["^Simon Shine$"]);
+    ensure!(metadata.email == ["^.+@simonshine\\.dk$"]);
     ensure!(metadata.message_subject == ["^(feat|fix): .+"]);
-    ensure!(metadata.message_body == ["^.+$"]);
     Ok(())
 }
 

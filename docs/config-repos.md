@@ -147,12 +147,8 @@ restrict_deletions = true
 branch_name_patterns = ["^main$", "^release/[0-9]+$"]
 
 [rule.commit_metadata]
-author_email = ["^.+@example\\.com$"]
-committer_email = ["^.+@example\\.com$"]
-author_name = ["^Simon Shine$"]
-committer_name = ["^Simon Shine$"]
+email = ["^.+@example\\.com$"]
 message_subject = ["^(feat|fix): .+"]
-message_body = ["^.+$"]
 ```
 
 Rules files are named `rules/<name>.toml` for an existing repository and must
@@ -169,9 +165,9 @@ omitted), at least one target (`default_branch`, `branch_patterns` or
 allowlists that require a branch target and only apply to active rules. The
 branch-name allowlist constrains newly created branch names and must accept the
 repository's default branch when the active rule targets it.
-`[rule.commit_metadata]` fields are `author_email`, `committer_email`,
-`author_name`, `committer_name`, `message_subject` and `message_body`, checked
-against commits introduced by branch pushes.
+`[rule.commit_metadata]` fields are `email` (shared by author and committer
+email addresses) and `message_subject`, checked against commits introduced by
+branch pushes.
 
 Resolution order for repository settings is `repos/<name>.toml` → optional
 `extends` chain (within the same organisation) → `defaults.toml`. Inherited

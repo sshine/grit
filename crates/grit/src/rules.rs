@@ -31,14 +31,7 @@ pub const RULE_FIELDS: &[&str] = &[
     "commit_metadata",
 ];
 /// Canonical field names of a `[rule.commit_metadata]` table.
-pub const COMMIT_METADATA_FIELDS: &[&str] = &[
-    "author_email",
-    "committer_email",
-    "author_name",
-    "committer_name",
-    "message_subject",
-    "message_body",
-];
+pub const COMMIT_METADATA_FIELDS: &[&str] = &["email", "message_subject"];
 /// Rule fields whose values are arrays.
 pub const RULE_ARRAY_FIELDS: &[&str] = &[
     "branch_patterns",
@@ -94,28 +87,16 @@ impl RuleEnforcement {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CommitMetadataRule {
+    /// Shared full-match allowlist for both author and committer email addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub author_email: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub committer_email: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub author_name: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub committer_name: Vec<String>,
+    pub email: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub message_subject: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub message_body: Vec<String>,
 }
 
 impl CommitMetadataRule {
     pub fn is_empty(&self) -> bool {
-        self.author_email.is_empty()
-            && self.committer_email.is_empty()
-            && self.author_name.is_empty()
-            && self.committer_name.is_empty()
-            && self.message_subject.is_empty()
-            && self.message_body.is_empty()
+        self.email.is_empty() && self.message_subject.is_empty()
     }
 
     pub fn validate(&self, context: &str) -> Result<(), String> {
@@ -132,37 +113,22 @@ impl CommitMetadataRule {
         Ok(())
     }
 
-    fn pattern_fields(&self) -> [(&'static str, &[String]); 6] {
+    fn pattern_fields(&self) -> [(&'static str, &[String]); 2] {
         [
-            ("author_email", &self.author_email),
-            ("committer_email", &self.committer_email),
-            ("author_name", &self.author_name),
-            ("committer_name", &self.committer_name),
+            ("email", &self.email),
             ("message_subject", &self.message_subject),
-            ("message_body", &self.message_body),
         ]
     }
 
     pub fn check(&self, commit: &CommitView) -> Result<(), String> {
-        let checks: [(&str, &[String], &str); 6] = [
-            ("author email", &self.author_email, &commit.author.email),
-            (
-                "committer email",
-                &self.committer_email,
-                &commit.committer.email,
-            ),
-            ("author name", &self.author_name, &commit.author.name),
-            (
-                "committer name",
-                &self.committer_name,
-                &commit.committer.name,
-            ),
+        let checks: [(&str, &[String], &str); 3] = [
+            ("author email", &self.email, &commit.author.email),
+            ("committer email", &self.email, &commit.committer.email),
             (
                 "commit message subject",
                 &self.message_subject,
                 &commit.summary,
             ),
-            ("commit message body", &self.message_body, &commit.body),
         ];
         for (label, patterns, value) in checks {
             if patterns.is_empty() {
@@ -604,9 +570,8 @@ mod tests {
     #[test]
     fn commit_metadata_patterns_are_full_match_allowlists() {
         let metadata = CommitMetadataRule {
-            author_email: vec!["^[^@]+@simonshine\\.dk$".to_string()],
+            email: vec!["^[^@]+@simonshine\\.dk$".to_string()],
             message_subject: vec!["^(feat|fix): .+".to_string()],
-            ..CommitMetadataRule::default()
         };
         metadata.validate("rules/widget.toml").expect("valid");
         assert!(
@@ -624,6 +589,12 @@ mod tests {
                 .check(&commit("simon@simonshine.dk", "bad", ""))
                 .is_err()
         );
+        let mut mismatched_committer = commit("simon@simonshine.dk", "feat: ok", "");
+        mismatched_committer.committer.email = "other@example.com".to_string();
+        let error = metadata
+            .check(&mismatched_committer)
+            .expect_err("committer email must also match the shared allowlist");
+        assert!(error.contains("committer email"), "{error}");
     }
 
     #[test]

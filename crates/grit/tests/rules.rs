@@ -208,7 +208,7 @@ enforcement = "active"
 default_branch = true
 
 [rule.commit_metadata]
-author_email = ["^[^@]+@simonshine\\.dk$"]
+email = ["^[^@]+@simonshine\\.dk$"]
 message_subject = ["^(feat|fix): .+"]
 "#,
     )
@@ -919,7 +919,7 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
                 "restrict_deletions": true,
                 "branch_name_patterns": ["^main$"],
                 "commit_metadata": {
-                    "author_email": ["^[^@]+@simonshine\\.dk$"],
+                    "email": ["^[^@]+@simonshine\\.dk$"],
                     "message_subject": ["^(feat|fix): .+"]
                 }
             }]
@@ -956,12 +956,12 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     assert!(read_only_html.contains("Exclusions"));
     assert!(read_only_html.contains("refs/heads/release/next"));
     assert!(read_only_html.contains("Block force pushes"));
-    assert!(read_only_html.contains("Restrict creations"));
-    assert!(read_only_html.contains("Restrict updates"));
-    assert!(read_only_html.contains("Restrict deletions"));
-    assert!(read_only_html.contains("Branch name regexes"));
+    assert!(read_only_html.contains("Block creations"));
+    assert!(read_only_html.contains("Block updates"));
+    assert!(read_only_html.contains("Block deletions"));
+    assert!(read_only_html.contains("Branch name allowlist"));
     assert!(read_only_html.contains("^main$"));
-    assert!(read_only_html.contains("Commit metadata regexes"));
+    assert!(read_only_html.contains("Commit metadata allowlists"));
     assert!(read_only_html.contains("^[^@]+@simonshine\\.dk$"));
     assert!(read_only_html.contains("^(feat|fix): .+"));
     assert!(read_only_html.contains("rules/widget.toml"));
@@ -986,8 +986,31 @@ async fn rules_html_page_renders_and_manages_rules() -> Result<()> {
     assert!(manager_html.contains("Delete rule"));
     assert!(manager_html.contains("name=\"branch_patterns\""));
     assert!(manager_html.contains("name=\"branch_name_patterns\""));
-    assert!(manager_html.contains("name=\"author_email\""));
+    assert!(manager_html.contains("name=\"email\""));
     assert!(manager_html.contains("name=\"message_subject\""));
+    assert!(manager_html.contains("Branch name allowlist"));
+    assert!(manager_html.contains("Commit metadata allowlists"));
+    assert!(manager_html.contains("Block force pushes"));
+    assert!(manager_html.contains("Block creations"));
+    assert!(manager_html.contains("Block updates"));
+    assert!(manager_html.contains("Block deletions"));
+    assert!(manager_html.contains("Email address allowlist"));
+    assert!(manager_html.contains("Message subject allowlist"));
+    for removed in [
+        "name=\"author_email\"",
+        "name=\"committer_email\"",
+        "name=\"author_name\"",
+        "name=\"committer_name\"",
+        "name=\"message_body\"",
+        "Author email regexes",
+        "Committer email regexes",
+        "Message body regexes",
+    ] {
+        assert!(
+            !manager_html.contains(removed),
+            "removed rule field `{removed}` should not render"
+        );
+    }
     assert!(!manager_html.contains("Read-only"));
 
     let config_repo = harness
@@ -1455,7 +1478,7 @@ enforcement = "active"
 default_branch = true
 
 [rule.commit_metadata]
-author_email = ["^[^@]+@simonshine\\.dk$"]
+email = ["^[^@]+@simonshine\\.dk$"]
 "#,
     )
     .await?;
