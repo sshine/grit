@@ -836,6 +836,45 @@ pub fn mark_job_running(
     Ok(true)
 }
 
+/// Atomically claim a queued job for a local runner.
+///
+/// Unlike [`mark_job_running`], this refuses jobs that are already running or
+/// terminal so two local runners long-polling at once cannot both claim the
+/// same job. Local runner jobs leave `k8s_job_name` NULL so the Kubernetes
+/// daemon does not try to delete a container it does not own.
+pub fn claim_queued_job(
+    store: &Store,
+    job_id: i64,
+    runner_id: &str,
+    token_jti: &str,
+    now: i64,
+) -> Result<bool, StoreError> {
+    let mut connection = store.lock()?;
+    let transaction = connection.transaction()?;
+    let changed = transaction.execute(
+        "UPDATE workflow_jobs SET status = 'running', \
+         started_at = COALESCE(started_at, ?1), token_jti = ?2, \
+         k8s_job_name = NULL, runner_id = ?3 \
+         WHERE id = ?4 AND status = 'queued' AND cancel_requested = 0",
+        params![now, token_jti, runner_id, job_id],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let run_id: i64 = transaction.query_row(
+        "SELECT run_id FROM workflow_jobs WHERE id = ?1",
+        params![job_id],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?1) \
+         WHERE id = ?2 AND status IN ('queued', 'running')",
+        params![now, run_id],
+    )?;
+    transaction.commit()?;
+    Ok(true)
+}
+
 /// Record the JWT id of the job token issued for a job.
 pub fn set_job_token_jti(store: &Store, job_id: i64, jti: &str) -> Result<(), StoreError> {
     let connection = store.lock()?;

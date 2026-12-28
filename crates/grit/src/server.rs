@@ -22,12 +22,15 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, TokenVerifier};
+use crate::ci::local::{JobTokenIssuer, JobTokenRequest};
 use crate::ci::protocol::{
-    CancelSignal, ClaimRequest, ClaimResponse, JobReport, LogStream, ReportEvent,
+    CancelSignal, ClaimRequest, ClaimResponse, JobReport, LocalClaimResponse, LocalRunnerSpec,
+    LogStream, ReportEvent, RunnerRegistration,
 };
 use crate::ci::{store as ci_store, trigger as ci_trigger};
 use crate::config_files::{
     self, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, ROOT_ORG, RepoFile, RepoSection, RootConfigFile,
+    RunnerDefinition,
 };
 use crate::enroute::{BackendError, CreatedCommit, GitBackend, RefUpdate, RefsView, TreeView};
 use crate::gitops::{ConfigDocView, ConfigFileView, GitOps, GitOpsError};
@@ -76,6 +79,8 @@ pub struct AppState {
     pub profiles: Arc<ProfileService>,
     pub assets: AssetStore,
     pub language_scans: crate::languages::LanguageScans,
+    /// Optional Whittle-backed issuer used when a local runner claims work.
+    pub job_tokens: Option<Arc<dyn JobTokenIssuer>>,
 }
 
 impl AppState {
@@ -120,7 +125,14 @@ impl AppState {
             profiles: Arc::new(ProfileService::new()),
             assets,
             language_scans: crate::languages::LanguageScans::default(),
+            job_tokens: None,
         })
+    }
+
+    /// Attach a job-token issuer so local runners can claim queued work.
+    pub fn with_job_token_issuer(mut self, issuer: Arc<dyn JobTokenIssuer>) -> Self {
+        self.job_tokens = Some(issuer);
+        self
     }
 
     pub fn router(self) -> Router {
@@ -248,6 +260,7 @@ impl AppState {
                 "/api/v1/runner/register",
                 axum::routing::post(runner_register),
             )
+            .route("/api/v1/runner/work", axum::routing::post(runner_work))
             .route(
                 "/api/v1/orgs/{org}/repos/{repo}/runs",
                 axum::routing::get(list_ci_runs).post(create_ci_run),
@@ -528,6 +541,14 @@ impl ApiError {
     fn bad_gateway(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
+            message: message.into(),
+            www_authenticate: None,
+        }
+    }
+
+    fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
             www_authenticate: None,
         }
@@ -6100,11 +6121,204 @@ async fn runner_status(
     Ok(Json(CancelSignal { cancel }))
 }
 
+/// Authenticate a local runner caller. Local runners are trusted because they
+/// authenticate with OIDC, but registering and receiving jobs still requires
+/// `runner:manage` in at least one organisation.
+async fn authenticate_runner(state: &AppState, headers: &HeaderMap) -> Result<Identity, ApiError> {
+    let identity = authenticate_required(state, headers).await?;
+    if identity.anonymous {
+        return Err(ApiError::unauthorized("missing bearer token"));
+    }
+    let orgs = state.store.list_orgs().map_err(ApiError::from)?;
+    for org in &orgs {
+        if policy_allows(state, &identity, org, None, Action::RunnerManage, None)? {
+            return Ok(identity);
+        }
+    }
+    Err(ApiError::forbidden(
+        "local runners require the `runner:manage` action",
+    ))
+}
+
 async fn runner_register(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(_registration): Json<crate::ci::protocol::RunnerRegistration>,
+    Json(registration): Json<RunnerRegistration>,
 ) -> Result<Json<Value>, ApiError> {
-    let _identity = authenticate_required(&state, &headers).await?;
-    Ok(Json(serde_json::json!({ "registered": true })))
+    let _identity = authenticate_runner(&state, &headers).await?;
+    if registration.runner_id.trim().is_empty() {
+        return Err(ApiError::bad_request("runner_id must not be empty"));
+    }
+    if registration.display_name.trim().is_empty() {
+        return Err(ApiError::bad_request("display_name must not be empty"));
+    }
+    if registration.labels.is_empty() {
+        return Err(ApiError::bad_request(
+            "runner must accept at least one label",
+        ));
+    }
+    if registration.capacity == 0 {
+        return Err(ApiError::bad_request("runner capacity must be at least 1"));
+    }
+    Ok(Json(serde_json::json!({
+        "registered": true,
+        "runner_id": registration.runner_id,
+        "labels": registration.labels,
+        "capacity": registration.capacity,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunnerWorkQuery {
+    wait_seconds: Option<u64>,
+}
+
+async fn runner_work(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RunnerWorkQuery>,
+    Json(request): Json<ClaimRequest>,
+) -> Result<Json<LocalClaimResponse>, ApiError> {
+    let identity = authenticate_runner(&state, &headers).await?;
+    if request.runner_id.trim().is_empty() {
+        return Err(ApiError::bad_request("runner_id must not be empty"));
+    }
+    if request.labels.is_empty() {
+        return Err(ApiError::bad_request(
+            "runner must accept at least one label",
+        ));
+    }
+    let definitions = local_runner_definitions(&state)?;
+    let wait_seconds = query.wait_seconds.unwrap_or(0).min(30);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_seconds);
+    loop {
+        if let Some((assignment, runner)) =
+            try_claim_local_job(&state, &identity, &request, &definitions).await?
+        {
+            return Ok(Json(LocalClaimResponse {
+                job: Some(assignment),
+                runner: Some(runner),
+            }));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    Ok(Json(LocalClaimResponse {
+        job: None,
+        runner: None,
+    }))
+}
+
+fn local_runner_definitions(state: &AppState) -> Result<Vec<RunnerDefinition>, ApiError> {
+    let raw = state
+        .store
+        .setting_string("runner_definitions", "[]")
+        .map_err(ApiError::from)?;
+    serde_json::from_str(&raw)
+        .map_err(|error| ApiError::internal(format!("parse runner definitions setting: {error}")))
+}
+
+fn local_runner_spec(definition: &RunnerDefinition) -> LocalRunnerSpec {
+    LocalRunnerSpec {
+        name: definition.name.clone(),
+        labels: definition.labels.clone(),
+        image: definition.image.clone(),
+        pull_policy: definition.pull_policy.clone(),
+        privileged: definition.privileged,
+        cpu_limit: Some(definition.cpu_limit.clone()),
+        memory_limit: Some(definition.memory_limit.clone()),
+        timeout_seconds: definition.timeout_seconds,
+        env: definition
+            .env
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.value.clone()))
+            .collect(),
+    }
+}
+
+async fn try_claim_local_job(
+    state: &AppState,
+    identity: &Identity,
+    request: &ClaimRequest,
+    definitions: &[RunnerDefinition],
+) -> Result<Option<(crate::ci::protocol::JobAssignment, LocalRunnerSpec)>, ApiError> {
+    let Some(issuer) = state.job_tokens.as_ref() else {
+        return Err(ApiError::service_unavailable(
+            "local runner job assignment requires Whittle to be configured",
+        ));
+    };
+    let jobs = ci_store::launchable_jobs(&state.store).map_err(ApiError::from)?;
+    for job in jobs {
+        if job.runs_on.is_empty()
+            || !job
+                .runs_on
+                .iter()
+                .all(|label| request.labels.iter().any(|candidate| candidate == label))
+        {
+            continue;
+        }
+        let Some(definition) = definitions.iter().find(|definition| {
+            job.runs_on
+                .iter()
+                .all(|label| definition.labels.iter().any(|candidate| candidate == label))
+        }) else {
+            continue;
+        };
+        let Some(org) = state.store.find_org(&job.org).map_err(ApiError::from)? else {
+            continue;
+        };
+        if !policy_allows(state, identity, &org, None, Action::RunnerManage, None)? {
+            continue;
+        }
+        let ttl_seconds = job.timeout_seconds.saturating_add(600).min(24 * 3600);
+        let token = match issuer
+            .issue_job_token(&JobTokenRequest {
+                subject: format!("job:{}", job.job_id),
+                capabilities: job.capabilities.clone(),
+                ttl_seconds,
+                trace_id: Some(job.trace_id.clone()),
+            })
+            .await
+        {
+            Ok(token) => token,
+            Err(error) => {
+                return Err(ApiError::bad_gateway(format!(
+                    "issue job token for job {}: {error}",
+                    job.job_id
+                )));
+            }
+        };
+        let jti = token.jti.unwrap_or_default();
+        let claimed = ci_store::claim_queued_job(
+            &state.store,
+            job.job_id,
+            &request.runner_id,
+            &jti,
+            ci_store::unix_now(),
+        )
+        .map_err(ApiError::from)?;
+        if !claimed {
+            continue;
+        }
+        let Some(assignment) = ci_store::assignment_for_job(
+            &state.store,
+            job.job_id,
+            &state.public_url,
+            &token.token,
+            token.expires_at,
+        )
+        .map_err(ApiError::from)?
+        else {
+            continue;
+        };
+        tracing::info!(
+            job_id = job.job_id,
+            runner_id = %request.runner_id,
+            "claimed job for local runner"
+        );
+        return Ok(Some((assignment, local_runner_spec(definition))));
+    }
+    Ok(None)
 }

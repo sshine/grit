@@ -13,8 +13,14 @@ use crate::ci::workflow::{JobSpec, Workflow};
 
 /// Endpoint for runner registration.
 pub const RUNNER_REGISTER_PATH: &str = "/api/v1/runner/register";
-/// Endpoint for claiming a queued job.
+/// Endpoint for claiming a queued job using a job token.
 pub const RUNNER_CLAIM_PATH: &str = "/api/v1/runner/claim";
+/// Endpoint for a local runner to long-poll for a job matching its labels.
+///
+/// Unlike [`RUNNER_CLAIM_PATH`], this endpoint is authenticated with the
+/// caller's OIDC token carrying `runner:manage` and issues a job token for the
+/// assigned job before returning it.
+pub const RUNNER_WORK_PATH: &str = "/api/v1/runner/work";
 /// Endpoint for reporting job/step progress and logs.
 pub const RUNNER_REPORT_PATH: &str = "/api/v1/runner/report";
 /// Endpoint for polling whether a running job was cancelled.
@@ -28,6 +34,8 @@ pub const CLAIM_PATH: &str = RUNNER_CLAIM_PATH;
 pub const REPORT_PATH: &str = RUNNER_REPORT_PATH;
 /// Short alias for [`RUNNER_CANCEL_PATH`].
 pub const CANCEL_PATH: &str = RUNNER_CANCEL_PATH;
+/// Short alias for [`RUNNER_WORK_PATH`].
+pub const WORK_PATH: &str = RUNNER_WORK_PATH;
 
 /// Runner registration payload.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,6 +45,35 @@ pub struct RunnerRegistration {
     pub labels: Vec<String>,
     pub capacity: u32,
     pub version: Option<String>,
+    /// Optional declared CPU capacity for a local runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<String>,
+}
+
+/// Runner definition subset needed by a local runner to launch Podman
+/// containers for jobs matching its labels.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalRunnerSpec {
+    pub name: String,
+    pub labels: Vec<String>,
+    pub image: String,
+    pub pull_policy: String,
+    pub privileged: bool,
+    #[serde(default)]
+    pub cpu_limit: Option<String>,
+    #[serde(default)]
+    pub memory_limit: Option<String>,
+    pub timeout_seconds: u64,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Response to a local runner's long-poll for work.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalClaimResponse {
+    pub job: Option<JobAssignment>,
+    /// The matched runner definition for `job`, present whenever `job` is.
+    pub runner: Option<LocalRunnerSpec>,
 }
 
 /// Request to claim the next matching job.
@@ -331,6 +368,7 @@ mod tests {
             labels: vec!["linux".to_string(), "x86_64".to_string()],
             capacity: 4,
             version: Some("1.2.3".to_string()),
+            cpu: Some("4".to_string()),
         };
         let json = serde_json::to_string(&registration).unwrap();
         let decoded: RunnerRegistration = serde_json::from_str(&json).unwrap();
@@ -354,6 +392,24 @@ mod tests {
         let json = serde_json::to_string(&cancel).unwrap();
         let decoded: CancelSignal = serde_json::from_str(&json).unwrap();
         assert_eq!(cancel, decoded);
+
+        let local = LocalClaimResponse {
+            job: None,
+            runner: Some(LocalRunnerSpec {
+                name: "nixos".to_string(),
+                labels: vec!["nixos".to_string()],
+                image: "cr.example/runners/nixos:latest".to_string(),
+                pull_policy: "Always".to_string(),
+                privileged: true,
+                cpu_limit: Some("2".to_string()),
+                memory_limit: Some("1Gi".to_string()),
+                timeout_seconds: 10800,
+                env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
+            }),
+        };
+        let json = serde_json::to_string(&local).unwrap();
+        let decoded: LocalClaimResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(local, decoded);
     }
 
     #[test]
@@ -586,6 +642,8 @@ jobs:
         assert_eq!(RUNNER_REPORT_PATH, "/api/v1/runner/report");
         assert_eq!(RUNNER_CANCEL_PATH, "/api/v1/runner/status");
         assert_eq!(RUNNER_REGISTER_PATH, "/api/v1/runner/register");
+        assert_eq!(RUNNER_WORK_PATH, "/api/v1/runner/work");
+        assert_eq!(WORK_PATH, RUNNER_WORK_PATH);
         assert_eq!(CLAIM_PATH, RUNNER_CLAIM_PATH);
         assert_eq!(REPORT_PATH, RUNNER_REPORT_PATH);
         assert_eq!(CANCEL_PATH, RUNNER_CANCEL_PATH);

@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::SigningKey;
@@ -763,6 +766,65 @@ enum CiCommand {
         repo: String,
         run_id: i64,
     },
+    /// Run and manage a local runner that executes jobs with Podman.
+    Runner(CiRunnerArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct CiRunnerArgs {
+    #[command(subcommand)]
+    command: CiRunnerCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CiRunnerCommand {
+    /// Register a local runner and long-poll for jobs to execute with Podman.
+    Start(CiRunnerStartArgs),
+    /// Show local runner state and whether its process is alive.
+    Status(CiRunnerStatusArgs),
+    /// Stop a local runner process.
+    Stop(CiRunnerStopArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct CiRunnerStartArgs {
+    /// Runner display name; also selects the state file.
+    #[arg(long, env = "GRIT_RUNNER_NAME")]
+    name: Option<String>,
+    /// Label accepted by this runner; repeat or comma-separate.
+    #[arg(
+        long = "label",
+        env = "GRIT_RUNNER_LABELS",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    labels: Vec<String>,
+    /// Declared capacity (this milestone executes one job at a time).
+    #[arg(long, env = "GRIT_RUNNER_CAPACITY", default_value_t = 1)]
+    capacity: u32,
+    /// Optional declared CPU capacity for status and registration.
+    #[arg(long, env = "GRIT_RUNNER_CPU")]
+    cpu: Option<String>,
+    /// Detach and run in the background.
+    #[arg(long)]
+    background: bool,
+    /// Select a stored login session by issuer.
+    #[arg(long)]
+    issuer: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct CiRunnerStatusArgs {
+    /// Runner display name; omit to list all recorded local runners.
+    #[arg(long)]
+    name: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct CiRunnerStopArgs {
+    /// Runner display name; required when more than one runner is recorded.
+    #[arg(long)]
+    name: Option<String>,
 }
 
 pub async fn run() -> Result<()> {
@@ -775,6 +837,9 @@ pub async fn run() -> Result<()> {
         Command::GitCredential(args) => run_git_credential(args).await,
         Command::Config(args) => run_config(&cli.server, args).await,
         Command::Actions(args) => run_actions(args),
+        Command::Ci(CiArgs {
+            command: CiCommand::Runner(args),
+        }) => run_ci_runner(&cli.server, args).await,
         command => run_api(&cli.server, cli.allow_config_mutations, command).await,
     }
 }
@@ -2502,7 +2567,334 @@ async fn run_ci(client: &ApiClient, args: CiArgs) -> Result<()> {
             segments.push("rerun");
             client.send(Method::POST, &segments, &[], None, false).await
         }
+        CiCommand::Runner(_) => {
+            bail!("internal error: runner command is handled before API login")
+        }
     }
+}
+
+struct StoredTokenProvider {
+    http: Client,
+    issuer: Option<String>,
+}
+
+#[async_trait]
+impl crate::ci::local::AccessTokenProvider for StoredTokenProvider {
+    async fn access_token(&self) -> Result<String> {
+        valid_access_token(&self.http, self.issuer.as_deref()).await
+    }
+}
+
+async fn run_ci_runner(server: &str, args: CiRunnerArgs) -> Result<()> {
+    match args.command {
+        CiRunnerCommand::Start(args) => run_ci_runner_start(server, args).await,
+        CiRunnerCommand::Status(args) => run_ci_runner_status(args),
+        CiRunnerCommand::Stop(args) => run_ci_runner_stop(args).await,
+    }
+}
+
+fn default_runner_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "local".to_string())
+}
+
+async fn run_ci_runner_start(server: &str, args: CiRunnerStartArgs) -> Result<()> {
+    init_tracing();
+    let name = args.name.unwrap_or_else(default_runner_name);
+    if args.capacity == 0 {
+        bail!("runner capacity must be at least 1");
+    }
+    let labels = if args.labels.is_empty() {
+        vec!["local".to_string()]
+    } else {
+        args.labels
+            .into_iter()
+            .map(|label| label.trim().to_string())
+            .filter(|label| !label.is_empty())
+            .collect()
+    };
+    if labels.is_empty() {
+        bail!("runner must accept at least one non-empty --label");
+    }
+    if args.capacity > 1 {
+        tracing::warn!(
+            capacity = args.capacity,
+            "local runners execute one job at a time for now; capacity is only declared"
+        );
+    }
+    let state_path = crate::ci::local::state_file_path(&name)?;
+    if let Ok(existing) = crate::ci::local::read_runner_state(&state_path)
+        && crate::ci::local::is_process_alive(existing.pid)
+    {
+        bail!(
+            "local runner `{name}` is already running (pid {}); use `grit ci runner stop --name {name}` first",
+            existing.pid
+        );
+    }
+    if args.background && std::env::var("GRIT_RUNNER_BACKGROUND_CHILD").as_deref() != Ok("1") {
+        return spawn_background_runner(&name, &state_path).await;
+    }
+    let http = Client::new();
+    let tokens = Arc::new(StoredTokenProvider {
+        http: http.clone(),
+        issuer: args.issuer.clone(),
+    });
+    let api = Arc::new(crate::ci::local::HttpRunnerApi::new(server, tokens)?);
+    let runner_id = format!("local-{}", uuid::Uuid::new_v4().simple());
+    let mut config =
+        crate::ci::local::LocalRunnerConfig::new(server, runner_id, name.clone(), labels.clone());
+    config.capacity = args.capacity;
+    config.cpu = args.cpu.clone();
+    crate::ci::local::register_runner(api.as_ref(), &config).await?;
+    let state = crate::ci::local::RunnerState {
+        runner_id: config.runner_id.clone(),
+        name: name.clone(),
+        server: server.to_string(),
+        labels: labels.clone(),
+        capacity: args.capacity,
+        cpu: args.cpu.clone(),
+        pid: std::process::id(),
+        started_at: now_unix_secs(),
+        log_file: std::env::var_os("GRIT_RUNNER_LOG_FILE").map(PathBuf::from),
+    };
+    crate::ci::local::write_runner_state(&state)?;
+    println!(
+        "local runner `{name}` registered as {} for labels [{}] on {server}",
+        config.runner_id,
+        labels.join(", ")
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    spawn_shutdown_signal(shutdown.clone());
+    let result = crate::ci::local::run_poll_loop(
+        &config,
+        api,
+        Arc::new(crate::ci::local::TokioCommandRunner),
+        shutdown,
+    )
+    .await;
+    let _ = crate::ci::local::remove_runner_state_if_pid(&name, std::process::id());
+    if result.is_ok() {
+        println!("local runner `{name}` stopped");
+    }
+    result
+}
+
+async fn spawn_background_runner(name: &str, state_path: &Path) -> Result<()> {
+    crate::ci::local::state_dir()?;
+    let log_path = crate::ci::local::log_file_path(name)?;
+    crate::ci::local::write_private_file(&log_path, b"")?;
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("open runner log {}", log_path.display()))?;
+    let stdout = log
+        .try_clone()
+        .with_context(|| format!("clone runner log {}", log_path.display()))?;
+    let stderr = log
+        .try_clone()
+        .with_context(|| format!("clone runner log {}", log_path.display()))?;
+    let exe = std::env::current_exe().context("resolve current grit executable")?;
+    let mut command = std::process::Command::new(exe);
+    for arg in std::env::args_os().skip(1) {
+        if arg.to_str() == Some("--background") {
+            continue;
+        }
+        command.arg(arg);
+    }
+    command
+        .env("GRIT_RUNNER_BACKGROUND_CHILD", "1")
+        .env("GRIT_RUNNER_LOG_FILE", &log_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::from(stderr));
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().context("spawn background local runner")?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!(
+                "local runner exited during startup with {status}; see log {}",
+                log_path.display()
+            );
+        }
+        if let Ok(state) = crate::ci::local::read_runner_state(state_path)
+            && state.pid == pid
+        {
+            println!(
+                "local runner `{name}` started in background (pid {pid}, runner id {})",
+                state.runner_id
+            );
+            println!("state: {}", state_path.display());
+            println!("log:   {}", log_path.display());
+            println!("status: grit ci runner status --name {name}");
+            println!("follow: tail -f {}", log_path.display());
+            println!("stop:   grit ci runner stop --name {name}");
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            bail!(
+                "timed out waiting for local runner state {}; see log {}",
+                state_path.display(),
+                log_path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn spawn_shutdown_signal(shutdown: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    match terminate.as_mut() {
+                        Some(stream) => { stream.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        shutdown.store(true, Ordering::SeqCst);
+    });
+}
+
+fn runner_state_json(record: &crate::ci::local::RunnerStateRecord) -> Value {
+    json!({
+        "state_file": record.state_file,
+        "runner_id": record.state.runner_id,
+        "name": record.state.name,
+        "server": record.state.server,
+        "labels": record.state.labels,
+        "capacity": record.state.capacity,
+        "cpu": record.state.cpu,
+        "pid": record.state.pid,
+        "started_at": record.state.started_at,
+        "log_file": record.state.log_file,
+        "running": record.running(),
+    })
+}
+
+fn run_ci_runner_status(args: CiRunnerStatusArgs) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    if let Some(name) = args.name {
+        let path = crate::ci::local::state_file_path(&name)?;
+        if !path.exists() {
+            bail!(
+                "no local runner named `{name}` is recorded ({})",
+                path.display()
+            );
+        }
+        let state = crate::ci::local::read_runner_state(&path)?;
+        let record = crate::ci::local::RunnerStateRecord {
+            state_file: path,
+            state,
+        };
+        let value = runner_state_json(&record);
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&value)?)?;
+    } else {
+        let records = crate::ci::local::list_runner_states()?;
+        let values: Vec<Value> = records.iter().map(runner_state_json).collect();
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&values)?)?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+async fn run_ci_runner_stop(args: CiRunnerStopArgs) -> Result<()> {
+    let records = if let Some(name) = args.name.as_deref() {
+        let path = crate::ci::local::state_file_path(name)?;
+        if !path.exists() {
+            bail!(
+                "no local runner named `{name}` is recorded ({})",
+                path.display()
+            );
+        }
+        let state = crate::ci::local::read_runner_state(&path)?;
+        vec![crate::ci::local::RunnerStateRecord {
+            state_file: path,
+            state,
+        }]
+    } else {
+        let records = crate::ci::local::list_runner_states()?;
+        if records.is_empty() {
+            bail!("no local runner state found");
+        }
+        if records.len() > 1 {
+            let names: Vec<&str> = records
+                .iter()
+                .map(|record| record.state.name.as_str())
+                .collect();
+            bail!(
+                "multiple local runners are recorded ({}); choose one with --name",
+                names.join(", ")
+            );
+        }
+        records
+    };
+    let mut results = Vec::new();
+    for record in records {
+        let was_running = record.running();
+        if was_running {
+            crate::ci::local::terminate_process(record.state.pid)
+                .with_context(|| format!("stop local runner `{}`", record.state.name))?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while record.running() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if record.running() {
+                bail!(
+                    "local runner `{}` (pid {}) did not stop within 5 seconds",
+                    record.state.name,
+                    record.state.pid
+                );
+            }
+        }
+        match std::fs::remove_file(&record.state_file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("remove runner state {}", record.state_file.display())
+                });
+            }
+        }
+        results.push(json!({
+            "name": record.state.name,
+            "runner_id": record.state.runner_id,
+            "pid": record.state.pid,
+            "was_running": was_running,
+            "state_file": record.state_file,
+        }));
+    }
+    let mut stdout = std::io::stdout().lock();
+    let value = if results.len() == 1 {
+        results.remove(0)
+    } else {
+        Value::Array(results)
+    };
+    writeln!(stdout, "{}", serde_json::to_string_pretty(&value)?)?;
+    stdout.flush()?;
+    Ok(())
 }
 
 async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {
@@ -3107,5 +3499,85 @@ async fn run_release(client: &ApiClient, args: ReleaseArgs) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_runner_command(args: &[&str]) -> CiRunnerCommand {
+        let cli = Cli::try_parse_from(args).expect("parse CLI arguments");
+        match cli.command {
+            Command::Ci(CiArgs {
+                command: CiCommand::Runner(CiRunnerArgs { command }),
+            }) => command,
+            other => panic!("expected ci runner command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_local_runner_start_flags() {
+        let cli = Cli::try_parse_from([
+            "grit",
+            "--server",
+            "https://grit.example",
+            "ci",
+            "runner",
+            "start",
+            "--name",
+            "laptop",
+            "--label",
+            "nixos",
+            "--label",
+            "linux",
+            "--capacity",
+            "2",
+            "--cpu",
+            "4",
+            "--background",
+        ])
+        .expect("parse CLI");
+        assert_eq!(cli.server, "https://grit.example");
+        let Command::Ci(CiArgs {
+            command:
+                CiCommand::Runner(CiRunnerArgs {
+                    command: CiRunnerCommand::Start(args),
+                }),
+        }) = cli.command
+        else {
+            panic!("expected ci runner start");
+        };
+        assert_eq!(args.name.as_deref(), Some("laptop"));
+        assert_eq!(args.labels, vec!["nixos", "linux"]);
+        assert_eq!(args.capacity, 2);
+        assert_eq!(args.cpu.as_deref(), Some("4"));
+        assert!(args.background);
+        assert!(args.issuer.is_none());
+    }
+
+    #[test]
+    fn parses_comma_separated_labels_and_status_stop() {
+        let CiRunnerCommand::Start(start) =
+            parse_runner_command(&["grit", "ci", "runner", "start", "--label", "nixos,linux"])
+        else {
+            panic!("expected start");
+        };
+        assert_eq!(start.labels, vec!["nixos", "linux"]);
+        assert_eq!(start.capacity, 1);
+        assert!(!start.background);
+
+        let CiRunnerCommand::Status(status) =
+            parse_runner_command(&["grit", "ci", "runner", "status", "--name", "laptop"])
+        else {
+            panic!("expected status");
+        };
+        assert_eq!(status.name.as_deref(), Some("laptop"));
+
+        let CiRunnerCommand::Stop(stop) = parse_runner_command(&["grit", "ci", "runner", "stop"])
+        else {
+            panic!("expected stop");
+        };
+        assert!(stop.name.is_none());
     }
 }

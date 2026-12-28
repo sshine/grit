@@ -8,11 +8,23 @@ use common::{
     FAR_FUTURE, Harness, StoredCommit, add_binding, authorize_context, get, make_simple_repo,
     post_json, ref_command, repo_key,
 };
-use grit::ci::protocol::{ClaimRequest, JobReport, JobStatus, LogStream, ReportEvent, StepStatus};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use grit::ci::local::{
+    CommandEvent, CommandOutcome, CommandRunner, CommandSpec, HttpRunnerApi, LocalRunnerConfig,
+    StaticTokenProvider, register_runner, run_poll_loop,
+};
+use grit::ci::protocol::{
+    ClaimRequest, JobReport, JobStatus, LogStream, ReportEvent, RunnerRegistration, StepStatus,
+};
 use grit::ci::store as ci_store;
+use grit::config_files::RunnerDefinition;
 use grit::model::{Action, Identity, VisibilityPreset};
 use grit::proto::enroute::hook::v1alpha1 as hook;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 fn workflow_file(yaml: &str) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
@@ -953,5 +965,515 @@ async fn rerun_creates_new_run_at_same_commit() -> Result<()> {
     assert_eq!(new_run["run_number"], 2);
     assert_eq!(new_run["commit_sha"], "e".repeat(40));
     assert_eq!(new_run["event"], "workflow_dispatch");
+    Ok(())
+}
+
+fn local_runner_definition() -> RunnerDefinition {
+    RunnerDefinition {
+        name: "nixos".to_string(),
+        labels: vec!["nixos".to_string()],
+        image: "cr.example/runners/nixos:latest".to_string(),
+        pull_policy: "Always".to_string(),
+        privileged: true,
+        cpu_limit: "2".to_string(),
+        memory_limit: "1Gi".to_string(),
+        timeout_seconds: 600,
+        env: vec![grit::config_files::RunnerEnv {
+            name: "CARGO_BUILD_JOBS".to_string(),
+            value: "2".to_string(),
+        }],
+        ..RunnerDefinition::default()
+    }
+}
+
+fn set_runner_definitions(harness: &Harness) -> Result<()> {
+    harness.store.set_setting_string(
+        "runner_definitions",
+        &serde_json::to_string(&vec![local_runner_definition()])?,
+    )?;
+    Ok(())
+}
+
+async fn dispatch_ci_run(harness: &Harness) -> Result<i64> {
+    let dispatch = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/runs",
+        Some("alice-owner"),
+        &json!({}),
+    )
+    .await?;
+    assert_eq!(dispatch.status, StatusCode::CREATED, "{}", dispatch.text());
+    dispatch.json()?["run"]["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("missing run id"))
+}
+
+#[tokio::test]
+async fn local_runner_registration_claims_job_reports_and_handles_cancel() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    for action in [
+        Action::RunnerManage,
+        Action::RunnerExec,
+        Action::ContentsRead,
+    ] {
+        add_binding(
+            &harness.store,
+            &org,
+            if action == Action::RunnerManage {
+                None
+            } else {
+                Some(&repo)
+            },
+            "user:alice",
+            action,
+            None,
+        )?;
+    }
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"1".repeat(40),
+        workflow_file(SIMPLE_WORKFLOW),
+    );
+    set_runner_definitions(&harness)?;
+
+    let registration = RunnerRegistration {
+        runner_id: "local-1".to_string(),
+        display_name: "Local laptop".to_string(),
+        labels: vec!["nixos".to_string()],
+        capacity: 1,
+        version: Some("0.1.0".to_string()),
+        cpu: Some("4".to_string()),
+    };
+    let anonymous = post_json(
+        &harness.router,
+        "/api/v1/runner/register",
+        None,
+        &serde_json::to_value(&registration)?,
+    )
+    .await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let forbidden = post_json(
+        &harness.router,
+        "/api/v1/runner/register",
+        Some("alice-read"),
+        &serde_json::to_value(&registration)?,
+    )
+    .await?;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+
+    let registered = post_json(
+        &harness.router,
+        "/api/v1/runner/register",
+        Some("alice-owner"),
+        &serde_json::to_value(&registration)?,
+    )
+    .await?;
+    assert_eq!(registered.status, StatusCode::OK, "{}", registered.text());
+    assert_eq!(registered.json()?["registered"], true);
+    assert_eq!(registered.json()?["runner_id"], "local-1");
+
+    let claim = ClaimRequest {
+        runner_id: "local-1".to_string(),
+        labels: vec!["nixos".to_string()],
+        capacity: 1,
+    };
+    let empty = post_json(
+        &harness.router,
+        "/api/v1/runner/work?wait_seconds=0",
+        Some("alice-owner"),
+        &serde_json::to_value(&claim)?,
+    )
+    .await?;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert!(empty.json()?["job"].is_null());
+
+    let run_id = dispatch_ci_run(&harness).await?;
+    let polled = post_json(
+        &harness.router,
+        "/api/v1/runner/work?wait_seconds=0",
+        Some("alice-owner"),
+        &serde_json::to_value(&claim)?,
+    )
+    .await?;
+    assert_eq!(polled.status, StatusCode::OK, "{}", polled.text());
+    let body = polled.json()?;
+    let job = &body["job"];
+    let job_id = job["job_id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("missing job id"))?;
+    assert_eq!(job["org"], "acme");
+    assert_eq!(job["repo"], "widget");
+    let job_token = job["job_token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing job token"))?
+        .to_string();
+    assert!(!job_token.is_empty());
+    assert_eq!(body["runner"]["image"], "cr.example/runners/nixos:latest");
+    assert_eq!(body["runner"]["privileged"], true);
+    assert_eq!(body["runner"]["env"]["CARGO_BUILD_JOBS"], "2");
+
+    let stored_job = ci_store::get_job(&harness.store, job_id)?.expect("job");
+    assert_eq!(stored_job.status, "running");
+    assert_eq!(stored_job.runner_id.as_deref(), Some("local-1"));
+    assert!(stored_job.k8s_job_name.is_none());
+
+    // A second runner cannot claim the same running job.
+    let other = post_json(
+        &harness.router,
+        "/api/v1/runner/work?wait_seconds=0",
+        Some("alice-owner"),
+        &serde_json::to_value(&claim)?,
+    )
+    .await?;
+    assert_eq!(other.status, StatusCode::OK);
+    assert!(other.json()?["job"].is_null());
+
+    let status = get(&harness.router, "/api/v1/runner/status", Some(&job_token)).await?;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.json()?["cancel"], false);
+
+    let log_report = post_json(
+        &harness.router,
+        "/api/v1/runner/report",
+        Some(&job_token),
+        &serde_json::to_value(JobReport {
+            job_id,
+            runner_id: "local-1".to_string(),
+            event: ReportEvent::Log {
+                index: Some(0),
+                stream: LogStream::Stdout,
+                line: "hello from local runner".to_string(),
+                ts: 1,
+            },
+        })?,
+    )
+    .await?;
+    assert_eq!(log_report.status, StatusCode::OK, "{}", log_report.text());
+
+    let cancel = post_json(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/runs/{run_id}/cancel"),
+        Some("alice-owner"),
+        &json!({}),
+    )
+    .await?;
+    assert_eq!(cancel.status, StatusCode::OK, "{}", cancel.text());
+    let status = get(&harness.router, "/api/v1/runner/status", Some(&job_token)).await?;
+    assert_eq!(status.json()?["cancel"], true);
+
+    let finished = post_json(
+        &harness.router,
+        "/api/v1/runner/report",
+        Some(&job_token),
+        &serde_json::to_value(JobReport {
+            job_id,
+            runner_id: "local-1".to_string(),
+            event: ReportEvent::JobFinished {
+                status: JobStatus::Cancelled,
+                exit_code: Some(130),
+                finished_at: 2,
+            },
+        })?,
+    )
+    .await?;
+    assert_eq!(finished.status, StatusCode::OK, "{}", finished.text());
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_runner_work_long_polls_until_a_job_is_queued() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    for action in [
+        Action::RunnerManage,
+        Action::RunnerExec,
+        Action::ContentsRead,
+    ] {
+        add_binding(
+            &harness.store,
+            &org,
+            if action == Action::RunnerManage {
+                None
+            } else {
+                Some(&repo)
+            },
+            "user:alice",
+            action,
+            None,
+        )?;
+    }
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"2".repeat(40),
+        workflow_file(SIMPLE_WORKFLOW),
+    );
+    set_runner_definitions(&harness)?;
+    let router = harness.router.clone();
+    let claim = ClaimRequest {
+        runner_id: "local-wait".to_string(),
+        labels: vec!["nixos".to_string()],
+        capacity: 1,
+    };
+    let poll = tokio::spawn(async move {
+        post_json(
+            &router,
+            "/api/v1/runner/work?wait_seconds=5",
+            Some("alice-owner"),
+            &serde_json::to_value(&claim).unwrap(),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _run_id = dispatch_ci_run(&harness).await?;
+    let polled = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .expect("long poll returns")
+        .expect("poll task")?;
+    assert_eq!(polled.status, StatusCode::OK, "{}", polled.text());
+    assert_eq!(polled.json()?["job"]["job_name"], "build");
+    assert_eq!(polled.json()?["job"]["labels"], json!(["nixos"]));
+    Ok(())
+}
+
+struct RecordingCommands {
+    specs: Mutex<Vec<CommandSpec>>,
+    output: Vec<CommandEvent>,
+}
+
+#[async_trait]
+impl CommandRunner for RecordingCommands {
+    async fn run(
+        &self,
+        spec: CommandSpec,
+        events: mpsc::UnboundedSender<CommandEvent>,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<CommandOutcome> {
+        self.specs.lock().unwrap().push(spec);
+        for event in &self.output {
+            let _ = events.send(event.clone());
+        }
+        Ok(CommandOutcome {
+            exit_code: 0,
+            cancelled: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn local_runner_end_to_end_claims_executes_reports_and_stops() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    for action in [
+        Action::RunnerManage,
+        Action::RunnerExec,
+        Action::ContentsRead,
+    ] {
+        add_binding(
+            &harness.store,
+            &org,
+            if action == Action::RunnerManage {
+                None
+            } else {
+                Some(&repo)
+            },
+            "user:alice",
+            action,
+            None,
+        )?;
+    }
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"3".repeat(40),
+        workflow_file(SIMPLE_WORKFLOW),
+    );
+    set_runner_definitions(&harness)?;
+    let run_id = dispatch_ci_run(&harness).await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server_router = harness.state.clone().router();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, server_router).await;
+    });
+    let api = Arc::new(HttpRunnerApi::new(
+        format!("http://{address}"),
+        Arc::new(StaticTokenProvider("alice-owner".to_string())),
+    )?);
+    let mut config = LocalRunnerConfig::new(
+        format!("http://{address}"),
+        "local-test-runner",
+        "Local test runner",
+        vec!["nixos".to_string()],
+    );
+    config.poll_wait_seconds = 0;
+    config.poll_interval = Duration::from_millis(10);
+    config.cancel_poll_interval = Duration::from_millis(10);
+    config.max_jobs = Some(1);
+    register_runner(api.as_ref(), &config).await?;
+    let commands = Arc::new(RecordingCommands {
+        specs: Mutex::new(Vec::new()),
+        output: vec![
+            CommandEvent::Stdout("hello from container".to_string()),
+            CommandEvent::Stderr("container warning".to_string()),
+        ],
+    });
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    run_poll_loop(&config, api, commands.clone(), shutdown).await?;
+    server.abort();
+
+    {
+        let specs = commands.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].program, "podman");
+        assert!(
+            specs[0]
+                .args
+                .contains(&"cr.example/runners/nixos:latest".to_string())
+        );
+    }
+    let detail = get(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/runs/{run_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(detail.status, StatusCode::OK);
+    let detail = detail.json()?;
+    assert_eq!(detail["run"]["status"], "success");
+    assert_eq!(detail["jobs"][0]["job"]["status"], "success");
+    assert_eq!(detail["jobs"][0]["job"]["runner_id"], "local-test-runner");
+    assert_eq!(detail["jobs"][0]["steps"][0]["status"], "success");
+    let job_id = detail["jobs"][0]["job"]["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("missing job id"))?;
+    let logs = get(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/runs/{run_id}/jobs/{job_id}/logs"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(logs.status, StatusCode::OK);
+    let logs = logs.json()?["logs"].clone();
+    assert!(
+        logs.as_array()
+            .is_some_and(|logs| logs.iter().any(|log| log["line"] == "hello from container")),
+        "logs missing container stdout: {logs}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_runner_cli_writes_state_reports_status_and_stops() -> Result<()> {
+    use std::process::Command as ProcessCommand;
+
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/runner/register",
+            axum::routing::post(|| async { axum::Json(json!({"registered": true})) }),
+        )
+        .route(
+            "/api/v1/runner/work",
+            axum::routing::post(|| async { axum::Json(json!({"job": null, "runner": null})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir()?;
+    let token_store = dir.path().join("tokens.json");
+    let state_dir = dir.path().join("state");
+    let sessions = json!({
+        "https://idp.test": {
+            "issuer": "https://idp.test",
+            "client_id": "grit-cli",
+            "audience": "grit",
+            "access_token": "mock-token",
+            "refresh_token": null,
+            "expires_at": 4_102_444_800u64,
+            "token_endpoint": "http://127.0.0.1:1/token",
+            "revocation_endpoint": null,
+            "scopes": ["org:manage"]
+        }
+    });
+    std::fs::write(&token_store, serde_json::to_vec_pretty(&sessions)?)?;
+    let server_url = format!("http://{address}");
+    let grit = env!("CARGO_BIN_EXE_grit");
+    let output = ProcessCommand::new(grit)
+        .args([
+            "--server",
+            &server_url,
+            "ci",
+            "runner",
+            "start",
+            "--background",
+            "--name",
+            "bg-test",
+            "--label",
+            "nixos",
+        ])
+        .env("GRIT_TOKEN_STORE", &token_store)
+        .env("GRIT_RUNNER_STATE_DIR", &state_dir)
+        .output()?;
+    let log = std::fs::read_to_string(state_dir.join("bg-test.log")).unwrap_or_default();
+    assert!(
+        output.status.success(),
+        "background start failed: stdout={} stderr={} log={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        log
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("started in background"), "{stdout}");
+    assert!(
+        stdout.contains("grit ci runner stop --name bg-test"),
+        "{stdout}"
+    );
+    let state_file = state_dir.join("bg-test.json");
+    assert!(state_file.exists(), "state file missing: {stdout}");
+
+    let status = ProcessCommand::new(grit)
+        .args(["ci", "runner", "status", "--name", "bg-test"])
+        .env("GRIT_RUNNER_STATE_DIR", &state_dir)
+        .output()?;
+    assert!(
+        status.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(status_json["name"], "bg-test");
+    assert_eq!(status_json["running"], true);
+    assert_eq!(status_json["labels"], json!(["nixos"]));
+    let pid = status_json["pid"].as_u64().expect("pid");
+
+    let stop = ProcessCommand::new(grit)
+        .args(["ci", "runner", "stop", "--name", "bg-test"])
+        .env("GRIT_RUNNER_STATE_DIR", &state_dir)
+        .output()?;
+    assert!(
+        stop.status.success(),
+        "stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop.stdout),
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let stop_json: Value = serde_json::from_slice(&stop.stdout)?;
+    assert_eq!(stop_json["name"], "bg-test");
+    assert_eq!(stop_json["was_running"], true);
+    assert!(!state_file.exists(), "stop must remove the state file");
+    assert!(!grit::ci::local::is_process_alive(pid as u32));
+
+    let missing = ProcessCommand::new(grit)
+        .args(["ci", "runner", "status", "--name", "bg-test"])
+        .env("GRIT_RUNNER_STATE_DIR", &state_dir)
+        .output()?;
+    assert!(!missing.status.success());
+    server.abort();
     Ok(())
 }

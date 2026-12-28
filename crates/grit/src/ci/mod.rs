@@ -9,6 +9,7 @@
 //! hatch for cross-repository Whittle capability grants.
 
 pub mod actions;
+pub mod local;
 pub mod permissions;
 pub mod protocol;
 pub mod store;
@@ -30,16 +31,17 @@ pub use permissions::{
     is_ref_scoped_action, parse_grant_element, parse_permissions_value,
 };
 pub use protocol::{
-    CancelSignal, ClaimRequest, ClaimResponse, JobAssignment, JobReport, JobStatus, LogStream,
-    RUNNER_CANCEL_PATH, RUNNER_CLAIM_PATH, RUNNER_REGISTER_PATH, RUNNER_REPORT_PATH, ReportEvent,
-    ResolvedStep, RunStatus, RunnerRegistration, Status, StepStatus, resolve_steps,
+    CancelSignal, ClaimRequest, ClaimResponse, JobAssignment, JobReport, JobStatus,
+    LocalClaimResponse, LocalRunnerSpec, LogStream, RUNNER_CANCEL_PATH, RUNNER_CLAIM_PATH,
+    RUNNER_REGISTER_PATH, RUNNER_REPORT_PATH, RUNNER_WORK_PATH, ReportEvent, ResolvedStep,
+    RunStatus, RunnerRegistration, Status, StepStatus, WORK_PATH, resolve_steps,
     resolve_workflow_steps, substitute_matrix,
 };
 pub use store::{
     CreateRunInput, JobDetail, JobRecord, LaunchableJob, LogLine, NewJob, RunDetail, RunFilters,
     RunRecord, RunningJobState, StepRecord, StoredJobSpec, TerminalJob, append_log,
-    assignment_for_job, cancel_run, clear_k8s_job_name, create_run, finish_job, get_job,
-    get_job_detail, get_job_spec, get_run, get_run_detail, get_run_detail_with_logs,
+    assignment_for_job, cancel_run, claim_queued_job, clear_k8s_job_name, create_run, finish_job,
+    get_job, get_job_detail, get_job_spec, get_run, get_run_detail, get_run_detail_with_logs,
     jobs_to_cancel, latest_ci_status, launchable_jobs, list_job_logs, list_job_steps,
     list_jobs_needing_cancel, list_run_jobs, list_runs, mark_blocked_dependents, mark_job_running,
     mark_job_timed_out, mark_step_finished, mark_step_started, running_jobs, terminal_jobs,

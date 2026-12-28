@@ -84,8 +84,15 @@ impl ServerConfig {
             self.oidc_roles_claim.clone(),
             self.oidc_groups_claim.clone(),
         ));
+        let mut job_token_issuer: Option<Arc<dyn crate::ci::local::JobTokenIssuer>> = None;
         let verifier: Arc<dyn crate::auth::TokenVerifier> =
             if let Some(whittle_config) = crate::whittle::WhittleConfig::from_env() {
+                let audience = whittle_config.audience.clone();
+                let client = crate::whittle::WhittleClient::new(whittle_config.clone())
+                    .map_err(|error| format!("configure Whittle job token issuer: {error}"))?;
+                job_token_issuer = Some(Arc::new(crate::ci::local::WhittleJobTokenIssuer::new(
+                    client, audience,
+                )));
                 let whittle = Arc::new(
                     crate::whittle::WhittleVerifier::new(whittle_config)
                         .map_err(|error| format!("configure Whittle verifier: {error}"))?,
@@ -101,7 +108,7 @@ impl ServerConfig {
             EnrouteBackend::connect_lazy(&self.enroute_url)
                 .map_err(|error| format!("configure Enroute client: {error}"))?,
         );
-        AppState::new(
+        let state = AppState::new(
             store,
             verifier,
             backend,
@@ -115,6 +122,10 @@ impl ServerConfig {
             },
             self.defaults_config()?,
             assets,
-        )
+        )?;
+        Ok(match job_token_issuer {
+            Some(issuer) => state.with_job_token_issuer(issuer),
+            None => state,
+        })
     }
 }

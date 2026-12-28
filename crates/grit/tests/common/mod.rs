@@ -13,6 +13,7 @@ use ed25519_dalek::pkcs8::EncodePublicKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::{Signer as _, SigningKey};
 use grit::auth::{AuthError, TokenVerifier};
+use grit::ci::local::{IssuedJobToken, JobTokenIssuer, JobTokenRequest};
 use grit::enroute::{
     BackendError, BlobView, CommitIdentity, CommitView, CommitsView, CreatedCommit, DiffView,
     ExpectedOld, FileChange, FileChangeView, FileMode, GitBackend, IdentityView, RefUpdate,
@@ -291,6 +292,34 @@ impl TestVerifier {
             .lock()
             .expect("test verifier lock poisoned")
             .insert(subject.to_string(), claims);
+    }
+}
+
+/// In-memory job-token issuer for local runner tests: each issued token is
+/// registered in the test verifier with a `job:<id>` subject and capability
+/// scopes so the regular runner report/status endpoints accept it.
+pub struct FakeJobTokenIssuer {
+    pub verifier: Arc<TestVerifier>,
+}
+
+#[async_trait]
+impl JobTokenIssuer for FakeJobTokenIssuer {
+    async fn issue_job_token(&self, request: &JobTokenRequest) -> Result<IssuedJobToken, String> {
+        let token = format!("local-job-token-{}", request.subject);
+        let jti = format!("local-jti-{}", request.subject);
+        let mut identity = Identity::anonymous();
+        identity.anonymous = false;
+        identity.subject = request.subject.clone();
+        identity.issuer = "https://whittle.test".to_string();
+        identity.scopes = grit::whittle::capability_scopes(&request.capabilities);
+        identity.jti = Some(jti.clone());
+        identity.expires_at = Some(FAR_FUTURE);
+        self.verifier.insert(&token, identity);
+        Ok(IssuedJobToken {
+            token,
+            jti: Some(jti),
+            expires_at: Some(FAR_FUTURE),
+        })
     }
 }
 
@@ -1166,6 +1195,9 @@ impl Harness {
             assets,
         )
         .map_err(|error| anyhow!(error))?;
+        let state = state.with_job_token_issuer(Arc::new(FakeJobTokenIssuer {
+            verifier: verifier.clone(),
+        }));
         let router = state.clone().router();
         Ok(Self {
             router,
