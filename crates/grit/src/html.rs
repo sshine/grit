@@ -7413,14 +7413,12 @@ pub async fn workflow_run_page(
          <span class=\"badge\">{}</span>\
          <span class=\"ci-ref-pill\"><code>{}</code></span>\
          <span>{} <strong>{}</strong></span>\
-         <span>{}</span>\
          </div>",
         escape(ci_workflow_label(run)),
         escape(&ci_event_label(&run.event)),
         escape(&run.ref_short),
         actor_phrase,
         escape(actor),
-        relative_time_html(Some(run.created_at)),
     );
     let page_head = format!(
         "<div class=\"ci-run-page-head\">\
@@ -7872,7 +7870,7 @@ fn ci_run_row_html(org: &OrgRecord, repo: &RepoRecord, run: &RunRecord, now: i64
          <a class=\"ci-run-title\" href=\"{}\">{}</a>\
          <div class=\"ci-run-meta\">\
          <span class=\"ci-run-workflow\">{}</span>\
-         <span>#{}</span>\
+         <span class=\"ci-run-number\">#{}</span>\
          <a class=\"ci-run-sha\" href=\"{}\"><code>{}</code></a>\
          <span>{} <strong>{}</strong></span>\
          <span class=\"badge\">{}</span>\
@@ -7937,6 +7935,12 @@ fn ci_run_sidebar_html(
     }
     let commit_url = ci_commit_url(org, repo, &run.commit_sha);
     let actor = ci_actor_name(run);
+    let created = ci_timestamp_html(Some(run.created_at));
+    let created_label = if run.event == "push" {
+        "Pushed"
+    } else {
+        "Triggered"
+    };
     let started = ci_timestamp_html(run.started_at);
     let finished = ci_timestamp_html(run.finished_at);
     format!(
@@ -7953,6 +7957,7 @@ fn ci_run_sidebar_html(
          <dt>Actor</dt><dd>{}</dd>\
          <dt>Workflow</dt><dd><code>{}</code></dd>\
          <dt>Trace ID</dt><dd><code>{}</code></dd>\
+         <dt>{}</dt><dd>{}</dd>\
          <dt>Started</dt><dd>{}</dd>\
          <dt>Finished</dt><dd>{}</dd>\
          </dl></div>\
@@ -7967,6 +7972,8 @@ fn ci_run_sidebar_html(
         escape(actor),
         escape(&run.workflow_path),
         escape(&run.trace_id),
+        created_label,
+        created,
         started,
         finished,
     )

@@ -3674,9 +3674,9 @@ textarea.form-control {
 .ci-run-row {
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr) auto;
-  gap: 12px;
-  align-items: start;
-  padding: 14px 16px;
+  gap: 10px 12px;
+  align-items: center;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--border-muted);
 }
 
@@ -3689,7 +3689,8 @@ textarea.form-control {
 }
 
 .ci-run-status {
-  padding-top: 2px;
+  display: flex;
+  align-items: center;
 }
 
 .ci-status {
@@ -3771,8 +3772,8 @@ textarea.form-control {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
-  margin-top: 4px;
+  gap: 4px 8px;
+  margin-top: 2px;
   color: var(--fg-muted);
   font-size: 12px;
 }
@@ -3782,6 +3783,12 @@ textarea.form-control {
   font-weight: 600;
 }
 
+.ci-run-number {
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 700;
+}
+
 .ci-run-sha code {
   padding: 0;
   background: transparent;
@@ -3789,13 +3796,21 @@ textarea.form-control {
 }
 
 .ci-run-side {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
+  display: grid;
+  grid-template-columns: minmax(54px, auto) 108px 58px 64px;
+  align-items: center;
+  gap: 4px 12px;
   color: var(--fg-muted);
   font-size: 12px;
   white-space: nowrap;
+}
+
+.ci-run-side > span {
+  text-align: right;
+}
+
+.ci-run-side > .ci-ref-pill {
+  justify-self: start;
 }
 
 .ci-ref-pill {
@@ -4233,11 +4248,15 @@ textarea.form-control {
 
   .ci-run-side {
     grid-column: 2;
-    flex-direction: row;
+    display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: flex-start;
     gap: 6px 10px;
+  }
+
+  .ci-run-side > span {
+    text-align: left;
   }
 
   .ci-filters .ci-filter-search,
