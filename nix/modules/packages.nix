@@ -14,7 +14,10 @@
               "clocr-0.1.0" = "sha256-ZjISwvVwLyCShSmzDVRURqxprcmDDpPoyd47sQELgG0=";
             };
           };
-          nativeBuildInputs = [ buildPkgs.pkg-config ];
+          nativeBuildInputs = [
+            buildPkgs.pkg-config
+            buildPkgs.git
+          ];
           buildInputs = [
             buildPkgs.aws-lc
             buildPkgs.sqlite
@@ -46,7 +49,10 @@
           };
           cargoBuildFlags = cargoFlags;
           cargoTestFlags = cargoFlags;
-          nativeBuildInputs = [ buildPkgs.pkg-config ];
+          nativeBuildInputs = [
+            buildPkgs.pkg-config
+            buildPkgs.git
+          ];
           buildInputs = [
             buildPkgs.aws-lc
             buildPkgs.sqlite
