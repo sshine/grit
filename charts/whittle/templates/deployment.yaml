@@ -90,6 +90,17 @@ spec:
             - name: WHITTLE_BOOTSTRAP
               value: /etc/whittle/bootstrap.json
             {{- end }}
+            {{- if .Values.bootstrap.service.existingSecret }}
+            - name: WHITTLE_BOOTSTRAP_SERVICE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.bootstrap.service.existingSecret }}
+                  key: {{ .Values.bootstrap.service.secretKey }}
+            - name: WHITTLE_BOOTSTRAP_SERVICE_NAME
+              value: {{ .Values.bootstrap.service.name | quote }}
+            - name: WHITTLE_BOOTSTRAP_SERVICE_NAMESPACE
+              value: {{ .Values.bootstrap.service.namespace | quote }}
+            {{- end }}
             {{- if or .Values.admin.existingSecret .Values.admin.create }}
             - name: WHITTLE_ADMIN_TOKEN
               valueFrom:

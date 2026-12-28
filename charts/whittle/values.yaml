@@ -84,6 +84,13 @@ bootstrap:
   #     namespace: grit
   #     clientSecret: change-me
   services: []
+  # Or bootstrap one service from a single value in an existing Secret (for
+  # example a randomly generated Vault-backed Kubernetes Secret).
+  service:
+    existingSecret: ""
+    secretKey: client-secret
+    name: grit
+    namespace: grit
 
 # Reserved for the target cluster's ingress/gateway configuration.
 service:

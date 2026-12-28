@@ -198,6 +198,13 @@ service must provide `client_secret`; an existing service keeps its stored
 secret when the bootstrap entry omits it. Namespace and service names must be
 unique; the `delegation` namespace is reserved.
 
+For deployments that keep a single generated secret in a Kubernetes Secret,
+`WHITTLE_BOOTSTRAP_SERVICE_SECRET`, `WHITTLE_BOOTSTRAP_SERVICE_NAME` (default
+`grit`) and `WHITTLE_BOOTSTRAP_SERVICE_NAMESPACE` (default `name`) bootstrap
+one service from environment variables without a JSON file. The Whittle chart
+exposes this as `bootstrap.service.existingSecret` and
+`bootstrap.service.secretKey`.
+
 ## HTTP API
 
 ### Authentication

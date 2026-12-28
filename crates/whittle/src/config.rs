@@ -131,6 +131,18 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
     if let Some(path) = &args.bootstrap {
         load_bootstrap(&core, path)?;
     }
+    if let Ok(secret) = std::env::var("WHITTLE_BOOTSTRAP_SERVICE_SECRET") {
+        let secret = secret.trim();
+        if !secret.is_empty() {
+            let name = std::env::var("WHITTLE_BOOTSTRAP_SERVICE_NAME")
+                .unwrap_or_else(|_| "grit".to_string());
+            let namespace = std::env::var("WHITTLE_BOOTSTRAP_SERVICE_NAMESPACE")
+                .unwrap_or_else(|_| name.clone());
+            core.upsert_bootstrap_service(&name, Some(&namespace), Some(secret))
+                .with_context(|| format!("bootstrapping service `{name}` from environment"))?;
+            tracing::info!(service = %name, "bootstrapped service from environment");
+        }
+    }
     let state = AppState::new(core, args.admin_token.clone());
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(args.bind)
