@@ -2139,6 +2139,7 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     assert!(normal_html.contains("class=\"repo-tabs\""));
     assert!(normal_html.contains("href=\"/r/acme/widget/settings\""));
     assert!(!normal_html.contains("href=\"/r/acme/widget/rules\""));
+    assert!(!normal_html.contains("class=\"repo-tab active\" href=\"/r/acme/widget/settings\""));
 
     let edit_page = get(
         &harness.router,
@@ -2152,6 +2153,8 @@ async fn config_settings_tab_and_org_settings_wizard_commit_atomically() -> Resu
     assert!(edit_html.contains("id=\"grit-config-app\""));
     assert!(!edit_html.contains("> Edit</a>"));
     assert_eq!(edit_html.matches("> Settings</a>").count(), 1);
+    assert!(edit_html.contains("class=\"repo-tab active\" href=\"/r/acme/_config/settings\">"));
+    assert!(!edit_html.contains("class=\"repo-tab active\" href=\"/r/acme/_config?"));
 
     let settings_page = get(
         &harness.router,

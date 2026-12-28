@@ -2241,7 +2241,7 @@ pub async fn repo_settings_code_page(
         &display_repo,
         &target,
         &visible_refs,
-        "code",
+        "settings",
         "",
     );
     let sidebar = repo_settings_sidebar_html(&org, &display_repo, "code");
@@ -5943,7 +5943,7 @@ fn repo_header_html(
     let releases_active = if active == "releases" { " active" } else { "" };
     let branches_active = if active == "branches" { " active" } else { "" };
     let tags_active = if active == "tags" { " active" } else { "" };
-    let settings_active = if matches!(active, "settings" | "rules" | "code" | "edit") {
+    let settings_active = if matches!(active, "settings" | "rules") {
         " active"
     } else {
         ""
