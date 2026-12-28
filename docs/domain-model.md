@@ -175,6 +175,44 @@ prefer the canonical term below and treat the other word as a bug.
   Privileged actions are disabled by default and are rejected when resolved or
   executed unless policy explicitly opts in.
 
+## Grit Actions entities
+
+These CI entities are unrelated to authorization **actions** such as
+`contents:read`; always qualify them as **Grit Action** (or use the specific
+terms below) to avoid confusing the two.
+
+- **Grit Action** — A reusable workflow step that a workflow references with
+  `uses:`. It is declared by an **action manifest** in a repository at
+  `action.toml` or `<path>/action.toml`, ships with typed inputs, typed outputs
+  and a `runs` shape (`builtin` or `composite`), opts into `privileged` mode per
+  action (default `false`), and may carry `archived` and `deprecated` metadata
+  with migration hints. Built-in Grit Actions live in the canonical `actions/`
+  namespace and ship in lockstep with Grit; custom Grit Actions live in
+  repositories on the same Grit instance. Use **Grit Action** rather than
+  "GitHub Action" or unqualified "CI action".
+- **action reference** — `org/repo[/path]@version`, naming a Grit Action and a
+  SemVer shorthand (`@v4` floats major, `@v4.1` floats minor, `@v4.1.2` is
+  exact). The built-in `actions/*` namespace is the compatibility layer for
+  GitHub/Forgejo-style action names, and `grit/checkout` is a compatibility
+  alias for `actions/checkout`.
+- **action manifest** — The `action.toml` document declaring a Grit Action's
+  name, description, inputs, outputs, `runs` shape, privilege opt-in and
+  lifecycle metadata. Composite manifests list nested steps that reference
+  other Grit Actions.
+- **action pin file** — The TOML file `.grit/actions.pin` committing a Grit
+  Action reference to the exact SemVer `version`, Git `tag` and `sha256` content
+  `digest`. The three values form a triple binding validated against the
+  registry. Pin entries for composite actions also record immediate
+  `dependencies`, with every transitive dependency present as its own pin
+  entry. Use **action pin file** (or **pin file**), not "lock file".
+- **action registry** — The content-addressed store keyed by SHA-256 content
+  digest that implements the resolver's `ActionRegistry` interface. It maps
+  action identities to immutable releases (version, tag, digest), shares one
+  payload per digest, records repository rename and built-in compatibility
+  aliases, and can revoke a content hash in the blocklist so every resolution
+  of that content fails, including renamed forks. Built-in Grit Actions are
+  exposed through the shared built-in registry.
+
 ## Terms to avoid and their canonical replacements
 
 | Avoid / casual term | Use |
@@ -194,6 +232,9 @@ prefer the canonical term below and treat the other word as a bug.
 | parent_commit_ids walk etc. in user-facing docs | describe the **rule** and its **targets**; implementation detail belongs in `docs/wishlist.md` or code comments |
 | token permission | **token scope** |
 | code coverage / language coverage (for the GitHub-style language bar) | **language distribution** |
+| GitHub Action, CI action (unqualified) | **Grit Action** |
+| lock file (for Grit Actions) | **action pin file** (or **pin file**) |
+| action hash, content hash | **content digest** (`sha256:...`) |
 
 Pull requests and merge requests are **not** a Grit feature currently; refer to
 them only when describing deferred work in `docs/wishlist.md`. Likewise issues,

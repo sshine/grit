@@ -75,6 +75,28 @@ Enroute yet:
   introduced commits through `ListCommits`, so more composable checks need no
   Enroute extension; checks needing new repository data would.
 
+## Grit Actions deferred features
+
+Grit Actions core (manifest, action references, `.grit/actions.pin`, resolver,
+registry and `grit actions validate`/`plan`) is in place; these related
+features are deferred:
+
+- **Per-action observability** — Structured per-action logs, step timing,
+  resource usage and Grafana metrics export. Simon explicitly wants a separate
+  observability iteration after Grit Actions is designed and deployed.
+- **First-class matrix syntax** — A matrix understood by the scheduler rather
+  than only sequential runner-side expansion. Simon does not use matrix builds;
+  keep this on the wishlist rather than implementing it now.
+- **Per-action filesystem and network sandboxing** — Namespace/network
+  sandboxing beyond per-action attenuated job tokens and the privileged opt-in.
+- **Nix peer-to-peer cache backend research** — Research nix-p2p as a cache
+  backend for the cache/Nix cache actions.
+- **Custom action SDK and server-side action registry** — The core defines the
+  `ActionRegistry` interface and shared content-addressed built-in registry;
+  exposing custom repository actions through the Grit server, the SDK for
+  writing custom actions, and the settings allow-list UI are follow-up work
+  (settings/UI in G3, runtime execution in G2).
+
 ## Whittle and distributed authority
 
 Deferred ideas for running workflows through Whittle and handing out authority

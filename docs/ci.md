@@ -215,6 +215,18 @@ jobs:
 `runner:exec` action. `runner:exec` also guards cancel and rerun.
 `runner:manage` manages runner definitions and runner-level CI operations.
 
+## Grit Actions
+
+A step's `uses:` names a **Grit Action** (`org/repo[/path]@version`), not a
+permission action. Action manifests (`action.toml`), typed inputs/outputs,
+SemVer shorthand (`@v4`, `@v4.1`, `@v4.1.2`), built-in `actions/*`
+compatibility (including `actions/checkout`), the content-addressed registry,
+the `.grit/actions.pin` triple-binding pin file, resolution policies and
+warnings, and the offline `grit actions validate` / `grit actions plan` tools
+are documented in [docs/actions.md](actions.md). The resolver API in
+`crates/grit/src/actions/` is shared by planning and runtime execution so both
+validate the same pin bindings, closure, blocklist and policy statuses.
+
 ## Runner definitions
 
 `_root/_config/config.toml` may define `[[runner]]` entries. Labels in a
@@ -289,7 +301,17 @@ grit ci view --org acme --repo widget <run>
 grit ci logs --org acme --repo widget <run> [--job <id>]
 grit ci cancel --org acme --repo widget <run>
 grit ci rerun --org acme --repo widget <run>
+grit actions validate [--pin .grit/actions.pin] [--format human|json]
+grit actions plan [WORKFLOW] [--job JOB] [--pin FILE] [--format human|json]
 ```
+
+`grit actions validate` checks the pin file's version/tag/digest triple
+bindings, blocklist and composite closure. `grit actions plan` dry-runs a raw
+workflow file (or one job) through the shared action resolver, validates typed
+inputs/outputs, prints the execution graph with declared versions, resolved
+hashes, per-policy statuses and severity-sorted warnings, and exits nonzero on
+hard failures. Both exit zero when only advisory warnings remain. See
+[docs/actions.md](actions.md).
 
 ## Deferred ideas
 

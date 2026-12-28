@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod auth;
 pub mod ci;
 pub mod cli;

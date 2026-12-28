@@ -19,6 +19,10 @@ use tokio::net::TcpListener as TokioTcpListener;
 use tokio_util::io::ReaderStream;
 use url::Url;
 
+use crate::actions::{
+    ACTION_PIN_FILE, PinFile, ResolvePolicy, builtin_registry, plan_workflow, render_plan_human,
+    validate_pin_file,
+};
 use crate::config::ServerConfig;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8081";
@@ -83,6 +87,8 @@ enum Command {
     /// Inspect and control CI workflow runs.
     #[command(name = "ci")]
     Ci(CiArgs),
+    /// Validate action pin files and dry-run workflows with Grit Actions.
+    Actions(ActionsArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -653,6 +659,39 @@ enum RulesCommand {
 }
 
 #[derive(clap::Args, Debug)]
+struct ActionsArgs {
+    #[command(subcommand)]
+    command: ActionsCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ActionsCommand {
+    /// Validate the action pin file's triple bindings, blocklist and closure.
+    Validate {
+        /// Action pin file to validate.
+        #[arg(long, default_value = ACTION_PIN_FILE)]
+        pin: PathBuf,
+        /// Render detailed human diagnostics or structured JSON.
+        #[arg(long, value_enum, default_value = "human")]
+        format: ValidateFormat,
+    },
+    /// Dry-run a workflow or one job and print the execution graph tree.
+    Plan {
+        /// Workflow YAML path. Defaults to the sole file in .grit/workflows.
+        workflow: Option<PathBuf>,
+        /// Restrict planning to one job id.
+        #[arg(long)]
+        job: Option<String>,
+        /// Action pin file. Defaults to .grit/actions.pin when it exists.
+        #[arg(long)]
+        pin: Option<PathBuf>,
+        /// Render detailed human plan or structured JSON.
+        #[arg(long, value_enum, default_value = "human")]
+        format: ValidateFormat,
+    },
+}
+
+#[derive(clap::Args, Debug)]
 struct CiArgs {
     #[command(subcommand)]
     command: CiCommand,
@@ -735,6 +774,7 @@ pub async fn run() -> Result<()> {
         Command::Logout(args) => run_logout(args).await,
         Command::GitCredential(args) => run_git_credential(args).await,
         Command::Config(args) => run_config(&cli.server, args).await,
+        Command::Actions(args) => run_actions(args),
         command => run_api(&cli.server, cli.allow_config_mutations, command).await,
     }
 }
@@ -1856,7 +1896,165 @@ async fn run_api(server: &str, allow_config_mutations: bool, command: Command) -
         | Command::Login(_)
         | Command::Token(_)
         | Command::Logout(_)
-        | Command::GitCredential(_) => bail!("internal error: non-API command reached API client"),
+        | Command::GitCredential(_)
+        | Command::Actions(_) => bail!("internal error: non-API command reached API client"),
+    }
+}
+
+fn run_actions(args: ActionsArgs) -> Result<()> {
+    match args.command {
+        ActionsCommand::Validate { pin, format } => {
+            let pins = PinFile::from_path(&pin).map_err(|message| anyhow!(message))?;
+            let registry = builtin_registry();
+            let policy = ResolvePolicy::default();
+            let report = validate_pin_file(&registry, &pins, &policy);
+            match format {
+                ValidateFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    if report.has_errors() {
+                        return Err(anyhow!(
+                            "action pin validation failed with {} error(s)",
+                            report.error_count()
+                        ));
+                    }
+                }
+                ValidateFormat::Human => {
+                    if report.has_errors() {
+                        let mut stderr = std::io::stderr().lock();
+                        for diagnostic in &report.diagnostics {
+                            writeln!(stderr, "{}", diagnostic.render_human())?;
+                        }
+                        writeln!(
+                            stderr,
+                            "Action pin file `{}` is invalid ({} pin(s), {} error(s), {} warning(s)).",
+                            pin.display(),
+                            report.pins_validated,
+                            report.error_count(),
+                            report.warning_count()
+                        )?;
+                        return Err(anyhow!(
+                            "action pin validation failed with {} error(s)",
+                            report.error_count()
+                        ));
+                    }
+                    let mut stdout = std::io::stdout().lock();
+                    for diagnostic in &report.diagnostics {
+                        writeln!(stdout, "{}", diagnostic.render_human())?;
+                    }
+                    writeln!(
+                        stdout,
+                        "Action pin file `{}` is valid ({} pin(s), {} warning(s)).",
+                        pin.display(),
+                        report.pins_validated,
+                        report.warning_count()
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ActionsCommand::Plan {
+            workflow,
+            job,
+            pin,
+            format,
+        } => {
+            let workflow_path = match workflow {
+                Some(path) => path,
+                None => find_default_workflow()?,
+            };
+            let yaml = std::fs::read_to_string(&workflow_path)
+                .with_context(|| format!("read workflow `{}`", workflow_path.display()))?;
+            let pin_path = match pin {
+                Some(path) => {
+                    if !path.exists() {
+                        bail!("action pin file `{}` does not exist", path.display());
+                    }
+                    Some(path)
+                }
+                None => {
+                    let default = PathBuf::from(ACTION_PIN_FILE);
+                    if default.exists() {
+                        Some(default)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let pins = match pin_path {
+                Some(path) => Some(PinFile::from_path(&path).map_err(|message| anyhow!(message))?),
+                None => None,
+            };
+            let registry = builtin_registry();
+            let policy = ResolvePolicy::default();
+            let workflow_label = workflow_path.display().to_string();
+            let report = match plan_workflow(
+                &registry,
+                pins.as_ref(),
+                &policy,
+                &workflow_label,
+                &yaml,
+                job.as_deref(),
+            ) {
+                Ok(report) => report,
+                Err(diagnostic) => {
+                    eprintln!("{}", diagnostic.render_human());
+                    return Err(anyhow!("actions plan failed"));
+                }
+            };
+            match format {
+                ValidateFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                ValidateFormat::Human => {
+                    print!("{}", render_plan_human(&report));
+                }
+            }
+            if report.has_errors() {
+                return Err(anyhow!(
+                    "actions plan failed with {} error(s)",
+                    report.error_count()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn find_default_workflow() -> Result<PathBuf> {
+    let dir = Path::new(".grit/workflows");
+    let mut candidates = Vec::new();
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(dir)
+            .with_context(|| format!("read workflow directory `{}`", dir.display()))?
+        {
+            let path = entry?.path();
+            if path.is_file()
+                && matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("yml" | "yaml")
+                )
+            {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.sort();
+    match candidates.len() {
+        0 => Err(anyhow!(
+            "no workflow specified and `{}` contains no workflow files",
+            dir.display()
+        )),
+        1 => Ok(candidates.remove(0)),
+        _ => {
+            let names: Vec<String> = candidates
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            Err(anyhow!(
+                "multiple workflows found; specify one: {}",
+                names.join(", ")
+            ))
+        }
     }
 }
 
