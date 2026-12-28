@@ -108,7 +108,10 @@ steps inside the Job. Job tokens are short-lived Whittle capability JWTs derived
 from workflow `permissions` and intersected with the triggering actor, with no
 PATs. Jobs receive read-only access to their trigger ref and default branch by
 default and can request same-repo actions or explicit cross-repository
-capabilities.
+capabilities. `grit ci runner start` runs a local runner from a stored OIDC
+login, long-polls for jobs matching its labels and executes their steps in
+Podman containers using the matching `[[runner]]` definition; `--background`,
+`grit ci runner status` and `grit ci runner stop` manage detached runners.
 
 Whittle is a standalone capability token service in `crates/whittle` with its
 own Helm chart (`charts/whittle`). Grit dynamically registers its capability
@@ -395,6 +398,7 @@ The `grit` binary provides server and client commands:
 - `grit logout` removes stored tokens.
 - `grit git-credential` implements a git credential helper using the stored OIDC access token as the Basic password. Configure it for the forge host, for example `git config --global credential.https://grit.example.com.helper '!grit git-credential'`. When no valid stored login exists, the helper answers `quit=1` so git fails immediately instead of opening a desktop askpass window. Grit and Enroute have no SSH transport; git only uses HTTPS. A desktop askpass window on a git HTTPS URL is git prompting for Basic-auth credentials, not an SSH connection.
 - API client commands: `whoami`, `org` (including `org create`, `org rename` and `org delete`), `repo`, `config`, `bindings`, `rules` (`list`, `set`), `refs`, `commits`, `tree`, `blob`, `diff` and `release` (`create`, `list`, `view`, `edit`, `upload`, `delete`, `delete-asset` and `download`). `grit repo create` accepts `--template <repo>`, `--template-config copy|sync|none` and `--template-content` for repository templates.
+- Local CI runner commands: `grit ci runner start --name <name> --label <label> [--background]` registers with Grit using the stored login and executes jobs in Podman containers; `grit ci runner status` reports recorded state and liveness, and `grit ci runner stop` terminates a running runner. State and logs live in a protected directory under `$GRIT_RUNNER_STATE_DIR`, `$XDG_STATE_HOME/grit/runners` or `$HOME/.local/state/grit/runners`.
 
 Tokens are stored in a protected file with mode `0600`. The location is `$GRIT_TOKEN_STORE` when set, otherwise `$XDG_CONFIG_HOME/grit/tokens.json`, otherwise `$HOME/.config/grit/tokens.json`. This is a minimal protected file store, not an OS keychain yet.
 

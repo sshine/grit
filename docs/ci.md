@@ -77,6 +77,12 @@ before executing a step.
   infra/runners image built from a different Nix store. If a job step runs an
   unmodified runner image entrypoint, runner definitions still control image,
   pull policy, privileges, resources, capacity, timeout and environment.
+- **Local runner** is `grit ci runner start`. It authenticates with the stored
+  OIDC login, registers with Grit, long-polls for jobs matching its labels and
+  executes each step in a Podman container built from the matching runner
+  definition. It streams logs and step/job status to the runner report API,
+  polls for cancellation, and cleans up containers and its temporary checkout.
+  Local runners require `runner:manage` and execute one job at a time.
 - **Whittle** is the stand-alone token service that signs and attenuates the
   job tokens. Grit registers its capability schema with Whittle at startup;
   job tokens carry Grit capabilities such as
@@ -287,15 +293,26 @@ env = [{ name = "CARGO_BUILD_JOBS", value = "2" }]
 The wire types live in `crates/grit/src/ci/protocol.rs` and are JSON over the
 Grit HTTP API:
 
-- runner claims its assigned job with `POST /api/v1/runner/claim` using the job
-  token;
+- a local runner registers and long-polls with its OIDC access token:
+  - `POST /api/v1/runner/register` validates the registration and requires
+    `runner:manage`;
+  - `POST /api/v1/runner/work?wait_seconds=<n>` atomically claims the oldest
+    ready queued job whose `runs-on` labels are accepted by the runner and
+    matched by a `[[runner]]` definition, issues a job token through Whittle,
+    and returns a `LocalClaimResponse` with the job assignment and runner
+    definition subset (image, pull policy, privilege, limits, timeout and
+    environment). With `wait_seconds > 0` the request long-polls until work
+    arrives or the (maximum 30 second) wait expires.
+- a Kubernetes/in-job runner claims its assigned job with
+  `POST /api/v1/runner/claim` using the job token;
 - runner streams step transitions and log lines with
   `POST /api/v1/runner/report`;
 - runner polls `GET /api/v1/runner/status` for cancellation.
 
 The job token subject identifies the job (`job:<run>/<job>`); Grit verifies the
 Whittle signature, audience, capability and revocation before accepting
-runner reports.
+runner reports. Local runner `work` requires Grit's Whittle client to be
+configured so it can issue job tokens.
 
 Claim responses include the resolved job spec with vendored action manifests
 (`actions`), the job's granted (`capabilities`), and `allow_privileged_actions`,
@@ -324,6 +341,47 @@ namespace-scoped `batch/jobs` RBAC; `ci.rbac.create` creates the dedicated
 ServiceAccount used only by that sidecar. Grit's container keeps no
 Kubernetes API token mount.
 
+## Local runner
+
+A local runner uses the same stored OIDC login as other `grit` CLI commands
+and requires `runner:manage`. It matches jobs by accepted labels, finds the
+corresponding `[[runner]]` definition on the server, receives a short-lived job
+token for each assigned job, and executes each step in a Podman container:
+
+```
+grit --server https://grit.example login --issuer ... --client-id ... --audience ...
+grit --server https://grit.example ci runner start \
+  --name laptop --label nixos --label linux --cpu 8
+grit ci runner status --name laptop
+grit ci runner stop --name laptop
+```
+
+- `--label` may be repeated or comma-separated (default `local`); `--name`
+  defaults to `$HOSTNAME`, `--capacity` defaults to 1 and `--cpu` is an
+  optional declared capability shown in status/registration. This milestone
+  executes one job at a time per local runner, so `--capacity` above 1 is only
+  declared for now.
+- `start` is foreground by default. `--background` re-execs the runner detached,
+  writes a mode-0600 state file and mode-0600 log under
+  `$GRIT_RUNNER_STATE_DIR` (else `$XDG_STATE_HOME/grit/runners`, else
+  `$HOME/.local/state/grit/runners`) and prints how to check status, follow logs
+  and stop it. `status` prints JSON state (including whether the pid is alive);
+  `stop` sends SIGTERM and removes the state file.
+- `GRIT_RUNNER_NAME`, `GRIT_RUNNER_LABELS`, `GRIT_RUNNER_CAPACITY` and
+  `GRIT_RUNNER_CPU` provide environment equivalents; `--issuer` selects a
+  stored login session. The global `--server`/`GRIT_SERVER` selects Grit.
+- Each `run:` step is launched with `podman run --rm --name ... --pull <policy>
+  --workdir /workspace[/<working-directory>] --volume <temp>:/workspace:rw`,
+  `--privileged` only when the runner definition sets `privileged = true`,
+  optional `--cpus`/`--memory` from the runner definition limits, and merged
+  runner/job/step environment plus `GRIT_TOKEN`, `GRIT_SERVER`,
+  `GRIT_RUNNER_JOB_ID`, `GRIT_RUNNER_JOB_TOKEN` and git askpass settings.
+  `actions/checkout` (and `grit/checkout`) checks out on the host into the
+  temporary workspace. Output is streamed to `/api/v1/runner/report`, the
+  runner polls `/api/v1/runner/status` for cancellation, and cancellation
+  removes the container with `podman rm -f` and deletes the temporary
+  workspace.
+
 ## CLI
 
 ```
@@ -333,6 +391,9 @@ grit ci view --org acme --repo widget <run>
 grit ci logs --org acme --repo widget <run> [--job <id>]
 grit ci cancel --org acme --repo widget <run>
 grit ci rerun --org acme --repo widget <run>
+grit ci runner start [--name <name>] [--label <label>]... [--capacity 1] [--cpu <n>] [--background]
+grit ci runner status [--name <name>]
+grit ci runner stop [--name <name>]
 grit actions validate [--pin .grit/actions.pin] [--format human|json]
 grit actions plan [WORKFLOW] [--job JOB] [--pin FILE] [--format human|json]
 ```
@@ -350,5 +411,6 @@ hard failures. Both exit zero when only advisory warnings remain. See
 See `docs/wishlist.md` for distributed tracing/audit, Kubernetes ServiceAccount
 OIDC bootstrap identities, ZITADEL subject-token exchange at Whittle, sender
 binding, the revocation security-audit item, per-action filesystem/network
-sandboxing, cross-repository action resolution/pinning, and allow-list settings
-wiring for privileged opt-in.
+sandboxing, cross-repository action resolution/pinning, allow-list settings
+wiring for privileged opt-in, local runner concurrency and worker-pool
+auto-scaling.

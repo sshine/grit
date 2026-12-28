@@ -108,6 +108,27 @@ execution in G2; these related features are deferred:
   repository scope; narrower per-workflow allowlists or fast-forward overrides
   remain future work if the organisation/repository scopes prove too coarse.
 
+## Local runners and worker-pool scaling
+
+Deferred work around running jobs outside the in-cluster Kubernetes runner:
+
+- **Concurrent local jobs** — this milestone runs one job per local runner at
+  a time and only declares `--capacity`/`--cpu`. Future work can enforce
+  capacity, run multiple Podman job slots per runner, and map declared CPU
+  capacity onto scheduler placement.
+- **Local runner registry, heartbeats and early token revocation** —
+  registration is validated and echoed but not persisted as a live inventory,
+  and local runner job tokens expire by TTL rather than being revoked as soon
+  as the job finishes. A runner table with heartbeats, stale-runner cleanup
+  and revocation hooks would make local runners visible beside cluster
+  runners.
+- **Worker-pool Kubernetes scheduling and scale-from-zero** — extend runner
+  definitions and chart values with generic `nodeSelector`, affinity,
+  tolerations, labels/annotations and resource shapes, and show a distinct
+  "waiting for worker" state when a job matches a pool scaled to zero. The
+  autoscaler itself (KEDA or a generic cloud scaler) stays outside Grit; the
+  cluster-side groundwork is separate chart/kubenix work.
+
 ## Whittle and distributed authority
 
 Deferred ideas for running workflows through Whittle and handing out authority

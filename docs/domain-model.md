@@ -133,7 +133,11 @@ prefer the canonical term below and treat the other word as a bug.
   privilege setting, CPU/memory requests and limits, capacity, timeout and
   environment that the Grit CI daemon uses to create Kubernetes Jobs for
   matching jobs. Use **runner** for the execution target and **runner
-  definition** for its configuration entry.
+  definition** for its configuration entry. A **local runner** is a runner
+  process started from a user's OIDC login that registers through the runner
+  API, long-polls for matching jobs, receives a short-lived job token, and
+  executes the job's steps in Podman containers; it requires `runner:manage` and
+  runs one job at a time in this milestone.
 - **workflow** — A YAML workflow definition stored in `.grit/workflows/*.yml`
   in a repository. `.forgejo/workflows/` and `.github/workflows/` are fallback
   locations whose GitHub/Forgejo-style workflow YAML is translated into Grit
