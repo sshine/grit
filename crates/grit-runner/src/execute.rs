@@ -308,23 +308,25 @@ async fn perform_checkout(
         .context("create checkout directory")?;
     let git_url = assignment.git_url.as_str();
     run_git(api, step.index, &directory, askpass, &["init", "-q"]).await?;
-    run_git(
-        api,
-        step.index,
-        &directory,
-        askpass,
-        &["remote", "remove", "origin"],
-    )
-    .await
-    .ok();
-    run_git(
-        api,
-        step.index,
-        &directory,
-        askpass,
-        &["remote", "add", "origin", git_url],
-    )
-    .await?;
+    if git_has_remote_origin(&directory).await {
+        run_git(
+            api,
+            step.index,
+            &directory,
+            askpass,
+            &["remote", "set-url", "origin", git_url],
+        )
+        .await?;
+    } else {
+        run_git(
+            api,
+            step.index,
+            &directory,
+            askpass,
+            &["remote", "add", "origin", git_url],
+        )
+        .await?;
+    }
     let depth = step
         .with
         .get("fetch-depth")
@@ -368,6 +370,19 @@ async fn perform_checkout(
         .await?;
     }
     Ok(Some(0))
+}
+
+async fn git_has_remote_origin(directory: &Path) -> bool {
+    Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 async fn run_git(
