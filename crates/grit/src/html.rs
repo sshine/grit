@@ -1132,7 +1132,7 @@ pub async fn commits_page(
     let flush_group = |date: &str, group_rows: &mut String, output: &mut String| {
         if !group_rows.is_empty() {
             output.push_str(&format!(
-                "<div class=\"commit-date-group\"><div class=\"commit-date-heading\">Commits on {}</div><div class=\"file-box commit-date-box\">{}</div></div>",
+                "<div class=\"commit-date-group\"><div class=\"commit-date-heading\">Commits on {}</div>{}</div>",
                 escape(date),
                 group_rows
             ));
@@ -1212,7 +1212,7 @@ pub async fn commits_page(
     };
     let main = format!(
         "<div class=\"commits-toolbar\"><strong>Commits on <code>{}</code></strong></div>\
-         <div class=\"file-box\">{}</div>\
+         {}\
          <nav class=\"pagination\" aria-label=\"Pagination\">{}<span class=\"toolbar-meta\">Page {}</span>{}</nav>",
         escape(&ref_label(target.spec())),
         rows,
