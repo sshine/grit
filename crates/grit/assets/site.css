@@ -2845,6 +2845,38 @@ textarea.form-control {
     white-space: normal;
   }
 
+  .directory-box .file-row {
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+  }
+
+  .directory-box .file-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .directory-box .file-commit {
+    display: none;
+  }
+
+  .directory-box .file-time {
+    grid-column: 3;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .directory-box .file-list-header .commit-summary {
+    display: none;
+  }
+
+  .directory-box .file-list-header .commit-meta {
+    flex: 1 1 100%;
+  }
+
+  .directory-box .file-list-header .commit-count {
+    margin-left: auto;
+  }
+
   .theme-grid {
     grid-template-columns: minmax(0, 1fr);
   }

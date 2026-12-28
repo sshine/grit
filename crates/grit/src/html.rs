@@ -6078,7 +6078,7 @@ fn file_box_html(
     };
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
     let mut output = format!(
-        "<div class=\"file-box\"><div class=\"file-list-header\">\
+        "<div class=\"file-box directory-box\"><div class=\"file-list-header\">\
          {}<span class=\"commit-author\">{}</span>\
          <span class=\"commit-summary\">{}</span>\
          <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span><span>{}</span><span class=\"commit-count\"><a href=\"{}\">{}</a></span></span>\
