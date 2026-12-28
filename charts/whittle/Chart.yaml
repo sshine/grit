@@ -2,8 +2,8 @@ apiVersion: v2
 name: whittle
 description: Standalone capability token service for Grit and companion services
 type: application
-version: 0.1.33
-appVersion: "0.1.33"
+version: 0.1.34
+appVersion: "0.1.34"
 keywords:
   - tokens
   - capability
