@@ -1491,6 +1491,11 @@ fn schema_check_runners(check: &mut SchemaCheck<'_>, table: &DeTable<'_>) {
                 "memory_limit",
                 "capacity",
                 "timeout_seconds",
+                "node_selector",
+                "affinity",
+                "tolerations",
+                "pod_labels",
+                "pod_annotations",
                 "env",
             ],
             Some(&parent),
@@ -1506,7 +1511,123 @@ fn schema_check_runners(check: &mut SchemaCheck<'_>, table: &DeTable<'_>) {
         }
         let _ = integer_field(check, runner_table, "capacity", false, &parent, None);
         let _ = integer_field(check, runner_table, "timeout_seconds", false, &parent, None);
+        for field in ["node_selector", "pod_labels", "pod_annotations"] {
+            schema_check_string_map(check, runner_table, field, &parent);
+        }
+        if let Some(entry) = runner_table.get("affinity")
+            && entry.get_ref().as_table().is_none()
+        {
+            check.push(
+                "config::wrong-type",
+                format!(
+                    "`{parent}.affinity` must be a table, found {}",
+                    entry.get_ref().type_str()
+                ),
+                Some(entry.span()),
+                Some("declare affinity under `[runner.affinity]`".to_string()),
+            );
+        }
+        schema_check_runner_tolerations(check, runner_table, &parent);
         schema_check_runner_env(check, runner_table, &parent);
+    }
+}
+
+fn schema_check_string_map(
+    check: &mut SchemaCheck<'_>,
+    table: &DeTable<'_>,
+    key: &str,
+    parent: &str,
+) {
+    let Some(entry) = table.get(key) else {
+        return;
+    };
+    let Some(inner) = entry.get_ref().as_table() else {
+        check.push(
+            "config::wrong-type",
+            format!(
+                "`{}` must be a table of strings, found {}",
+                field_path(parent, key),
+                entry.get_ref().type_str()
+            ),
+            Some(entry.span()),
+            Some(format!("declare `{key}` under `[{parent}.{key}]`")),
+        );
+        return;
+    };
+    for (field, value) in inner {
+        if value.get_ref().as_str().is_none() {
+            let name: &str = field.get_ref().as_ref();
+            check.push(
+                "config::wrong-type",
+                format!(
+                    "`{}.{key}.{name}` must be a string, found {}",
+                    parent,
+                    value.get_ref().type_str()
+                ),
+                Some(value.span()),
+                Some(format!("`{key}` values must be strings")),
+            );
+        }
+    }
+}
+
+fn schema_check_runner_tolerations(
+    check: &mut SchemaCheck<'_>,
+    runner_table: &DeTable<'_>,
+    parent: &str,
+) {
+    let Some(entry) = runner_table.get("tolerations") else {
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        check.push(
+            "config::wrong-type",
+            format!(
+                "`{parent}.tolerations` must be an array of tables, found {}",
+                entry.get_ref().type_str()
+            ),
+            Some(entry.span()),
+            Some("declare tolerations with `[[runner.tolerations]]`".to_string()),
+        );
+        return;
+    };
+    for (index, item) in array.iter().enumerate() {
+        let toleration_parent = format!("{parent}.tolerations[{index}]");
+        let Some(toleration_table) = item.get_ref().as_table() else {
+            check.push(
+                "config::wrong-type",
+                format!(
+                    "`{toleration_parent}` must be a table, found {}",
+                    item.get_ref().type_str()
+                ),
+                Some(item.span()),
+                Some("declare each toleration as a `[[runner.tolerations]]` table".to_string()),
+            );
+            continue;
+        };
+        check.unknown_fields(
+            toleration_table,
+            &["key", "operator", "value", "effect", "toleration_seconds"],
+            Some(&toleration_parent),
+        );
+        for field in ["key", "operator", "value", "effect"] {
+            let _ = string_field(
+                check,
+                toleration_table,
+                field,
+                false,
+                &toleration_parent,
+                None,
+            );
+        }
+        let _ = integer_field(
+            check,
+            toleration_table,
+            "toleration_seconds",
+            false,
+            &toleration_parent,
+            None,
+        );
     }
 }
 
@@ -4604,6 +4725,80 @@ name = "empty"
                 report.is_valid(),
                 parsed_ok,
                 "validation drifted for source:\n{source}\nreport:\n{}",
+                report.render_human()
+            );
+        }
+    }
+
+    #[test]
+    fn runner_scheduling_schema_accepts_fields_and_reports_wrong_types() {
+        let valid_runner = r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+
+[[runner]]
+name = "nixos-pool"
+labels = ["nixos"]
+image = "image:latest"
+
+[runner.node_selector]
+"kubernetes.io/os" = "linux"
+
+[runner.pod_labels]
+pool = "nixos"
+
+[runner.pod_annotations]
+example = "yes"
+
+[[runner.tolerations]]
+key = "dedicated"
+operator = "Equal"
+value = "nixos"
+effect = "NoSchedule"
+toleration_seconds = 60
+
+[runner.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution]
+foo = "bar"
+"#;
+        let mut files = root_files();
+        files.insert(ROOT_CONFIG_FILE.to_string(), valid_runner.to_string());
+        let report = validate_config_files(ConfigKind::Root, &files);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let cases = [
+            (
+                "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\nnode_selector = \"bad\"\n",
+                "`runner[0].node_selector` must be a table of strings",
+            ),
+            (
+                "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n[runner.pod_labels]\npool = 1\n",
+                "`runner[0].pod_labels.pool` must be a string",
+            ),
+            (
+                "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\naffinity = \"bad\"\n",
+                "`runner[0].affinity` must be a table",
+            ),
+            (
+                "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n[[runner.tolerations]]\ntoleration_seconds = \"soon\"\n",
+                "`runner[0].tolerations[0].toleration_seconds` must be an integer",
+            ),
+        ];
+        for (runner, expected) in cases {
+            let mut files = root_files();
+            files.insert(
+                ROOT_CONFIG_FILE.to_string(),
+                format!(
+                    "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n{runner}"
+                ),
+            );
+            let report = validate_config_files(ConfigKind::Root, &files);
+            assert!(
+                report.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "config::wrong-type" && diagnostic.message.contains(expected)
+                }),
+                "missing `{expected}` for:\n{runner}\n{}",
                 report.render_human()
             );
         }

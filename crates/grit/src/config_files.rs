@@ -270,7 +270,11 @@ pub struct RootConfigFile {
 /// One runner definition in `_root/_config/config.toml`.
 ///
 /// A runner definition maps a workflow job's `runs-on` labels to the container
-/// image, resources, capacity and environment Whittle uses to execute it.
+/// image, resources, capacity, environment and generic Kubernetes scheduling
+/// fields the Grit CI daemon uses to execute it. The scheduling fields are
+/// cluster-agnostic: they name node selectors, affinities, tolerations and pod
+/// labels/annotations that an operator or an external pool autoscaler can
+/// match without Grit knowing about a particular cluster.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerDefinition {
@@ -295,6 +299,38 @@ pub struct RunnerDefinition {
     pub timeout_seconds: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<RunnerEnv>,
+    /// Kubernetes `nodeSelector` applied to the job pod.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_selector: BTreeMap<String, String>,
+    /// Free-form Kubernetes `affinity` applied to the job pod. Top-level keys
+    /// are `nodeAffinity`, `podAffinity` and `podAntiAffinity`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub affinity: BTreeMap<String, serde_json::Value>,
+    /// Kubernetes `tolerations` applied to the job pod.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tolerations: Vec<RunnerToleration>,
+    /// Extra labels merged onto the job pod template. Generated Grit labels
+    /// take precedence over entries with the same key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pod_labels: BTreeMap<String, String>,
+    /// Annotations added to the job pod template.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pod_annotations: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerToleration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toleration_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +383,11 @@ impl Default for RunnerDefinition {
             capacity: default_capacity(),
             timeout_seconds: default_timeout_seconds(),
             env: Vec::new(),
+            node_selector: BTreeMap::new(),
+            affinity: BTreeMap::new(),
+            tolerations: Vec::new(),
+            pod_labels: BTreeMap::new(),
+            pod_annotations: BTreeMap::new(),
         }
     }
 }
@@ -1020,6 +1061,80 @@ pub fn runner_definition_errors(runners: &[RunnerDefinition]) -> Vec<(usize, Str
                     index,
                     format!(
                         "{prefix}: {field} must be a non-empty Kubernetes quantity, got `{value}`"
+                    ),
+                ));
+            }
+        }
+
+        for (field, map) in [
+            ("node_selector", &runner.node_selector),
+            ("pod_labels", &runner.pod_labels),
+            ("pod_annotations", &runner.pod_annotations),
+        ] {
+            for key in map.keys() {
+                if key.trim().is_empty() {
+                    errors.push((index, format!("{prefix}: {field} key must not be empty")));
+                }
+            }
+        }
+        for (key, value) in &runner.affinity {
+            if !matches!(
+                key.as_str(),
+                "nodeAffinity" | "podAffinity" | "podAntiAffinity"
+            ) {
+                errors.push((
+                    index,
+                    format!(
+                        "{prefix}: affinity key `{key}` must be nodeAffinity, podAffinity or podAntiAffinity"
+                    ),
+                ));
+            }
+            if !value.is_object() {
+                errors.push((index, format!("{prefix}: affinity `{key}` must be a table")));
+            }
+        }
+        for (toleration_index, toleration) in runner.tolerations.iter().enumerate() {
+            let operator = toleration.operator.as_deref().unwrap_or("Equal");
+            if !matches!(operator, "Equal" | "Exists") {
+                errors.push((
+                    index,
+                    format!(
+                        "{prefix}: tolerations[{toleration_index}].operator must be Equal or Exists, got `{operator}`"
+                    ),
+                ));
+            }
+            let key_is_empty = toleration
+                .key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty());
+            if key_is_empty && operator != "Exists" {
+                errors.push((
+                    index,
+                    format!(
+                        "{prefix}: tolerations[{toleration_index}].key must not be empty unless operator is Exists"
+                    ),
+                ));
+            }
+            if operator == "Exists"
+                && toleration
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+            {
+                errors.push((
+                    index,
+                    format!(
+                        "{prefix}: tolerations[{toleration_index}].value must be empty when operator is Exists"
+                    ),
+                ));
+            }
+            if let Some(effect) = toleration.effect.as_deref()
+                && !matches!(effect, "NoSchedule" | "PreferNoSchedule" | "NoExecute")
+            {
+                errors.push((
+                    index,
+                    format!(
+                        "{prefix}: tolerations[{toleration_index}].effect must be NoSchedule, PreferNoSchedule or NoExecute, got `{effect}`"
                     ),
                 ));
             }
@@ -2129,6 +2244,124 @@ value = "experimental-features = nix-command flakes"
         assert_eq!(minimal.runner[0].memory_limit, "1Gi");
         assert_eq!(minimal.runner[0].capacity, 1);
         assert_eq!(minimal.runner[0].timeout_seconds, 10800);
+        assert!(minimal.runner[0].node_selector.is_empty());
+        assert!(minimal.runner[0].affinity.is_empty());
+        assert!(minimal.runner[0].tolerations.is_empty());
+        assert!(minimal.runner[0].pod_labels.is_empty());
+        assert!(minimal.runner[0].pod_annotations.is_empty());
+    }
+
+    #[test]
+    fn parses_renders_and_validates_runner_worker_pool_fields() {
+        let parsed = parse_root_config(
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+
+[[runner]]
+name = "nixos-pool"
+labels = ["nixos", "pool"]
+image = "registry.example/grit-runner:latest"
+capacity = 2
+timeout_seconds = 7200
+
+[runner.node_selector]
+"kubernetes.io/os" = "linux"
+"grit.shine.town/pool" = "nixos"
+
+[[runner.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms]]
+matchExpressions = [{ key = "grit.shine.town/pool", operator = "In", values = ["nixos"] }]
+
+[[runner.tolerations]]
+key = "dedicated"
+operator = "Equal"
+value = "nixos"
+effect = "NoSchedule"
+toleration_seconds = 60
+
+[[runner.tolerations]]
+operator = "Exists"
+
+[runner.pod_labels]
+"grit.shine.town/pool" = "nixos"
+
+[runner.pod_annotations]
+"example.com/pool" = "nixos"
+"#,
+        )
+        .expect("root config with worker-pool runner definition");
+        assert_eq!(parsed.runner.len(), 1);
+        let runner = &parsed.runner[0];
+        assert_eq!(
+            runner.node_selector,
+            BTreeMap::from([
+                ("grit.shine.town/pool".to_string(), "nixos".to_string()),
+                ("kubernetes.io/os".to_string(), "linux".to_string()),
+            ])
+        );
+        assert_eq!(
+            runner.affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+                [0]["matchExpressions"][0]["values"][0],
+            "nixos"
+        );
+        assert_eq!(
+            runner.pod_labels,
+            BTreeMap::from([("grit.shine.town/pool".to_string(), "nixos".to_string())])
+        );
+        assert_eq!(
+            runner.pod_annotations,
+            BTreeMap::from([("example.com/pool".to_string(), "nixos".to_string())])
+        );
+        assert_eq!(
+            runner.tolerations,
+            vec![
+                RunnerToleration {
+                    key: Some("dedicated".to_string()),
+                    operator: Some("Equal".to_string()),
+                    value: Some("nixos".to_string()),
+                    effect: Some("NoSchedule".to_string()),
+                    toleration_seconds: Some(60),
+                },
+                RunnerToleration {
+                    operator: Some("Exists".to_string()),
+                    ..RunnerToleration::default()
+                },
+            ]
+        );
+
+        let rendered = render_root_config(&parsed).expect("render worker-pool runner");
+        let reparsed = parse_root_config(&rendered).expect("reparse rendered worker-pool runner");
+        assert_eq!(reparsed.runner, parsed.runner);
+    }
+
+    #[test]
+    fn runner_definition_json_defaults_and_omits_empty_scheduling_fields() {
+        let legacy = r#"[{"name":"linux","labels":["linux"],"image":"image:latest","pull_policy":"Always","privileged":false,"cpu_request":"500m","memory_request":"1Gi","cpu_limit":"2","memory_limit":"1Gi","capacity":1,"timeout_seconds":10800}]"#;
+        let parsed: Vec<RunnerDefinition> =
+            serde_json::from_str(legacy).expect("legacy runner_definitions JSON");
+        assert_eq!(parsed.len(), 1);
+        let runner = &parsed[0];
+        assert_eq!(runner.name, "linux");
+        assert_eq!(runner.pull_policy, "Always");
+        assert!(runner.node_selector.is_empty());
+        assert!(runner.affinity.is_empty());
+        assert!(runner.tolerations.is_empty());
+        assert!(runner.pod_labels.is_empty());
+        assert!(runner.pod_annotations.is_empty());
+
+        let rendered = serde_json::to_string(&parsed).expect("serialize runner definitions");
+        let unreparsed: Vec<RunnerDefinition> =
+            serde_json::from_str(&rendered).expect("reparse runner definitions JSON");
+        assert_eq!(unreparsed, parsed);
+        let value: serde_json::Value =
+            serde_json::from_str(&rendered).expect("runner definitions JSON value");
+        assert!(value[0].get("node_selector").is_none());
+        assert!(value[0].get("affinity").is_none());
+        assert!(value[0].get("tolerations").is_none());
+        assert!(value[0].get("pod_labels").is_none());
+        assert!(value[0].get("pod_annotations").is_none());
     }
 
     #[test]
@@ -2213,6 +2446,34 @@ value = "experimental-features = nix-command flakes"
             "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner.env]]\nname = \"FOO\"\nvalue = \"1\"\n\n[[runner.env]]\nname = \"FOO\"\nvalue = \"2\"\n",
             "duplicate env var `FOO`",
         );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner.tolerations]]\nkey = \"dedicated\"\noperator = \"Maybe\"\n",
+            "operator must be Equal or Exists",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner.tolerations]]\nvalue = \"nixos\"\n",
+            "key must not be empty unless operator is Exists",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner.tolerations]]\noperator = \"Exists\"\nvalue = \"nixos\"\n",
+            "value must be empty when operator is Exists",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner.tolerations]]\nkey = \"dedicated\"\neffect = \"Sometimes\"\n",
+            "effect must be NoSchedule, PreferNoSchedule or NoExecute",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[runner.affinity.unsupportedAffinity]\nfoo = \"bar\"\n",
+            "affinity key `unsupportedAffinity` must be nodeAffinity, podAffinity or podAntiAffinity",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[runner.affinity]\nnodeAffinity = \"nope\"\n",
+            "affinity `nodeAffinity` must be a table",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[runner.node_selector]\n\"\" = \"linux\"\n",
+            "node_selector key must not be empty",
+        );
     }
 
     #[test]
@@ -2224,6 +2485,33 @@ value = "experimental-features = nix-command flakes"
             image: "registry.example/runner:latest".to_string(),
             privileged: true,
             capacity: 2,
+            node_selector: BTreeMap::from([("kubernetes.io/os".to_string(), "linux".to_string())]),
+            affinity: BTreeMap::from([(
+                "nodeAffinity".to_string(),
+                serde_json::json!({
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{
+                            "matchExpressions": [{
+                                "key": "kubernetes.io/os",
+                                "operator": "In",
+                                "values": ["linux"],
+                            }],
+                        }],
+                    },
+                }),
+            )]),
+            tolerations: vec![RunnerToleration {
+                key: Some("dedicated".to_string()),
+                operator: Some("Equal".to_string()),
+                value: Some("nixos".to_string()),
+                effect: Some("NoSchedule".to_string()),
+                toleration_seconds: None,
+            }],
+            pod_labels: BTreeMap::from([("grit.shine.town/pool".to_string(), "nixos".to_string())]),
+            pod_annotations: BTreeMap::from([(
+                "example.com/pool".to_string(),
+                "nixos".to_string(),
+            )]),
             env: vec![RunnerEnv {
                 name: "NIX_CONFIG".to_string(),
                 value: "experimental-features = nix-command flakes".to_string(),
