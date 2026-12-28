@@ -643,6 +643,8 @@
       pad(date.getHours()) +
       ":" +
       pad(date.getMinutes()) +
+      ":" +
+      pad(date.getSeconds()) +
       " " +
       formatTimezoneOffset(-date.getTimezoneOffset())
     );

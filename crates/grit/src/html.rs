@@ -5817,18 +5817,19 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
-fn utc_time_parts(timestamp: i64) -> (i64, u32, u32, u32, u32) {
+fn utc_time_parts(timestamp: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = timestamp.div_euclid(86_400);
     let seconds = timestamp.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     let hour = (seconds / 3_600) as u32;
     let minute = ((seconds % 3_600) / 60) as u32;
-    (year, month, day, hour, minute)
+    let second = (seconds % 60) as u32;
+    (year, month, day, hour, minute, second)
 }
 
 fn format_utc_tooltip(timestamp: i64) -> String {
-    let (year, month, day, hour, minute) = utc_time_parts(timestamp);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC+0")
+    let (year, month, day, hour, minute, second) = utc_time_parts(timestamp);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC+0")
 }
 
 /// Remove a leading generated `## What's Changed` heading so the release page
