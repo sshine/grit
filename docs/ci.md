@@ -1,23 +1,23 @@
 # Grit CI
 
-Grit CI runs workflows from a repository's `.grit/workflows/` directory as
-Kubernetes `batch/v1` Jobs. Workflows close to GitHub/Forgejo Actions are
-supported: when a repository has no `.grit/workflows/` files, Grit translates
-`.forgejo/workflows/` and then `.github/workflows/` files. The canonical format
-is Grit's own and adds cross-repository job-token capabilities and explicit
-`[[runner]]` definitions out of tree in `_root/_config/config.toml`.
+Grit CI runs workflows as Kubernetes `batch/v1` Jobs. Workflows close to
+GitHub/Forgejo Actions are supported and translated into Grit's model; the
+canonical format is Grit's own `.grit/workflows/` and adds cross-repository
+job-token capabilities and explicit `[[runner]]` definitions out of tree in
+`_root/_config/config.toml`.
 
 Workflows are discovered with a configurable directory preference:
 `_root/_config/config.toml` sets the default with `[ci] workflows = "grit"`,
 organisation `defaults.toml` may set `[repo] workflows`, and
 `repos/<name>.toml` may override it per repository. Values are `grit` (only
-`.grit/workflows/`, the default), `github` (fall back to `.github/workflows/`),
-`forgejo` (fall back to `.forgejo/workflows/`), or `either` (fall back to
-whichever of `.github/workflows/` and `.forgejo/workflows/` is present, and
+`.grit/workflows/`, the default), `github` (prefer `.grit/workflows/`, fall
+back to `.github/workflows/`), `forgejo` (prefer `.grit/workflows/`, fall back
+to `.forgejo/workflows/`), or `either` (prefer `.grit/workflows/`, otherwise
+use whichever of `.github/workflows/` and `.forgejo/workflows/` is present, and
 neither when both exist). The repository Actions tab shows a cached count of
 valid workflows in the selected directory; the count is recalculated when a
-push touches any workflow directory and is invalidated when the preference
-changes.
+push to the default branch touches any workflow directory and is invalidated
+when the preference changes.
 
 The model is deliberately small: a **workflow** declares triggers, jobs and
 steps; a **workflow run** is one trigger occurrence for a commit and ref; a

@@ -5686,18 +5686,23 @@ async fn handle_post_receive(
             {
                 continue;
             }
-            let old_id = command.old_object_id.as_ref().map(|id| id.hex.as_str());
-            match ci_trigger::workflow_dirs_touched(state, &repo, old_id, &new_id.hex).await {
-                Ok(true) => {
-                    if let Err(error) =
-                        ci_trigger::refresh_workflow_count(state, &repo, &new_id.hex).await
-                    {
-                        tracing::warn!(%error, "failed to refresh cached workflow count");
+            if command.refname == repo.default_branch {
+                let old_id = command.old_object_id.as_ref().map(|id| id.hex.as_str());
+                match ci_trigger::workflow_dirs_touched(state, &repo, old_id, &new_id.hex).await {
+                    Ok(true) => {
+                        if let Err(error) =
+                            ci_trigger::refresh_workflow_count(state, &repo, &new_id.hex).await
+                        {
+                            tracing::warn!(%error, "failed to refresh cached workflow count");
+                        }
                     }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "failed to check whether workflow directories changed");
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "failed to check whether workflow directories changed"
+                        );
+                    }
                 }
             }
             match ci_trigger::trigger_push(state, &repo, &identity, &command.refname, &new_id.hex)

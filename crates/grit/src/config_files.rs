@@ -1467,6 +1467,77 @@ immutable_releases = true
     }
 
     #[test]
+    fn resolves_workflow_source_from_repo_extends_and_defaults() {
+        let mut files = org_files();
+        files.insert(
+            DEFAULTS_FILE.to_string(),
+            r#"
+[repo]
+visibility = "internal"
+default_branch = "main"
+workflows = "github"
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid default workflow source");
+        assert_eq!(
+            resolved.repos["base"].workflows,
+            Some(WorkflowSource::Github)
+        );
+        assert_eq!(
+            resolved.repos["widget"].workflows,
+            Some(WorkflowSource::Github)
+        );
+
+        files.insert(
+            repo_file_path("base").to_string(),
+            r#"
+[repo]
+storage_key = "repo-base"
+visibility = "public"
+workflows = "forgejo"
+"#
+            .to_string(),
+        );
+        files.insert(
+            repo_file_path("widget").to_string(),
+            r#"
+[repo]
+storage_key = "repo-widget"
+visibility = "public"
+extends = "base"
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid inherited workflow source");
+        assert_eq!(
+            resolved.repos["base"].workflows,
+            Some(WorkflowSource::Forgejo)
+        );
+        assert_eq!(
+            resolved.repos["widget"].workflows,
+            Some(WorkflowSource::Forgejo)
+        );
+
+        files.insert(
+            repo_file_path("widget").to_string(),
+            r#"
+[repo]
+storage_key = "repo-widget"
+visibility = "public"
+extends = "base"
+workflows = "either"
+"#
+            .to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid overridden workflow source");
+        assert_eq!(
+            resolved.repos["widget"].workflows,
+            Some(WorkflowSource::Either)
+        );
+    }
+
+    #[test]
     fn old_root_config_without_site_section_uses_site_defaults() {
         let parsed = parse_root_config(
             "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
