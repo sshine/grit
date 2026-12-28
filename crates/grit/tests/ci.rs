@@ -92,6 +92,13 @@ async fn manual_dispatch_creates_run_and_runner_reports_logs_and_success() -> Re
         &"a".repeat(40),
         workflow_file(SIMPLE_WORKFLOW),
     );
+    let no_ci_page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(no_ci_page.status, StatusCode::OK);
+    assert!(
+        !no_ci_page.text().contains("commit-ci"),
+        "{}",
+        no_ci_page.text()
+    );
 
     let dispatch = post_json(
         &harness.router,
@@ -135,6 +142,18 @@ async fn manual_dispatch_creates_run_and_runner_reports_logs_and_success() -> Re
     assert_eq!(launchable[0].job_id, job.id);
     assert_eq!(launchable[0].org, "acme");
     assert_eq!(launchable[0].repo, "widget");
+
+    let queued_ci_page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(queued_ci_page.status, StatusCode::OK);
+    let queued_ci_html = queued_ci_page.text();
+    assert!(
+        queued_ci_html.contains(&format!("/actions/runs/{run_id}")),
+        "{queued_ci_html}"
+    );
+    assert!(
+        queued_ci_html.contains("ci-status-queued"),
+        "{queued_ci_html}"
+    );
 
     // Simulate a runner holding a Whittle job token for this job.
     let jti = "job-jti-1";
@@ -250,6 +269,17 @@ async fn manual_dispatch_creates_run_and_runner_reports_logs_and_success() -> Re
     let run_html = run_page.text();
     assert!(run_html.contains("Print greeting"), "{run_html}");
     assert!(run_html.contains("hello"), "{run_html}");
+
+    let success_ci_page = get(&harness.router, "/r/acme/widget", None).await?;
+    let success_ci_html = success_ci_page.text();
+    assert!(
+        success_ci_html.contains("ci-status-success"),
+        "{success_ci_html}"
+    );
+    assert!(
+        success_ci_html.contains(&format!("/actions/runs/{run_id}")),
+        "{success_ci_html}"
+    );
 
     assert!(ci_store::launchable_jobs(&harness.store)?.is_empty());
     Ok(())
@@ -491,6 +521,9 @@ async fn cancel_marks_run_cancelled_and_blocks_claims() -> Result<()> {
         .verifier
         .insert("job-token-cancel", job_identity(job.id, "jti-cancel"));
 
+    let queued_page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert!(queued_page.text().contains("ci-status-queued"));
+
     let cancel = post_json(
         &harness.router,
         &format!("/api/v1/orgs/acme/repos/widget/runs/{run_id}/cancel"),
@@ -500,6 +533,15 @@ async fn cancel_marks_run_cancelled_and_blocks_claims() -> Result<()> {
     .await?;
     assert_eq!(cancel.status, StatusCode::OK, "{}", cancel.text());
     assert_eq!(cancel.json()?["run"]["status"], "cancelled");
+
+    // A cancelled run has no eligible CI status, so the repo front page
+    // renders no checkbox.
+    let cancelled_page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert!(
+        !cancelled_page.text().contains("commit-ci"),
+        "{}",
+        cancelled_page.text()
+    );
 
     let claim = post_json(
         &harness.router,

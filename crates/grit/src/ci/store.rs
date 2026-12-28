@@ -505,6 +505,35 @@ pub fn list_runs(
     Ok(runs)
 }
 
+/// The newest run on `ref_name` whose status is one of success, failure,
+/// ongoing (`queued`/`running`) and that has at least one job in one of those
+/// states. Cancelled, skipped and timed-out runs (and runs without jobs) are
+/// ignored, so an old successful run remains visible if a later run was
+/// cancelled.
+pub fn latest_ci_status(
+    store: &Store,
+    repo_id: i64,
+    ref_name: &str,
+) -> Result<Option<(i64, String)>, StoreError> {
+    let connection = store.lock()?;
+    connection
+        .query_row(
+            "SELECT r.id, r.status FROM workflow_runs r \
+             WHERE r.repo_id = ?1 AND r.ref_name = ?2 \
+               AND r.status IN ('success', 'failure', 'queued', 'running') \
+               AND EXISTS ( \
+                   SELECT 1 FROM workflow_jobs j \
+                   WHERE j.run_id = r.id \
+                     AND j.status IN ('success', 'failure', 'queued', 'running') \
+               ) \
+             ORDER BY r.run_number DESC, r.id DESC LIMIT 1",
+            params![repo_id, ref_name],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(StoreError::from)
+}
+
 /// Fetch one run scoped to its repository.
 pub fn get_run(store: &Store, repo_id: i64, run_id: i64) -> Result<Option<RunRecord>, StoreError> {
     let connection = store.lock()?;
@@ -2056,5 +2085,62 @@ mod tests {
         assert_eq!(detail.job.id, jobs[0].id);
         assert_eq!(detail.steps.len(), 2);
         assert!(detail.logs.is_empty());
+    }
+
+    #[test]
+    fn latest_ci_status_ignores_empty_and_deferred_runs() {
+        let store = Store::open_in_memory().expect("store");
+        let repo = test_repo(&store);
+        assert_eq!(
+            latest_ci_status(&store, repo.id, "refs/heads/main").unwrap(),
+            None
+        );
+
+        let first = create_run(&store, input(repo.id, "first", vec![job("build", &[])])).unwrap();
+        let first_job = list_run_jobs(&store, first.id).unwrap()[0].id;
+        finish_job(&store, first_job, JobStatus::Success, Some(0), 10).unwrap();
+        assert_eq!(
+            latest_ci_status(&store, repo.id, "refs/heads/main").unwrap(),
+            Some((first.id, "success".to_string()))
+        );
+
+        // A newer run without jobs must not hide the successful one.
+        create_run(&store, input(repo.id, "empty", vec![])).unwrap();
+        assert_eq!(
+            latest_ci_status(&store, repo.id, "refs/heads/main").unwrap(),
+            Some((first.id, "success".to_string()))
+        );
+
+        // A newer cancelled run is deferred and is skipped in favour of the
+        // latest success/failure/ongoing run.
+        let cancelled =
+            create_run(&store, input(repo.id, "cancelled", vec![job("build", &[])])).unwrap();
+        let cancelled_job = list_run_jobs(&store, cancelled.id).unwrap()[0].id;
+        finish_job(&store, cancelled_job, JobStatus::Cancelled, None, 20).unwrap();
+        assert_eq!(
+            latest_ci_status(&store, repo.id, "refs/heads/main").unwrap(),
+            Some((first.id, "success".to_string()))
+        );
+
+        // A newer queued (ongoing) run becomes the status, then failure.
+        let ongoing =
+            create_run(&store, input(repo.id, "ongoing", vec![job("build", &[])])).unwrap();
+        assert_eq!(
+            latest_ci_status(&store, repo.id, "refs/heads/main").unwrap(),
+            Some((ongoing.id, "queued".to_string()))
+        );
+        let failed = create_run(&store, input(repo.id, "failed", vec![job("build", &[])])).unwrap();
+        let failed_job = list_run_jobs(&store, failed.id).unwrap()[0].id;
+        finish_job(&store, failed_job, JobStatus::Failure, Some(1), 30).unwrap();
+        assert_eq!(
+            latest_ci_status(&store, repo.id, "refs/heads/main").unwrap(),
+            Some((failed.id, "failure".to_string()))
+        );
+
+        // Other branches are independent.
+        assert_eq!(
+            latest_ci_status(&store, repo.id, "refs/heads/other").unwrap(),
+            None
+        );
     }
 }

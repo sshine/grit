@@ -1441,6 +1441,17 @@ button.copy-button:hover {
   white-space: nowrap;
 }
 
+.file-list-header .commit-ci {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  text-decoration: none;
+}
+
+.file-list-header .commit-ci:hover .ci-status {
+  opacity: 0.8;
+}
+
 .file-list-header .commit-meta {
   display: inline-flex;
   align-items: center;

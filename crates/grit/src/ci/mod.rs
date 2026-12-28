@@ -31,9 +31,10 @@ pub use store::{
     RunRecord, RunningJobState, StepRecord, StoredJobSpec, TerminalJob, append_log,
     assignment_for_job, cancel_run, clear_k8s_job_name, create_run, finish_job, get_job,
     get_job_detail, get_job_spec, get_run, get_run_detail, get_run_detail_with_logs,
-    jobs_to_cancel, launchable_jobs, list_job_logs, list_job_steps, list_jobs_needing_cancel,
-    list_run_jobs, list_runs, mark_blocked_dependents, mark_job_running, mark_job_timed_out,
-    mark_step_finished, mark_step_started, running_jobs, terminal_jobs, unix_now,
+    jobs_to_cancel, latest_ci_status, launchable_jobs, list_job_logs, list_job_steps,
+    list_jobs_needing_cancel, list_run_jobs, list_runs, mark_blocked_dependents, mark_job_running,
+    mark_job_timed_out, mark_step_finished, mark_step_started, running_jobs, terminal_jobs,
+    unix_now,
 };
 pub use translate::{DiscoveredWorkflow, WorkflowDialect, discover_workflows, translate_workflow};
 pub use trigger::{

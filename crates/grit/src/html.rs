@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::ci::store::{
     JobRecord, LogLine, RunDetail, RunFilters, RunRecord, StepRecord, get_run_detail_with_logs,
-    list_runs,
+    latest_ci_status, list_runs,
 };
 use crate::config_files::{
     self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE,
@@ -962,6 +962,11 @@ pub async fn repo_page(
     };
     let row_commits = entry_commits(&state, &repo, &target, &entries, commits.first()).await;
     let docs = docs_section(&state, &org, &repo, &target, &entries).await;
+    let ci_status = target.policy_ref().and_then(|ref_name| {
+        latest_ci_status(&state.store, repo.id, ref_name)
+            .ok()
+            .flatten()
+    });
     let main = format!(
         "{}{}",
         file_box_html(
@@ -972,6 +977,7 @@ pub async fn repo_page(
             &entries,
             &commits,
             &row_commits,
+            ci_status.as_ref(),
             false
         ),
         docs.unwrap_or_default()
@@ -6032,6 +6038,7 @@ fn file_box_html(
     entries: &[TreeEntryView],
     commits: &[CommitView],
     row_commits: &[Option<CommitView>],
+    ci_status: Option<&(i64, String)>,
     show_parent: bool,
 ) -> String {
     let header_commit = commits.first();
@@ -6077,14 +6084,26 @@ fn file_box_html(
         )
     };
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
+    let ci_status_html = match ci_status {
+        Some((run_id, status)) => format!(
+            "<a class=\"commit-ci\" href=\"/r/{}/{}/actions/runs/{}\" title=\"Latest CI run: {}\">{}</a>",
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            run_id,
+            escape(ci_status_label(status)),
+            ci_status_icon(status)
+        ),
+        None => String::new(),
+    };
     let mut output = format!(
         "<div class=\"file-box directory-box\"><div class=\"file-list-header\">\
-         {}<span class=\"commit-author\">{}</span>\
+         {}<span class=\"commit-author\">{}</span>{}\
          <span class=\"commit-summary\">{}</span>\
          <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span><span>{}</span><span class=\"commit-count\"><a href=\"{}\">{}</a></span></span>\
          </div>",
         avatar_name_html(&header_author, "gh-avatar-sm"),
         escape(&header_author),
+        ci_status_html,
         header_summary_html,
         header_sha_html,
         header_time,
@@ -6518,6 +6537,7 @@ async fn render_path(
                 &entries,
                 &commits,
                 &row_commits,
+                None,
                 true,
             ));
             let sidebar =
