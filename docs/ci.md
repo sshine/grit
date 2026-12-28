@@ -28,6 +28,35 @@ never fetches actions over the network. See
 [CI actions](#ci-actions) below and `docs/domain-model.md` for the entity
 vocabulary.
 
+## Grit Actions policy
+
+The **action policy** controls which **CI action** references workflow steps
+may resolve and whether floating pins may fast-forward. It is configured in
+`_config`:
+
+- root `_root/_config/config.toml` `[actions]` sets the instance default;
+- organisation `defaults.toml` `[repo.actions]` sets the organisation default;
+- repository `repos/<name>.toml` `[repo.actions]` sets a per-repository
+  override (inherited through `extends`).
+
+The default is **built-ins only** (`mode = "builtins"`) with **strict**
+fast-forward (`fast_forward = "strict"`), so existing workflows using the
+curated `actions/*` built-ins keep working while custom CI actions are denied
+until explicitly enabled. Policy modes are `builtins`, `all` (any custom CI
+action in this Grit instance) and `allowlist` (namespace/action entries in
+`allow`, such as `acme/*`, `acme/actions` or `acme/actions/deploy`, without
+`@version`). The fast-forward policy can be set to `advisory` at organisation
+or repository level, with per-action overrides in
+`[[actions.fast_forward_override]]` to keep sensitive actions strict. The
+settings wizard exposes these fields with radio mode selection, allowlist
+autocomplete rows, a fast-forward select and per-action override rows, or
+disabled controls for read-only callers.
+
+See [config-repos.md](config-repos.md#file-layout-and-toml-schema) for the TOML
+schema, precedence and validation diagnostics. The effective policy is
+projected through `_config` and SQLite for the resolver and runner to enforce
+before executing a step.
+
 ## Components
 
 - **Grit server** stores workflow runs, jobs, steps and logs in SQLite; renders

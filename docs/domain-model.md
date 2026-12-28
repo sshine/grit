@@ -174,6 +174,21 @@ prefer the canonical term below and treat the other word as a bug.
 - **privileged action** — A CI action whose manifest sets `privileged: true`.
   Privileged actions are disabled by default and are rejected when resolved or
   executed unless policy explicitly opts in.
+- **action policy** — The `_config` configuration that decides which **CI
+  action** references workflows may resolve and whether pinned versions may
+  fast-forward (the Grit Actions policy). An action policy has a **policy
+  mode** (`builtins` for the curated built-in CI actions shipped with Grit, the
+  default; `all` for every custom CI action in this Grit instance; or
+  `allowlist` for the entries in `allow`), an **allowlist** of namespace or
+  action targets (`org`, `org/*`, `org/repo`, `org/repo/path`, never with
+  `@version`), a **fast-forward policy** (`strict` by default, or `advisory`
+  for allowed actions), and optional per-action **fast-forward overrides**
+  (`[[actions.fast_forward_override]]`). The root policy lives in
+  `_root/_config/config.toml` under `[actions]`; organisation `defaults.toml`
+  and repository `repos/<name>.toml` may set `[repo.actions]` to override it.
+  Precedence is repository → `extends` chain → organisation defaults → root
+  `[actions]` → built-in default. Action policy is not an authorization action;
+  it constrains CI action resolution and is managed through `_config` settings.
 
 ## Grit Actions core entities
 
@@ -240,6 +255,9 @@ pinning terms. None of them is an authorization **action**.
 | Grit Action (in prose) | **CI action**; **Grit Actions core** for the offline pin/resolver/planner subsystem |
 | lock file (for CI actions) | **action pin file** (or **pin file**) |
 | action hash, content hash | **content digest** (`sha256:...`) |
+| whitelist (for allowed CI actions) | **allowlist** (with **allow** entries) |
+| blacklist (for revoked CI actions) | **blocklist** |
+| capability (for a CI action reference or action policy) | **CI action** or **action policy** (depending on meaning) |
 
 Pull requests and merge requests are **not** a Grit feature currently; refer to
 them only when describing deferred work in `docs/wishlist.md`. Likewise issues,

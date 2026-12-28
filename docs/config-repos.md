@@ -81,7 +81,61 @@ schema_version = 2
 # (.github/workflows/ fallback), "forgejo" (.forgejo/workflows/ fallback) or
 # "either" (one of github/forgejo if only one exists, neither if both do).
 workflows = "grit"
+
+[actions]
+# Grit Actions policy: "builtins" (the default, curated actions shipped with
+# Grit), "all" (also allow custom actions in this instance), or "allowlist".
+mode = "builtins"
+# Namespaces/actions allowed when mode = "allowlist". Entries are namespaces
+# ("acme", "acme/*", "acme/actions") or actions without a version suffix
+# ("acme/actions/deploy"); @v4 belongs in the workflow/pin file, not here.
+allow = []
+# "strict" keeps the exact pinned version/hash; "advisory" lets allowed
+# actions resolve the latest compatible version and records the new hash.
+fast_forward = "strict"
+
+# Optional per-action/namespace fast-forward override.
+[[actions.fast_forward_override]]
+action = "actions/checkout"
+policy = "advisory"
 ```
+
+Grit Actions policy is configured at three scopes:
+
+- **Root** (`_root/_config/config.toml`): the `[actions]` table is the
+  instance-wide default. Missing `[actions]` or missing fields keep
+  `mode = "builtins"` and `fast_forward = "strict"`.
+- **Organisation** (`org/_config/defaults.toml`): `[repo.actions]` sets the
+  organisation default for repositories without a more specific override.
+- **Repository** (`org/_config/repos/<name>.toml`): `[repo.actions]` sets the
+  repository policy, and `extends` chains inherit it like other repository
+  settings. A `config_from` child cannot declare its own `[repo.actions]`; it
+  follows its source's policy.
+
+Precedence is repository `[repo.actions]` → `extends` chain → `defaults.toml`
+`[repo.actions]` → root `[actions]` → built-in default (`builtins` only,
+`strict` fast-forward). A `[repo.actions]` section replaces the inherited
+policy as a whole; omitted fields inside that section take their defaults
+(`mode = "builtins"`, `fast_forward = "strict"`, empty `allow` and
+`fast_forward_override`). A repository snapshot copies the resolved action
+policy into the new repository file; a `config_from` child follows its source
+live.
+
+The settings wizard on the instance, organisation and repository settings pages
+renders the same fields: policy mode radio buttons, an ordered allowlist
+editor with add/remove rows and autocomplete suggestions for namespace/action
+names, a fast-forward policy select, and a per-action override list. Read-only
+callers see disabled controls and the usual read-only banner. Saving uses the
+same form/CAS commit path as the other `_config` fields.
+
+Validation reports stable diagnostics including
+`config::invalid-action-policy-mode`, `config::invalid-fast-forward-policy`,
+`config::invalid-action-allow-entry`, `config::duplicate-action-allow-entry`,
+`config::empty-action-allowlist`, `config::invalid-action-fast-forward-override`,
+`config::duplicate-action-fast-forward-override` and
+`config::config-from-conflict`. Allowlist/override targets reject `@version`
+suffixes and empty or invalid path segments; `*` is only valid as the final
+namespace segment (for example `acme/*`).
 
 ```toml
 # repo-defaults.toml — initial defaults.toml for new organisations
@@ -124,6 +178,12 @@ default_branch = "main"
 # archived = false
 # immutable_releases = false
 # workflows = "github"
+
+# Optional org-wide Grit Actions policy override for repositories.
+# [repo.actions]
+# mode = "allowlist"
+# allow = ["acme/*", "actions/*"]
+# fast_forward = "strict"
 ```
 
 ```toml
@@ -138,6 +198,11 @@ default_branch = "main"
 archived = false
 immutable_releases = false
 workflows = "github"      # optional override of the org/default workflow source
+
+# Optional repository Grit Actions policy override.
+# [repo.actions]
+# mode = "builtins"
+# fast_forward = "strict"
 
 [[binding]]
 subject = "group:devs"

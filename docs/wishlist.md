@@ -90,9 +90,23 @@ execution in G2; these related features are deferred:
   `ActionRegistry` interface and shared content-addressed built-in registry;
   exposing custom repository actions through the Grit server, the SDK for
   writing custom actions, and persisting/resolving pins for cross-repository
-  custom actions remain follow-up work. Per-action sandboxing, observability,
-  allow-list settings and per-action token issuance are tracked under
+  custom actions remain follow-up work. Per-action sandboxing, observability
+  and per-action token issuance are tracked under
   [CI actions deferred work](#ci-actions-deferred-work) below.
+
+## Grit Actions policy follow-ups
+
+- **Live action inventory autocomplete in settings** — the allowlist and
+  fast-forward override editors currently autocomplete static built-in
+  namespace/action suggestions; a follow-up can populate suggestions from the
+  actions actually present in the instance's repositories and organisations.
+- **Policy explanation and drift badges in the workflow UI** — surface
+  advisory fast-forward changes, allowlist denials and per-action override
+  effects in the run/plan view so operators can audit why an action resolved
+  or was denied.
+- **Per-workflow policy overrides** — policy is configured at root, org and
+  repository scope; narrower per-workflow allowlists or fast-forward overrides
+  remain future work if the organisation/repository scopes prove too coarse.
 
 ## Whittle and distributed authority
 
