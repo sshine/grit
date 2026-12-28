@@ -259,6 +259,21 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS workflow_logs_job_id
                 ON workflow_logs(job_id);
+            CREATE TABLE IF NOT EXISTS cache_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                storage_name TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                accessed_at INTEGER NOT NULL,
+                accessed_count INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(repo_id, scope, key)
+            );
+            CREATE INDEX IF NOT EXISTS cache_entries_repo_scope
+                ON cache_entries(repo_id, scope);
             ",
         )?;
         ensure_column(

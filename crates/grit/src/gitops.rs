@@ -100,6 +100,7 @@ pub struct GitOps {
     pub backend: Arc<dyn GitBackend>,
     pub defaults: RootConfigFile,
     pub assets: AssetStore,
+    pub cache: crate::cache::CacheStore,
 }
 
 impl GitOps {
@@ -108,12 +109,14 @@ impl GitOps {
         backend: Arc<dyn GitBackend>,
         defaults: RootConfigFile,
         assets: AssetStore,
+        cache: crate::cache::CacheStore,
     ) -> Self {
         Self {
             store,
             backend,
             defaults,
             assets,
+            cache,
         }
     }
 
@@ -1221,11 +1224,14 @@ impl GitOps {
                 .await?;
         }
         let mut asset_files = Vec::new();
+        let mut cache_files = Vec::new();
         for repo in self.store.list_repos(org.id)? {
             asset_files.extend(self.store.list_asset_storage_names_for_repo(repo.id)?);
+            cache_files.extend(self.store.cache_storage_names_for_repo(repo.id)?);
         }
         self.store.delete_org(org.id)?;
         self.assets.remove_many(&asset_files);
+        self.cache.remove_many(&cache_files);
         Ok(())
     }
 
@@ -1240,9 +1246,11 @@ impl GitOps {
             ));
         }
         let asset_files = self.store.list_asset_storage_names_for_repo(repo.id)?;
+        let cache_files = self.store.cache_storage_names_for_repo(repo.id)?;
         self.backend.delete_repository(&repo.storage_key).await?;
         self.store.delete_repo(org.id, repo.id)?;
         self.assets.remove_many(&asset_files);
+        self.cache.remove_many(&cache_files);
         Ok(())
     }
 

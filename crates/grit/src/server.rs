@@ -22,6 +22,11 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, TokenVerifier};
+use crate::cache::{
+    CacheBlobError, CacheEntryRecord, CacheList, CachePrunePolicy, CachePruneReport, CacheStore,
+    DEFAULT_CACHE_ENTRY_MAX_BYTES, DEFAULT_CACHE_SCOPE, parse_restore_keys, prune_cache,
+    validate_key, validate_scope,
+};
 use crate::ci::local::{JobTokenIssuer, JobTokenRequest};
 use crate::ci::protocol::{
     CancelSignal, ClaimRequest, ClaimResponse, JobReport, LocalClaimResponse, LocalRunnerSpec,
@@ -78,6 +83,7 @@ pub struct AppState {
     pub web_auth: Arc<WebAuth>,
     pub profiles: Arc<ProfileService>,
     pub assets: AssetStore,
+    pub cache: CacheStore,
     pub language_scans: crate::languages::LanguageScans,
     /// Optional Whittle-backed issuer used when a local runner claims work.
     pub job_tokens: Option<Arc<dyn JobTokenIssuer>>,
@@ -103,11 +109,20 @@ impl AppState {
             oidc.client_id.clone(),
             oidc.audience.clone(),
         ));
+        let cache_root = assets
+            .root()
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("cache");
+        let cache = CacheStore::new(cache_root, DEFAULT_CACHE_ENTRY_MAX_BYTES)
+            .map_err(|error| error.to_string())?;
         let gitops = Arc::new(GitOps::new(
             store.clone(),
             backend.clone(),
             defaults,
             assets.clone(),
+            cache.clone(),
         ));
         Ok(Self {
             store,
@@ -124,6 +139,7 @@ impl AppState {
             web_auth,
             profiles: Arc::new(ProfileService::new()),
             assets,
+            cache,
             language_scans: crate::languages::LanguageScans::default(),
             job_tokens: None,
         })
@@ -280,6 +296,22 @@ impl AppState {
             .route(
                 "/api/v1/orgs/{org}/repos/{repo}/runs/{run_id}/jobs/{job_id}/logs",
                 axum::routing::get(ci_job_logs),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/cache",
+                axum::routing::get(list_cache_entries),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/cache/restore",
+                axum::routing::get(restore_cache_entry),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/cache/archive",
+                axum::routing::put(upload_cache_entry).delete(delete_cache_entry),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/cache/prune",
+                axum::routing::post(prune_cache_entries),
             )
             .route(HOOK_PATH, axum::routing::post(enroute_hook))
             .route(
@@ -5995,6 +6027,317 @@ async fn authenticate_job_token(
         job_id,
         token,
     })
+}
+
+#[derive(Deserialize)]
+struct CacheScopeQuery {
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CacheEntryQuery {
+    scope: Option<String>,
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct CacheRestoreQuery {
+    scope: Option<String>,
+    key: String,
+    restore_keys: Option<String>,
+}
+
+fn cache_blob_error(error: CacheBlobError) -> ApiError {
+    match error {
+        CacheBlobError::TooLarge(limit) => {
+            ApiError::payload_too_large(format!("cache archive exceeds the {limit} byte limit"))
+        }
+        CacheBlobError::Invalid(message) => ApiError::bad_request(message),
+        CacheBlobError::Io(error) => ApiError::internal(format!("store cache archive: {error}")),
+    }
+}
+
+fn job_id_from_identity(identity: &Identity) -> Option<i64> {
+    crate::whittle::capabilities_from_scopes(&identity.scopes)?;
+    identity
+        .subject
+        .strip_prefix("job:")
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+fn authorize_cache_write(
+    state: &AppState,
+    identity: &Identity,
+    org: &OrgRecord,
+    repo: &RepoRecord,
+) -> Result<(), ApiError> {
+    let can_write = policy_allows(
+        state,
+        identity,
+        org,
+        Some(repo),
+        Action::ContentsWrite,
+        None,
+    )?;
+    if can_write {
+        return evaluate_access(
+            state,
+            identity,
+            org,
+            Some(repo),
+            Action::ContentsWrite,
+            None,
+        )
+        .map_err(|error| map_access_error(error, identity.anonymous));
+    }
+    // A job token whose job belongs to this repository may populate CI cache
+    // with its default read-only `contents:read` capability: executing code in
+    // the repository is the grant, bounded by the job token's own lifetime and
+    // the repository's cache retention policy.
+    if let Some(job_id) = job_id_from_identity(identity) {
+        let job_repo = state.store.repo_id_for_job(job_id)?;
+        let can_read = policy_allows(state, identity, org, Some(repo), Action::ContentsRead, None)?;
+        if job_repo == Some(repo.id) && can_read {
+            return evaluate_access(state, identity, org, Some(repo), Action::ContentsRead, None)
+                .map_err(|error| map_access_error(error, identity.anonymous));
+        }
+    }
+    require_allowed(
+        state,
+        identity,
+        org,
+        Some(repo),
+        Action::ContentsWrite,
+        None,
+    )
+}
+
+async fn list_cache_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Query(query): Query<CacheScopeQuery>,
+) -> Result<Json<CacheList>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    )?;
+    if let Some(scope) = &query.scope {
+        validate_scope(scope).map_err(ApiError::bad_request)?;
+    }
+    let list = state.store.cache_list(repo.id, query.scope.as_deref())?;
+    Ok(Json(list))
+}
+
+async fn restore_cache_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Query(query): Query<CacheRestoreQuery>,
+) -> Result<Response, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    )?;
+    let scope = query.scope.as_deref().unwrap_or(DEFAULT_CACHE_SCOPE);
+    validate_scope(scope).map_err(ApiError::bad_request)?;
+    validate_key(&query.key).map_err(ApiError::bad_request)?;
+    let prefixes = parse_restore_keys(query.restore_keys.as_deref().unwrap_or(""))
+        .map_err(ApiError::bad_request)?;
+    let mut matched = state.store.cache_find_exact(repo.id, scope, &query.key)?;
+    if matched.is_none() {
+        for prefix in &prefixes {
+            if let Some(row) = state.store.cache_find_prefix(repo.id, scope, prefix)? {
+                matched = Some(row);
+                break;
+            }
+        }
+    }
+    let Some(row) = matched else {
+        return Err(ApiError::not_found(format!(
+            "cache key `{}` not found in scope `{scope}`",
+            query.key
+        )));
+    };
+    let path = state.cache.path_for(&row.storage_name);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _ = state.store.cache_delete_by_id(row.id);
+            return Err(ApiError::not_found("cache entry archive file is missing"));
+        }
+        Err(error) => return Err(ApiError::internal(format!("open cache archive: {error}"))),
+    };
+    state.store.cache_touch(row.id, unix_now())?;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&row.record.size.to_string()) {
+        response_headers.insert(header::CONTENT_LENGTH, value.clone());
+        response_headers.insert(HeaderName::from_static("x-grit-cache-size"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&row.record.key) {
+        response_headers.insert(HeaderName::from_static("x-grit-cache-key"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&row.record.scope) {
+        response_headers.insert(HeaderName::from_static("x-grit-cache-scope"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&row.record.sha256) {
+        response_headers.insert(HeaderName::from_static("x-grit-cache-sha256"), value);
+    }
+    let stream = ReaderStream::new(file);
+    Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
+}
+
+async fn upload_cache_entry(
+    State(state): State<AppState>,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Query(query): Query<CacheEntryQuery>,
+    request: AxumRequest,
+) -> Result<(StatusCode, Json<CacheEntryRecord>), ApiError> {
+    let identity = authenticate_required(&state, request.headers()).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    authorize_cache_write(&state, &identity, &org, &repo)?;
+    let scope = query.scope.as_deref().unwrap_or(DEFAULT_CACHE_SCOPE);
+    validate_scope(scope).map_err(ApiError::bad_request)?;
+    validate_key(&query.key).map_err(ApiError::bad_request)?;
+    let expected_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let expected_sha = request
+        .headers()
+        .get("x-grit-content-sha256")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(expected) = &expected_sha
+        && !crate::cache::valid_sha256_hex(expected)
+    {
+        return Err(ApiError::bad_request(
+            "x-grit-content-sha256 must be a 64-character hex SHA-256",
+        ));
+    }
+    let stream = request.into_body().into_data_stream();
+    let stored = state
+        .cache
+        .store_stream(expected_length, Box::pin(stream))
+        .await
+        .map_err(cache_blob_error)?;
+    if let Some(expected) = expected_sha
+        && !expected.eq_ignore_ascii_case(&stored.sha256)
+    {
+        state.cache.remove(&stored.storage_name);
+        return Err(ApiError::bad_request(
+            "uploaded cache archive SHA-256 does not match x-grit-content-sha256",
+        ));
+    }
+    let now = unix_now();
+    match state.store.cache_put(
+        repo.id,
+        scope,
+        &query.key,
+        stored.size,
+        &stored.sha256,
+        &stored.storage_name,
+        now,
+    ) {
+        Ok((record, old_storage)) => {
+            if let Some(old) = old_storage
+                && old != stored.storage_name
+            {
+                state.cache.remove(&old);
+            }
+            prune_cache(
+                &state.store,
+                &state.cache,
+                repo.id,
+                &CachePrunePolicy::default_for_scope(scope),
+                now,
+            )
+            .map_err(ApiError::internal)?;
+            Ok((StatusCode::CREATED, Json(record)))
+        }
+        Err(error) => {
+            state.cache.remove(&stored.storage_name);
+            Err(error.into())
+        }
+    }
+}
+
+async fn delete_cache_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Query(query): Query<CacheEntryQuery>,
+) -> Result<StatusCode, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    authorize_cache_write(&state, &identity, &org, &repo)?;
+    let scope = query.scope.as_deref().unwrap_or(DEFAULT_CACHE_SCOPE);
+    validate_scope(scope).map_err(ApiError::bad_request)?;
+    validate_key(&query.key).map_err(ApiError::bad_request)?;
+    let Some(row) = state.store.cache_delete(repo.id, scope, &query.key)? else {
+        return Err(ApiError::not_found(format!(
+            "cache key `{}` not found in scope `{scope}`",
+            query.key
+        )));
+    };
+    state.cache.remove(&row.storage_name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn prune_cache_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Json(policy): Json<CachePrunePolicy>,
+) -> Result<Json<CachePruneReport>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    authorize_cache_write(&state, &identity, &org, &repo)?;
+    if let Some(scope) = &policy.scope {
+        validate_scope(scope).map_err(ApiError::bad_request)?;
+    }
+    let report = prune_cache(&state.store, &state.cache, repo.id, &policy, unix_now())
+        .map_err(ApiError::internal)?;
+    Ok(Json(report))
 }
 
 async fn runner_claim(

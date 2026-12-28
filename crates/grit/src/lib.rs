@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod auth;
+pub mod cache;
 pub mod ci;
 pub mod cli;
 pub mod config;

@@ -193,6 +193,19 @@ prefer the canonical term below and treat the other word as a bug.
   Precedence is repository → `extends` chain → organisation defaults → root
   `[actions]` → built-in default. Action policy is not an authorization action;
   it constrains CI action resolution and is managed through `_config` settings.
+- **cache entry** — A repository-scoped, content-keyed archive stored beside
+  SQLite and release assets, with metadata in the `cache_entries` table. Each
+  entry has a logical `scope` (for example `default` or `nix-cache`), a
+  printable `key`, a SHA-256 content hash, a size, creation and last-access
+  timestamps and an access count. A repository and scope isolate entries from
+  every other repository and scope; the same key in a different scope or
+  repository is a different entry. Restores look up the exact key first and
+  then the newest entry matching each newline-separated `restore-keys` prefix.
+  Entries are bounded by a prune policy (entry count, total bytes, maximum age
+  since last access) and least-recently-accessed entries are evicted first.
+  The built-in `cache` and `nix-cache` CI actions read and write cache entries
+  through the repository cache API. Use **cache entry** for these archives,
+  not "cache asset" or "cache blob".
 
 ## Grit Actions core entities
 
@@ -262,6 +275,7 @@ pinning terms. None of them is an authorization **action**.
 | whitelist (for allowed CI actions) | **allowlist** (with **allow** entries) |
 | blacklist (for revoked CI actions) | **blocklist** |
 | capability (for a CI action reference or action policy) | **CI action** or **action policy** (depending on meaning) |
+| cache asset, cache blob, cache file (for a cached archive) | **cache entry** (the metadata and archive identified by repository, scope and key) |
 
 Pull requests and merge requests are **not** a Grit feature currently; refer to
 them only when describing deferred work in `docs/wishlist.md`. Likewise issues,
