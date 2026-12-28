@@ -60,4 +60,38 @@ data:
 {{- with .env }}
     env = [{{ range $i, $entry := . }}{{ if $i }}, {{ end }}{ name = {{ $entry.name | quote }}, value = {{ $entry.value | quote }} }{{ end }}]
 {{- end }}
+{{- with .node_selector }}
+    [runner.node_selector]
+{{ toToml . | indent 4 }}
+{{- end }}
+{{- with .affinity }}
+    [runner.affinity]
+{{ include "grit.runnerAffinityToml" . | indent 4 }}
+{{- end }}
+{{- range .tolerations }}
+    [[runner.tolerations]]
+{{- with .key }}
+    key = {{ . | quote }}
+{{- end }}
+{{- with .operator }}
+    operator = {{ . | quote }}
+{{- end }}
+{{- with .value }}
+    value = {{ . | quote }}
+{{- end }}
+{{- with .effect }}
+    effect = {{ . | quote }}
+{{- end }}
+{{- if hasKey . "toleration_seconds" }}
+    toleration_seconds = {{ .toleration_seconds }}
+{{- end }}
+{{- end }}
+{{- with .pod_labels }}
+    [runner.pod_labels]
+{{ toToml . | indent 4 }}
+{{- end }}
+{{- with .pod_annotations }}
+    [runner.pod_annotations]
+{{ toToml . | indent 4 }}
+{{- end }}
 {{- end }}

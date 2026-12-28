@@ -122,12 +122,32 @@ Deferred work around running jobs outside the in-cluster Kubernetes runner:
   as the job finishes. A runner table with heartbeats, stale-runner cleanup
   and revocation hooks would make local runners visible beside cluster
   runners.
-- **Worker-pool Kubernetes scheduling and scale-from-zero** — extend runner
-  definitions and chart values with generic `nodeSelector`, affinity,
-  tolerations, labels/annotations and resource shapes, and show a distinct
-  "waiting for worker" state when a job matches a pool scaled to zero. The
-  autoscaler itself (KEDA or a generic cloud scaler) stays outside Grit; the
-  cluster-side groundwork is separate chart/kubenix work.
+- **Worker-pool Kubernetes scheduling and scale-from-zero** — the generic
+  runner scheduling fields (`node_selector`, `affinity`, `tolerations`,
+  `pod_labels`, `pod_annotations`) are implemented; remaining scale-from-zero
+  autoscaler work and the distinct "waiting for worker" state are tracked in
+  [CI worker pools and autoscaling](#ci-worker-pools-and-autoscaling) below.
+
+## CI worker pools and autoscaling
+
+Grit runner definitions expose generic Kubernetes scheduling fields
+(`node_selector`, `affinity`, `tolerations`, `pod_labels` and
+`pod_annotations`) so worker pools can be scheduled onto dedicated nodes, but
+Grit does not provision or scale that capacity.
+
+- **KEDA / cluster-autoscaler / generic cloud worker-pool integration** —
+  implement autoscaling outside Grit, driven by pending runner Jobs or queue
+  depth for scale-from-zero pools. Keep Grit's chart and config limited to the
+  generic scheduling contract in `docs/ci.md`; do not hardcode a particular
+  cloud or scaler.
+- **Waiting-for-worker state** — surface a distinct "waiting for a
+  worker/node" UI state when a job is matched to a scale-from-zero pool and no
+  node exists yet, separate from the current queued "Waiting for a runner"
+  notice and from active job execution. This is adjacent UI work that needs
+  pool readiness signals from the external scaler.
+- **Runner pool capacity and timeout tuning** — richer per-pool capacity,
+  concurrency and timeout controls beyond the current per-runner definition
+  fields can follow once pool autoscaling exists.
 
 ## Cache and Nix caching
 

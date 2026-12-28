@@ -76,6 +76,26 @@ hookKeys:
 #       privileged: true
 #       capacity: 1
 #       timeout_seconds: 10800
+#
+# Generic Kubernetes worker-pool scheduling fields are rendered into each
+# [[runner]] definition when set:
+#       node_selector: { "kubernetes.io/os": linux, "pool": nixos }
+#       pod_labels: { "grit.shine.town/pool": nixos }
+#       pod_annotations: { "example.com/pool": nixos }
+#       affinity:
+#         nodeAffinity:
+#           requiredDuringSchedulingIgnoredDuringExecution:
+#             nodeSelectorTerms:
+#               - matchExpressions:
+#                   - key: pool
+#                     operator: In
+#                     values: [nixos]
+#       tolerations:
+#         - key: dedicated
+#           operator: Equal
+#           value: nixos
+#           effect: NoSchedule
+#           toleration_seconds: 60
 runners: []
 
 # Attribute the apply-defaults commit to the authenticated user who applied

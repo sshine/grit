@@ -138,3 +138,8 @@ app.kubernetes.io/component: enroute
 {{- printf "%s-ci" (include "grit.fullname" .) -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "grit.runnerAffinityToml" -}}
+{{- $body := toToml . -}}
+{{- regexReplaceAll "(?m)^(\\s*)(\\[\\[?)" $body "${1}${2}runner.affinity." -}}
+{{- end -}}

@@ -293,6 +293,62 @@ timeout_seconds = 10800
 env = [{ name = "CARGO_BUILD_JOBS", value = "2" }]
 ```
 
+### Worker-pool scheduling fields
+
+Runner definitions may set generic, cluster-agnostic Kubernetes scheduling
+fields on the Job pod template. All fields are optional and default to empty,
+so existing definitions render the same Job manifest as before:
+
+- `node_selector` — a table of string labels mapped to `pod.spec.nodeSelector`.
+- `affinity` — free-form Kubernetes affinity under `pod.spec.affinity`
+  (`nodeAffinity`, `podAffinity` or `podAntiAffinity`), written as TOML
+  subtables.
+- `tolerations` — an array of `[[runner.tolerations]]` tables with optional
+  `key`, `operator` (`Equal` or `Exists`), `value`, `effect` (`NoSchedule`,
+  `PreferNoSchedule` or `NoExecute`) and `toleration_seconds`; rendered as
+  `pod.spec.tolerations`.
+- `pod_labels` — extra labels merged onto the Job pod template. Labels that
+  Grit generates for job identity take precedence over duplicates.
+- `pod_annotations` — annotations added to the Job pod template metadata.
+
+```toml
+[[runner]]
+name = "nixos-pool"
+labels = ["nixos", "pool"]
+image = "cr.shine.town/infra/runners/nixos:latest"
+capacity = 2
+
+[runner.node_selector]
+"kubernetes.io/os" = "linux"
+"grit.shine.town/pool" = "nixos"
+
+[runner.pod_labels]
+"grit.shine.town/pool" = "nixos"
+
+[runner.pod_annotations]
+"example.com/pool" = "nixos"
+
+[[runner.tolerations]]
+key = "dedicated"
+operator = "Equal"
+value = "nixos"
+effect = "NoSchedule"
+toleration_seconds = 60
+
+[[runner.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms]]
+matchExpressions = [
+  { key = "grit.shine.town/pool", operator = "In", values = ["nixos"] },
+]
+```
+
+These fields are the contract between Grit and any external worker-pool
+provisioner or autoscaler: Grit only renders the pod scheduling shape, and the
+scaler (outside Grit) owns nodes. A job waiting for a matching runner or scale-
+from-zero worker is shown as queued, with a "Waiting for a runner" notice
+distinct from active job execution. The Helm chart exposes the same fields
+under `runners[]`, and `_root/_config/config.toml` remains the source of truth
+applied by `grit config apply-defaults`.
+
 ## Runner protocol
 
 The wire types live in `crates/grit/src/ci/protocol.rs` and are JSON over the
