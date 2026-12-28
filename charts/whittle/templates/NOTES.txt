@@ -1,0 +1,44 @@
+Whittle is deployed as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+1. Issuer and routing
+   - WHITTLE_ISSUER is {{ .Values.issuer }}.
+   - Set issuer to the public HTTPS URL clients use to reach Whittle, and
+     update it before issuing tokens if this is still the example value.
+   - Point that hostname at the gateway and route it to Service
+     {{ include "whittle.fullname" . }} on port {{ .Values.service.port }}.
+
+2. Verify the deployment from inside the cluster
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "whittle.fullname" . }} {{ .Values.service.port }}:{{ .Values.port }}
+   curl -fsS http://127.0.0.1:{{ .Values.service.port }}/healthz
+   curl -fsS http://{{ include "whittle.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local/healthz
+
+3. Admin token
+   {{- if .Values.admin.create }}
+   - The chart created Secret {{ include "whittle.adminSecretName" . }} key admin-token
+     from admin.token. It is passed as WHITTLE_ADMIN_TOKEN.
+   {{- else if .Values.admin.existingSecret }}
+   - WHITTLE_ADMIN_TOKEN reads key admin-token from existing Secret
+     {{ .Values.admin.existingSecret }}.
+   {{- else }}
+   - No admin token is configured. Set admin.existingSecret or admin.create
+     to enable admin operations.
+   {{- end }}
+
+4. Bootstrap services
+   {{- if .Values.bootstrap.create }}
+   - The chart created Secret {{ include "whittle.bootstrapSecretName" . }} key
+     bootstrap.json from bootstrap.services. It is mounted at
+     /etc/whittle/bootstrap.json and read via WHITTLE_BOOTSTRAP.
+   {{- else if .Values.bootstrap.existingSecret }}
+   - bootstrap.json is mounted from existing Secret
+     {{ .Values.bootstrap.existingSecret }} key bootstrap.json.
+   {{- else }}
+   - No bootstrap file is mounted. Set bootstrap.existingSecret or
+     bootstrap.create with services to register Grit and other clients.
+   {{- end }}
+
+5. Signing key and data
+   - The SQLite database and signing-key.pem live on PVC
+     {{ include "whittle.claimName" . }} at /var/lib/whittle.
+   - The deployment is single-replica with Recreate strategy because SQLite on
+     a ReadWriteOnce volume has one writer.

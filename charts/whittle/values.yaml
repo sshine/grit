@@ -1,0 +1,147 @@
+# Whittle is a single-replica SQLite capability token service deployed alongside
+# Grit in the same namespace.
+#
+# Public DNS and TLS termination belong to the cluster configuration beside
+# this release; point the public issuer hostname at the gateway and route it
+# to this chart's Service.
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+# Neither Whittle nor its sidecars call the Kubernetes API, so the token is
+# not mounted.
+automountServiceAccountToken: false
+
+commonLabels: {}
+deploymentAnnotations: {}
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+revisionHistoryLimit: 10
+
+image:
+  repository: cr.shine.town/sshine/whittle
+  # Empty means the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Fixed at 1: SQLite lives on a ReadWriteOnce volume with a single writer.
+# The Deployment also uses the Recreate strategy. Changing this value fails
+# rendering instead of producing a second writer.
+replicaCount: 1
+
+# Required public URL that appears as the token issuer claim. Must match the
+# hostname clients use to reach Whittle.
+issuer: https://whittle.example.com
+
+# Container HTTP listen port. WHITTLE_BIND is derived as 0.0.0.0:<port>.
+port: 8080
+
+# SQLite database path and signing key path inside the data PVC.
+databasePath: /var/lib/whittle/whittle.db
+keyFile: /var/lib/whittle/signing-key.pem
+
+# Log filter passed as WHITTLE_LOG.
+logLevel: info
+
+# Optional token limits passed as WHITTLE_MAX_TTL_SECONDS and
+# WHITTLE_MAX_DEPTH. Empty omits the environment variable and uses the
+# binary's defaults.
+maxTtlSeconds: ""
+maxDepth: ""
+
+# Admin API token passed as WHITTLE_ADMIN_TOKEN from a Secret key
+# `admin-token`. Use an existing Secret or create one from admin.token.
+# Do not commit a real token.
+admin:
+  # When set, mount key `admin-token` from this Secret.
+  existingSecret: ""
+  # Create a Secret named <fullname>-admin when true.
+  create: false
+  token: ""
+
+# Bootstrap services passed to Whittle via WHITTLE_BOOTSTRAP pointing at
+# /etc/whittle/bootstrap.json. The file schema is:
+#   {"services":[{"name":"grit","namespace":"grit","client_secret":"..."}]}
+# Use an existing Secret with key `bootstrap.json` or create one from
+# bootstrap.services. Do not commit real client secrets.
+bootstrap:
+  # When set, mount key `bootstrap.json` from this Secret.
+  existingSecret: ""
+  # Create a Secret named <fullname>-bootstrap when true.
+  create: false
+  # Each item may be written in values as:
+  #   - name: grit
+  #     namespace: grit
+  #     clientSecret: change-me
+  services: []
+
+# Reserved for the target cluster's ingress/gateway configuration.
+service:
+  port: 80
+  annotations: {}
+
+persistence:
+  # Use an existing claim instead of creating one for SQLite.
+  existingClaim: ""
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  fsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 30
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 2
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+terminationGracePeriodSeconds: 30
+
+# Extra container env entries for the whittle container.
+env: []
+# Extra container envFrom entries for the whittle container.
+envFrom: []
+extraVolumeMounts: []
+extraVolumes: []

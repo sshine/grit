@@ -1,0 +1,157 @@
+{{- if ne (int .Values.replicaCount) 1 }}
+{{- fail "replicaCount must be 1: Whittle stores SQLite on a single-writer ReadWriteOnce volume" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "whittle.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "whittle.labels" . | nindent 4 }}
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  strategy:
+    # SQLite on a ReadWriteOnce volume has one writer.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "whittle.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "whittle.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or .Values.bootstrap.create .Values.admin.create .Values.podAnnotations }}
+      annotations:
+        {{- if .Values.bootstrap.create }}
+        checksum/bootstrap: {{ include (print $.Template.BasePath "/secret-bootstrap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if .Values.admin.create }}
+        checksum/admin: {{ include (print $.Template.BasePath "/secret-admin.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "whittle.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: whittle
+          image: {{ include "whittle.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+              protocol: TCP
+          env:
+            - name: WHITTLE_BIND
+              value: {{ printf "0.0.0.0:%v" .Values.port | quote }}
+            - name: WHITTLE_DATABASE
+              value: {{ .Values.databasePath | quote }}
+            - name: WHITTLE_ISSUER
+              value: {{ required "issuer is required" .Values.issuer | quote }}
+            - name: WHITTLE_KEY_FILE
+              value: {{ .Values.keyFile | quote }}
+            - name: WHITTLE_LOG
+              value: {{ .Values.logLevel | quote }}
+            {{- if not (kindIs "invalid" .Values.maxTtlSeconds) }}
+            {{- if ne (toString .Values.maxTtlSeconds) "" }}
+            - name: WHITTLE_MAX_TTL_SECONDS
+              value: {{ .Values.maxTtlSeconds | toString | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.maxDepth) }}
+            {{- if ne (toString .Values.maxDepth) "" }}
+            - name: WHITTLE_MAX_DEPTH
+              value: {{ .Values.maxDepth | toString | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if or .Values.bootstrap.existingSecret .Values.bootstrap.create }}
+            - name: WHITTLE_BOOTSTRAP
+              value: /etc/whittle/bootstrap.json
+            {{- end }}
+            {{- if or .Values.admin.existingSecret .Values.admin.create }}
+            - name: WHITTLE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "whittle.adminSecretName" . }}
+                  key: admin-token
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/whittle
+            - name: tmp
+              mountPath: /tmp
+            {{- if or .Values.bootstrap.existingSecret .Values.bootstrap.create }}
+            - name: bootstrap
+              mountPath: /etc/whittle
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "whittle.claimName" . }}
+        - name: tmp
+          emptyDir: {}
+        {{- if or .Values.bootstrap.existingSecret .Values.bootstrap.create }}
+        - name: bootstrap
+          secret:
+            secretName: {{ include "whittle.bootstrapSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: bootstrap.json
+                path: bootstrap.json
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
