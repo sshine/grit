@@ -1314,7 +1314,7 @@ button.copy-button:hover {
 
 .sidebar-meta-list li {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
 }
 
@@ -3238,7 +3238,7 @@ textarea.form-control {
 .sidebar-release {
   display: flex;
   gap: 8px;
-  align-items: flex-start;
+  align-items: center;
   margin-bottom: 8px;
 }
 
