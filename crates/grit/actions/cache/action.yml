@@ -1,0 +1,26 @@
+name: Cache
+description: Restore and save paths in the repository cache using a deterministic key and optional restore-key prefixes.
+inputs:
+  key:
+    description: Exact cache key to restore and save.
+    type: string
+    required: true
+  path:
+    description: Newline-separated files or directories to archive.
+    type: string
+    required: true
+  restore-keys:
+    description: Newline-separated key prefixes tried when the exact key misses.
+    type: string
+    default: ""
+  scope:
+    description: Logical cache scope namespace.
+    type: string
+    default: "default"
+  fail-on-cache-miss:
+    description: Fail the step when neither the exact key nor a restore-key prefix matches.
+    type: boolean
+    default: "false"
+runs:
+  using: builtin
+  builtin: cache

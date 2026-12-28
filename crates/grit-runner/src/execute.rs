@@ -203,6 +203,7 @@ struct JobRuntime<'a> {
     workspace: &'a Path,
     askpass: &'a Path,
     settings: &'a ExecutionSettings,
+    cache: tokio::sync::Mutex<crate::cache_action::CacheRuntime>,
 }
 
 impl JobRuntime<'_> {
@@ -297,6 +298,12 @@ async fn run_assignment(
         workspace,
         askpass,
         settings,
+        cache: tokio::sync::Mutex::new(crate::cache_action::CacheRuntime::from_env(
+            api.base.clone(),
+            api.token.clone(),
+            assignment.org.clone(),
+            assignment.repo.clone(),
+        )),
     };
     let mut job_outputs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut previous_success = true;
@@ -412,6 +419,7 @@ async fn run_assignment(
     } else if api.cancelled().await {
         Ok(JobStatus::Cancelled)
     } else {
+        runtime.cache.lock().await.finish(workspace, api).await;
         Ok(JobStatus::Success)
     }
 }
@@ -520,23 +528,43 @@ fn execute_action<'a>(
         let builtin = action.manifest.runs.using == "builtin";
         if builtin {
             let builtin_name = action.manifest.runs.builtin.as_deref().unwrap_or("");
-            if builtin_name != "checkout" {
-                bail!(
+            match builtin_name {
+                "checkout" => {
+                    perform_checkout(
+                        runtime.api,
+                        runtime.assignment,
+                        parent_step_index,
+                        &inputs,
+                        working_directory,
+                        runtime.askpass,
+                        Some(token.as_str()),
+                    )
+                    .await?;
+                }
+                "cache" | "nix-cache" => {
+                    let resolved_inputs: BTreeMap<String, String> = inputs
+                        .iter()
+                        .map(|(key, value)| (key.clone(), interpolate(value, &action_vars)))
+                        .collect();
+                    runtime
+                        .cache
+                        .lock()
+                        .await
+                        .execute_builtin_step(
+                            parent_step_index,
+                            builtin_name,
+                            &resolved_inputs,
+                            runtime.workspace,
+                            runtime.api,
+                        )
+                        .await?;
+                }
+                other => bail!(
                     "unsupported built-in action `{}` for `{}`",
-                    builtin_name,
+                    other,
                     action.reference
-                );
+                ),
             }
-            perform_checkout(
-                runtime.api,
-                runtime.assignment,
-                parent_step_index,
-                &inputs,
-                working_directory,
-                runtime.askpass,
-                Some(token.as_str()),
-            )
-            .await?;
             let outputs = evaluate_action_outputs(&action.manifest, &action_vars)?;
             return Ok(ActionRunOutcome {
                 exit_code: 0,
@@ -771,6 +799,20 @@ fn variables_with_env(
         combined.insert(format!("env.{key}"), value.clone());
     }
     combined
+}
+
+#[async_trait::async_trait]
+impl crate::cache_action::ActionLogger for Api {
+    async fn log(&self, index: Option<usize>, line: String) {
+        let _ = self
+            .report(ReportEvent::Log {
+                index,
+                stream: LogStream::Stdout,
+                line,
+                ts: now(),
+            })
+            .await;
+    }
 }
 
 async fn mark_remaining(_api: &Api) {
@@ -1302,7 +1344,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use grit::ci::actions::{
-        ActionOrigin, CANONICAL_ECHO, builtin_action, derive_action_capabilities,
+        ActionOrigin, CANONICAL_CACHE, CANONICAL_ECHO, builtin_action, derive_action_capabilities,
         parse_action_manifest,
     };
     use grit::ci::permissions::{
@@ -2012,6 +2054,43 @@ jobs:
             "{exchanges:?}"
         );
         assert!(!exchanges.is_empty());
+    }
+
+    #[tokio::test]
+    async fn builtin_cache_action_dispatches_restore_and_save() {
+        let manifest = builtin_action(CANONICAL_CACHE)
+            .expect("builtin cache manifest")
+            .expect("cache manifest present");
+        let action = ResolvedAction {
+            reference: CANONICAL_CACHE.to_string(),
+            origin: ActionOrigin::Builtin,
+            manifest,
+            capabilities: Vec::new(),
+        };
+        let steps = vec![action_step(
+            0,
+            "cache",
+            CANONICAL_CACHE,
+            BTreeMap::from([
+                ("key".to_string(), "dispatch-test".to_string()),
+                ("path".to_string(), ".".to_string()),
+            ]),
+            Vec::new(),
+        )];
+        let assignment = test_assignment(
+            steps,
+            BTreeMap::from([(CANONICAL_CACHE.to_string(), action)]),
+            vec![DELEGATION_CAPABILITY.to_string()],
+            false,
+        );
+        let (status, events, _, _) = run_test_assignment(assignment, None).await;
+        assert_eq!(status, JobStatus::Success, "{:?}", log_lines(&events));
+        let logs = log_lines(&events).join("\n");
+        assert!(
+            logs.contains("cache miss for key `dispatch-test`"),
+            "{logs}"
+        );
+        assert!(logs.contains("cache save failed"), "{logs}");
     }
 
     #[test]

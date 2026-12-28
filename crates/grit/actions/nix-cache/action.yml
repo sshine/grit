@@ -1,0 +1,34 @@
+name: Nix Cache
+description: Restore and save the Nix store through the repository cache, deriving keys from flake.lock and pruning old lock states.
+inputs:
+  key:
+    description: Override the cache key derived automatically from flake.lock.
+    type: string
+    required: false
+  restore-keys:
+    description: Newline-separated key prefixes; defaults to the Nix system prefix when the key is derived.
+    type: string
+    required: false
+  path:
+    description: Newline-separated Nix store paths to archive.
+    type: string
+    default: "/nix/store"
+  flake-lock:
+    description: Path to the flake.lock file used to derive the key.
+    type: string
+    default: "flake.lock"
+  system:
+    description: Nix system string included in derived keys (defaults to the runner system).
+    type: string
+    required: false
+  scope:
+    description: Logical cache scope namespace.
+    type: string
+    default: "nix-cache"
+  prune:
+    description: Prune policy after save (off, or comma-separated keep=N, max-age=DAYS and max-bytes=N).
+    type: string
+    default: "keep=5"
+runs:
+  using: builtin
+  builtin: nix-cache

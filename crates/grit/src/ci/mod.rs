@@ -19,10 +19,10 @@ pub mod workflow;
 
 pub use actions::{
     ActionCapabilityContext, ActionInput, ActionManifest, ActionOrigin, ActionOutput, ActionRef,
-    ActionResolutionPolicy, ActionRuns, ActionSource, ActionValueType, CANONICAL_CHECKOUT,
-    CANONICAL_ECHO, CompositeStep, ResolvedAction, attenuate_capabilities, builtin_action,
-    builtin_manifests, canonicalize_action_reference, canonicalize_uses,
-    derive_action_capabilities, parse_action_manifest, resolve_action,
+    ActionResolutionPolicy, ActionRuns, ActionSource, ActionValueType, CANONICAL_CACHE,
+    CANONICAL_CHECKOUT, CANONICAL_ECHO, CANONICAL_NIX_CACHE, CompositeStep, ResolvedAction,
+    attenuate_capabilities, builtin_action, builtin_manifests, canonicalize_action_reference,
+    canonicalize_uses, derive_action_capabilities, parse_action_manifest, resolve_action,
     validate_action_capabilities,
 };
 pub use permissions::{
@@ -55,5 +55,6 @@ pub use trigger::{
 };
 pub use workflow::{
     JobSpec, PushFilter, StepSpec, Triggers, Workflow, WorkflowError, expand_matrix, glob_match,
-    is_builtin_checkout, is_safe_identifier, parse_workflow, parse_workflow_value,
+    is_builtin_cache, is_builtin_checkout, is_builtin_nix_cache, is_safe_identifier,
+    parse_workflow, parse_workflow_value,
 };

@@ -143,11 +143,16 @@ references are mapped to vendored built-ins:
   `grit/checkout@v1`;
 - `actions/echo@v1` (major version 1 shorthand) and `grit/echo@v1` resolve to
   the built-in composite action `grit/echo@v1`;
+- `actions/cache@*` and `grit/cache@*` canonicalize to the built-in generic
+  cache action `grit/cache@v1`;
+- `actions/nix-cache@*` and `grit/nix-cache@*` canonicalize to the built-in
+  Nix cache action `grit/nix-cache@v1`;
 - unknown names in the `actions/` or `grit/` namespaces are rejected rather
   than fetched from a marketplace.
 
 Built-in actions are embedded in the Grit binary and upgraded only with Grit.
-They include the native checkout action and the composite `echo` example.
+They include the native checkout action, the composite `echo` example, and the
+`cache` and `nix-cache` built-ins described under [Cache](#cache).
 Custom actions must live in the triggering repository at the triggering commit
 and provide an `action.yml`/`action.yaml` manifest at `action.yml` (repository
 root), `<path>/action.yml` for `org/repo/<path>@ref`, or
@@ -322,11 +327,167 @@ action whose requested capabilities are wider or which is privileged without
 opt-in. Runner reporting and cancellation continue to authenticate with the
 job token; only CI action child processes receive the exchanged action token.
 
+## Cache
+
+Grit CI provides a generic, dumb, content-keyed **cache entry** primitive.
+Workflows use it directly with the built-in `cache` CI action or let a project
+specialize on top of it, as the built-in `nix-cache` CI action does. Both are
+vendored built-in actions in the shared action registry (manifests under
+`crates/grit/actions/cache` and `crates/grit/actions/nix-cache`); the job token
+performs their cache HTTP calls because a cache entry is runner
+infrastructure scoped to the job's repository. A cache
+entry is owned by one repository and a logical scope; keys and restore-key
+prefixes are printable ASCII without whitespace and scopes use ASCII letters,
+digits, `.`, `_` and `-`.
+
+### Contract and API
+
+Every cache endpoint requires an authenticated caller. Restore and list use
+`contents:read`; save, delete and prune use `contents:write`. A job token may
+also save, delete or prune entries for the repository its job belongs to when
+it has `contents:read`, so cache actions work with the default read-only job
+token. Existing policy and audit checks apply.
+
+- `GET /api/v1/orgs/{org}/repos/{repo}/cache[?scope=<scope>]` lists entries
+  (`scope`, `key`, `size`, `sha256`, `created_at`, `accessed_at`,
+  `accessed_count`) and total bytes visible to the caller.
+- `GET /api/v1/orgs/{org}/repos/{repo}/cache/restore?scope=<scope>&key=<key>&restore_keys=<prefixes>`
+  returns the raw archive for the exact key, or for the newest entry matching
+  the first matching newline-separated prefix. Response headers
+  `x-grit-cache-key`, `x-grit-cache-scope`, `x-grit-cache-sha256` and
+  `x-grit-cache-size` identify the matched entry. A miss is `404`. Restores
+  update `accessed_at` and `accessed_count`.
+- `PUT /api/v1/orgs/{org}/repos/{repo}/cache/archive?scope=<scope>&key=<key>`
+  uploads raw archive bytes. An optional `x-grit-content-sha256` header is
+  verified against the uploaded bytes. A save replaces the previous entry for
+  the same repository, scope and key (deleting its old archive file) and
+  returns `201` with the new entry metadata. Uploads are streamed to a
+  temporary file and atomically renamed; partial uploads never become entries.
+- `DELETE /api/v1/orgs/{org}/repos/{repo}/cache/archive?scope=<scope>&key=<key>`
+  deletes one entry and its archive file.
+- `POST /api/v1/orgs/{org}/repos/{repo}/cache/prune` accepts a JSON policy
+  `{ "scope"?: string, "max_entries"?: number, "max_bytes"?: number,
+  "max_age_seconds"?: number }` and returns removed/remaining entry and byte
+  counts. Least-recently-accessed entries are removed until the entry and byte
+  bounds hold; entries at least `max_age_seconds` old since last access are
+  always removed.
+
+Archive bytes live in a `cache/` directory beside SQLite and the `assets/`
+directory. Metadata lives in the `cache_entries` table and is deleted with its
+repository (cascade), while the files are removed when a repository or
+organisation is deleted. After every successful save Grit applies default
+bounded retention for that scope: at most 20 entries, at most 10 GiB and 30
+days since last access. A single archive is limited to 2 GiB by default.
+
+### Built-in cache actions
+
+`actions/cache@*` and `grit/cache@*` are the generic cache action. Inputs:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `key` | required | Exact cache key to restore and save. |
+| `path` | required | Newline-separated file or directory paths to archive; relative paths resolve inside the workspace, absolute paths are preserved. |
+| `restore-keys` | empty | Newline-separated prefixes tried in order when the exact key misses. |
+| `scope` | `default` | Cache scope namespace. |
+| `fail-on-cache-miss` | `false` | Fail the step when no entry matches exact key or restore keys. |
+
+The action restores when its step runs (exact key, then restore-key prefixes
+newest first) and registers a save for the end of a successful job. Saves are
+best-effort: pack or upload failures are logged and do not fail the job after a
+successful run. Restore failures and corrupt archives fail the step clearly.
+The archive format is deterministic (sorted paths, no timestamps) and preserves
+modes and symlinks; extraction rejects parent traversal. A typical step is:
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+  - uses: actions/cache@v4
+    with:
+      key: Linux-rust-${{ github.sha }}
+      path: |
+        target
+      restore-keys: |
+        Linux-rust-
+  - run: cargo test
+```
+
+`actions/nix-cache@*` and `grit/nix-cache@*` specialize the primitive for Nix:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `key` | derived | Override the derived `flake.lock` key. |
+| `restore-keys` | `nix-<system>-` when derived | Newline-separated prefixes; empty when `key` is explicit and no prefixes are given. |
+| `path` | `/nix/store` | Newline-separated Nix store paths to save (and roots for the store archive). |
+| `flake-lock` | `flake.lock` | Lock file read from the workspace to derive the key. |
+| `system` | runner system / `GRIT_NIX_SYSTEM` | Nix system string included in the key. |
+| `scope` | `nix-cache` | Cache scope namespace. |
+| `prune` | `keep=5` | Client-side prune policy after save: `off`, or comma-separated `keep=N`, `max-age=DAYS` (with optional `d`/`s` suffix), `max-bytes=N`. |
+
+The derived key is `nix-<system>-<first 32 hex chars of SHA-256>` over the
+canonical JSON of the whole lock file (object keys sorted recursively). A
+formatting-only change to `flake.lock` keeps the key; any input revision or
+nar hash change produces a new key, and the default restore prefix falls back
+to the previous store archive for the same system. The action restores before
+the build step that follows it and saves at the end of a successful job. Save
+runs `tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C / -cf
+<stage>/store.tar <paths>` and `nix-store --dump-db` into `<stage>/nix-db`,
+packs both into the generic cache archive and uploads it; restore unpacks the
+bundle, extracts `store.tar` into `/` and feeds `nix-db` to
+`nix-store --load-db`. The runner therefore needs to be allowed to write
+`/nix` and the Nix tools on `PATH`; the command boundary is injectable so tests
+exercise the same flow with a recording fake. After save it calls the prune
+endpoint with the parsed policy (unless `prune: off`). Example:
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+  - uses: actions/nix-cache@v1
+    with:
+      system: x86_64-linux
+      prune: keep=3, max-age=7d
+  - run: nix flake check
+```
+
+### Design notes from the Nix action research
+
+The evaluation at `~/Projects/nursery/nix-actions-eval` and the article
+"Four ways to install Nix and GitHub Actions" (simonshine.dk) compared
+`cachix/install-nix-action`, `NixOS/nix-installer-action`,
+`nixbuild/nix-quick-install-action` and
+`DeterminateSystems/nix-installer-action`. Key findings that shaped this
+action:
+
+- None of the four actions caches the Nix store itself. Determinate's cache
+  entry is only its 46.9 MiB installer binary; restoring it did not improve
+  install time, so it saves download dependency rather than wall clock.
+- Determinate had the slowest install (8.8 s cold, 7.5-10.1 s warm, versus
+  0.6-4.3 s for the others) because it downloads a larger payload and performs
+  DNS SRV discovery, a feature-flag check-in, FlakeHub login and telemetry, but
+  its job total was fastest (24-30 s versus 36-45 s) and its first build was
+  5-6 s versus 14-18 s. The likely reason is that its `/etc/nix/nix.conf` sets
+  `lazy-trees = true`, which avoids eagerly copying/evaluating lock inputs; the
+  measurement did not isolate the Nix implementation from that setting.
+- Most of the advantage over a hand-rolled install is suppressing the channel
+  unpack (`--no-channel-add`), not installing Nix faster.
+
+Grit's `nix-cache` action therefore does not try to replace the Nix installer
+or binary substituters. It gives Grit CI a first-party, repository-scoped store
+cache without marketplace action fetches, third-party OIDC login or FlakeHub
+credentials: it snapshots the store and database through the generic cache
+API, uses the lock file as the deterministic key, and leaves `lazy-trees` and
+binary-cache selection to the runner's Nix configuration. Pruning is its main
+knob: default retention plus the action's `prune` input keep a bounded set of
+recent lock states. Daemonless/fast installs still belong to the runner image,
+and Nix's own substituters remain the right path for clean store paths that are
+already available from a binary cache.
+
 ## Storage
 
-SQLite tables `workflow_runs`, `workflow_jobs`, `workflow_steps` and
-`workflow_logs` mirror the UI model. Logs are retained with the run; deleting a
-repository cascades to runs and logs.
+SQLite tables `workflow_runs`, `workflow_jobs`, `workflow_steps`,
+`workflow_logs` and `cache_entries` mirror the UI model. Logs are retained with
+the run; cache archive bytes live in `cache/` beside `assets/` and metadata is
+deleted with the repository. Deleting a repository cascades to runs, logs and
+cache entries.
 
 ## Deployment
 

@@ -18,6 +18,10 @@ use crate::actions::reference::{ActionId, SemVer};
 pub const BUILTIN_ORG: &str = "actions";
 /// Canonical id of the built-in checkout action.
 pub const BUILTIN_CHECKOUT: &str = "actions/checkout";
+/// Canonical id of the built-in generic cache action.
+pub const BUILTIN_CACHE: &str = "actions/cache";
+/// Canonical id of the built-in optimized Nix cache action.
+pub const BUILTIN_NIX_CACHE: &str = "actions/nix-cache";
 
 /// How a compatibility alias differs from a repository rename.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,14 +290,184 @@ pub fn builtin_registry() -> InMemoryRegistry {
             )
             .expect("builtin checkout release");
     }
-    // Legacy Grit CI canonicalized checkout to `grit/checkout@v1`; keep that
-    // spelling working through the compatibility mapping to `actions/checkout`.
-    registry.set_alias(ActionAlias {
-        from: ActionId::parse("grit/checkout").expect("legacy checkout id"),
-        to: ActionId::parse(BUILTIN_CHECKOUT).expect("builtin checkout id"),
-        kind: AliasKind::Compatibility,
-    });
+    for (version, tag) in [
+        ("1.0.0", "v1.0.0"),
+        ("4.0.0", "v4.0.0"),
+        ("4.1.0", "v4.1.0"),
+        ("4.2.0", "v4.2.0"),
+    ] {
+        let version_value = SemVer::parse(version).expect("builtin SemVer");
+        let manifest = cache_manifest();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "builtin".to_string(),
+            format!("{BUILTIN_CACHE}@{version_value}"),
+        );
+        let content = ActionContent { manifest, files };
+        registry
+            .publish(
+                ActionId::parse(BUILTIN_CACHE).expect("builtin action id"),
+                version_value,
+                tag,
+                content,
+            )
+            .expect("builtin cache release");
+    }
+    {
+        let version_value = SemVer::parse("1.0.0").expect("builtin SemVer");
+        let manifest = nix_cache_manifest();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "builtin".to_string(),
+            format!("{BUILTIN_NIX_CACHE}@{version_value}"),
+        );
+        let content = ActionContent { manifest, files };
+        registry
+            .publish(
+                ActionId::parse(BUILTIN_NIX_CACHE).expect("builtin action id"),
+                version_value,
+                "v1.0.0",
+                content,
+            )
+            .expect("builtin nix-cache release");
+    }
+    // Legacy Grit CI canonicalized built-ins to `grit/<name>@v1`; keep those
+    // spellings working through compatibility mappings to the actions/ ids.
+    for (from, to) in [
+        ("grit/checkout", BUILTIN_CHECKOUT),
+        ("grit/cache", BUILTIN_CACHE),
+        ("grit/nix-cache", BUILTIN_NIX_CACHE),
+    ] {
+        registry.set_alias(ActionAlias {
+            from: ActionId::parse(from).expect("legacy builtin id"),
+            to: ActionId::parse(to).expect("builtin action id"),
+            kind: AliasKind::Compatibility,
+        });
+    }
     registry
+}
+
+fn string_input(required: bool, default: Option<&str>, description: &str) -> InputSpec {
+    InputSpec {
+        input_type: InputType::String,
+        required,
+        default: default.map(|value| serde_json::json!(value)),
+        description: Some(description.to_string()),
+    }
+}
+
+fn cache_manifest() -> ActionManifest {
+    let mut inputs = BTreeMap::new();
+    inputs.insert(
+        "key".to_string(),
+        string_input(true, None, "Exact cache key to restore and save"),
+    );
+    inputs.insert(
+        "path".to_string(),
+        string_input(
+            true,
+            None,
+            "Newline-separated files or directories to archive",
+        ),
+    );
+    inputs.insert(
+        "restore-keys".to_string(),
+        string_input(
+            false,
+            Some(""),
+            "Newline-separated key prefixes tried when the exact key misses",
+        ),
+    );
+    inputs.insert(
+        "scope".to_string(),
+        string_input(false, Some("default"), "Logical cache scope namespace"),
+    );
+    inputs.insert(
+        "fail-on-cache-miss".to_string(),
+        InputSpec {
+            input_type: InputType::Boolean,
+            required: false,
+            default: Some(serde_json::json!(false)),
+            description: Some(
+                "Fail the step when neither the exact key nor a restore-key prefix matches"
+                    .to_string(),
+            ),
+        },
+    );
+    ActionManifest {
+        name: "cache".to_string(),
+        description: Some(
+            "Restore and save paths in the repository cache keyed by a deterministic key"
+                .to_string(),
+        ),
+        inputs,
+        outputs: BTreeMap::new(),
+        runs: ActionRuns::builtin("cache"),
+        privileged: false,
+        archived: false,
+        deprecated: None,
+    }
+}
+
+fn nix_cache_manifest() -> ActionManifest {
+    let mut inputs = BTreeMap::new();
+    inputs.insert(
+        "key".to_string(),
+        string_input(
+            false,
+            None,
+            "Override the cache key derived automatically from flake.lock",
+        ),
+    );
+    inputs.insert(
+        "restore-keys".to_string(),
+        string_input(
+            false,
+            None,
+            "Newline-separated key prefixes; defaults to the Nix system prefix",
+        ),
+    );
+    inputs.insert(
+        "path".to_string(),
+        string_input(false, Some("/nix/store"), "Nix store paths to archive"),
+    );
+    inputs.insert(
+        "flake-lock".to_string(),
+        string_input(
+            false,
+            Some("flake.lock"),
+            "Path to the flake.lock file used to derive the key",
+        ),
+    );
+    inputs.insert(
+        "system".to_string(),
+        string_input(false, None, "Nix system string included in derived keys"),
+    );
+    inputs.insert(
+        "scope".to_string(),
+        string_input(false, Some("nix-cache"), "Logical cache scope namespace"),
+    );
+    inputs.insert(
+        "prune".to_string(),
+        string_input(
+            false,
+            Some("keep=5"),
+            "Prune policy after save: off, or keep=N, max-age=DAYS and max-bytes=N",
+        ),
+    );
+    ActionManifest {
+        name: "nix-cache".to_string(),
+        description: Some(
+            "Restore and save the Nix store through the repository cache, deriving keys from flake.lock"
+                .to_string(),
+        ),
+        inputs,
+        outputs: BTreeMap::new(),
+        runs: ActionRuns::builtin("nix-cache"),
+        privileged: false,
+        archived: false,
+        deprecated: None,
+    }
 }
 
 fn checkout_manifest() -> ActionManifest {
@@ -348,15 +522,20 @@ fn checkout_manifest() -> ActionManifest {
 /// Compatibility aliases for old built-in spellings, exposed for registries
 /// that want the same defaults as the built-in catalog.
 pub fn compatibility_alias(action: &ActionId) -> Option<ActionAlias> {
-    if action.org == "grit" && action.repo == "checkout" && action.path.is_empty() {
-        Some(ActionAlias {
-            from: action.clone(),
-            to: ActionId::parse(BUILTIN_CHECKOUT).expect("builtin checkout id"),
-            kind: AliasKind::Compatibility,
-        })
-    } else {
-        None
+    if action.org != "grit" || !action.path.is_empty() {
+        return None;
     }
+    let target = match action.repo.as_str() {
+        "checkout" => BUILTIN_CHECKOUT,
+        "cache" => BUILTIN_CACHE,
+        "nix-cache" => BUILTIN_NIX_CACHE,
+        _ => return None,
+    };
+    Some(ActionAlias {
+        from: action.clone(),
+        to: ActionId::parse(target).expect("builtin action id"),
+        kind: AliasKind::Compatibility,
+    })
 }
 
 /// Convenience constructor for a deprecated/composite manifest in tests and
@@ -409,6 +588,35 @@ mod tests {
             .unwrap();
         assert_eq!(alias.kind, AliasKind::Compatibility);
         assert_eq!(alias.to, checkout);
+    }
+
+    #[test]
+    fn builtin_catalog_resolves_cache_actions_and_legacy_aliases() {
+        let registry = builtin_registry();
+        let cache = ActionId::parse(BUILTIN_CACHE).unwrap();
+        let versions: Vec<String> = registry
+            .releases(&cache)
+            .iter()
+            .map(|release| release.version.to_string())
+            .collect();
+        assert_eq!(versions, vec!["1.0.0", "4.0.0", "4.1.0", "4.2.0"]);
+        let cache_alias = registry
+            .alias(&ActionId::parse("grit/cache").unwrap())
+            .unwrap();
+        assert_eq!(cache_alias.kind, AliasKind::Compatibility);
+        assert_eq!(cache_alias.to, cache);
+        let nix = ActionId::parse(BUILTIN_NIX_CACHE).unwrap();
+        let nix_versions: Vec<String> = registry
+            .releases(&nix)
+            .iter()
+            .map(|release| release.version.to_string())
+            .collect();
+        assert_eq!(nix_versions, vec!["1.0.0"]);
+        let nix_alias = registry
+            .alias(&ActionId::parse("grit/nix-cache").unwrap())
+            .unwrap();
+        assert_eq!(nix_alias.kind, AliasKind::Compatibility);
+        assert_eq!(nix_alias.to, nix);
     }
 
     #[test]

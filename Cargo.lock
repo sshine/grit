@@ -862,6 +862,7 @@ name = "grit-runner"
 version = "0.1.42"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "clap",

@@ -129,6 +129,34 @@ Deferred work around running jobs outside the in-cluster Kubernetes runner:
   autoscaler itself (KEDA or a generic cloud scaler) stays outside Grit; the
   cluster-side groundwork is separate chart/kubenix work.
 
+## Cache and Nix caching
+
+Deferred work for the generic cache primitive and the built-in `nix-cache`
+CI action beyond repository-scoped content-keyed archives:
+
+- **Nix binary cache / p2p backend** — The current `nix-cache` action snapshots
+  store paths through the generic cache API. It does not implement nix-p2p,
+  Nix's substituter protocol, or integration with Attic/Cachix style binary
+  caches; those remain separate research. The cache is a CI build cache, not a
+  replacement for `cache.nixos.org` or a binary cache service.
+- **Chunking, compression and deduplication** — Archives are stored whole per
+  repository/scope/key and uploaded/downloaded in memory by the runner HTTP
+  transport. Content-addressed chunk storage, compression and streaming
+  large-archive transfer are future work; retention currently only enforces
+  per-scope entry/byte/age bounds and LRU eviction.
+- **Cache settings and UI** — Retention defaults are compiled in and can be
+  tightened through the prune endpoint or action `prune` input. Per-organisation
+  and per-repository retention configuration in `_config` and the Settings
+  wizard is deferred (and would need typed settings projection and
+  validation).
+- **Cross-repository or organisation-shared caches** — Entries are isolated per
+  repository and scope. Sharing a cache namespace across repositories would
+  need explicit policy/authorization and should not weaken the default
+  repository isolation.
+- **Cache observability** — Per-action metrics and timings (including cache hit
+  ratio and bytes saved/restored) belong to the deferred observability work
+  recorded in the plan, not this iteration.
+
 ## Whittle and distributed authority
 
 Deferred ideas for running workflows through Whittle and handing out authority

@@ -26,9 +26,15 @@ use crate::ci::permissions::{
 pub const CANONICAL_CHECKOUT: &str = "grit/checkout@v1";
 /// Canonical reference for Grit's built-in composite echo action.
 pub const CANONICAL_ECHO: &str = "grit/echo@v1";
+/// Canonical reference for Grit's built-in generic cache action.
+pub const CANONICAL_CACHE: &str = "grit/cache@v1";
+/// Canonical reference for Grit's built-in optimized Nix cache action.
+pub const CANONICAL_NIX_CACHE: &str = "grit/nix-cache@v1";
 
 const CHECKOUT_MANIFEST: &str = include_str!("../../actions/checkout/action.yml");
 const ECHO_MANIFEST: &str = include_str!("../../actions/echo/action.yml");
+const CACHE_MANIFEST: &str = include_str!("../../actions/cache/action.yml");
+const NIX_CACHE_MANIFEST: &str = include_str!("../../actions/nix-cache/action.yml");
 
 /// A parsed Grit action reference `org/repo[/path]@ref`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,8 +180,10 @@ pub fn canonicalize_action_reference(raw: &str) -> Result<Option<String>, String
                 ))
             }
         }
+        "cache" => Ok(Some(CANONICAL_CACHE.to_string())),
+        "nix-cache" => Ok(Some(CANONICAL_NIX_CACHE.to_string())),
         _ => Err(format!(
-            "unknown built-in action `{raw}`: built-in actions are `actions/checkout` and `actions/echo` (aliases under `grit/`); other actions are not fetched from a marketplace"
+            "unknown built-in action `{raw}`: built-in actions are `actions/checkout`, `actions/echo`, `actions/cache` and `actions/nix-cache` (aliases under `grit/`); other actions are not fetched from a marketplace"
         )),
     }
 }
@@ -571,7 +579,7 @@ pub fn parse_action_manifest(source: &str, yaml: &str) -> Result<ActionManifest,
                     "action manifest `{source}`: `runs.using: builtin` requires `runs.builtin`"
                 ));
             };
-            if !matches!(builtin, "checkout" | "echo") {
+            if !matches!(builtin, "checkout" | "echo" | "cache" | "nix-cache") {
                 return Err(format!(
                     "action manifest `{source}`: unknown built-in `{builtin}`"
                 ));
@@ -712,6 +720,10 @@ static BUILTIN_MANIFESTS: LazyLock<Result<BTreeMap<String, ActionManifest>, Stri
         manifests.insert(CANONICAL_CHECKOUT.to_string(), checkout);
         let echo = parse_action_manifest("builtin:grit/echo", ECHO_MANIFEST)?;
         manifests.insert(CANONICAL_ECHO.to_string(), echo);
+        let cache = parse_action_manifest("builtin:grit/cache", CACHE_MANIFEST)?;
+        manifests.insert(CANONICAL_CACHE.to_string(), cache);
+        let nix_cache = parse_action_manifest("builtin:grit/nix-cache", NIX_CACHE_MANIFEST)?;
+        manifests.insert(CANONICAL_NIX_CACHE.to_string(), nix_cache);
         Ok(manifests)
     });
 
@@ -1021,6 +1033,41 @@ mod tests {
         assert_eq!(
             echo.outputs["message"].value,
             "${{ steps.print.outputs.message }}"
+        );
+    }
+
+    #[test]
+    fn builtin_cache_manifests_validate_and_expose_inputs() {
+        let manifests = builtin_manifests().unwrap();
+        assert!(manifests.contains_key(CANONICAL_CACHE));
+        assert!(manifests.contains_key(CANONICAL_NIX_CACHE));
+        let cache = &manifests[CANONICAL_CACHE];
+        assert_eq!(cache.runs.using, "builtin");
+        assert_eq!(cache.runs.builtin.as_deref(), Some("cache"));
+        assert!(cache.inputs["key"].required);
+        assert!(cache.inputs["path"].required);
+        assert_eq!(
+            cache.inputs["fail-on-cache-miss"].value_type,
+            ActionValueType::Boolean
+        );
+        assert_eq!(cache.inputs["scope"].default.as_deref(), Some("default"));
+        let nix = &manifests[CANONICAL_NIX_CACHE];
+        assert_eq!(nix.runs.builtin.as_deref(), Some("nix-cache"));
+        assert_eq!(nix.inputs["path"].default.as_deref(), Some("/nix/store"));
+        assert_eq!(
+            nix.inputs["flake-lock"].default.as_deref(),
+            Some("flake.lock")
+        );
+        assert_eq!(nix.inputs["scope"].default.as_deref(), Some("nix-cache"));
+        assert_eq!(nix.inputs["prune"].default.as_deref(), Some("keep=5"));
+        assert_eq!(
+            canonicalize_uses("actions/cache@v4").unwrap(),
+            CANONICAL_CACHE
+        );
+        assert_eq!(canonicalize_uses("grit/cache@v1").unwrap(), CANONICAL_CACHE);
+        assert_eq!(
+            canonicalize_uses("actions/nix-cache@v1").unwrap(),
+            CANONICAL_NIX_CACHE
         );
     }
 

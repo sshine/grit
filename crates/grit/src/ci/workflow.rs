@@ -21,10 +21,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
-pub use crate::ci::actions::CANONICAL_CHECKOUT;
 use crate::ci::actions::canonicalize_uses;
 use crate::ci::permissions::{PermissionsSpec, default_permissions, parse_permissions_value};
 
+pub use crate::ci::actions::{CANONICAL_CACHE, CANONICAL_CHECKOUT, CANONICAL_NIX_CACHE};
 /// A parsed CI workflow.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Workflow {
@@ -672,6 +672,34 @@ fn parse_step(value: &Value, job_id: &str, step_number: usize) -> Result<StepSpe
                         ));
                     }
                 }
+            } else if canonical == CANONICAL_CACHE {
+                for input in step.with.keys() {
+                    if !matches!(
+                        input.as_str(),
+                        "key" | "path" | "restore-keys" | "scope" | "fail-on-cache-miss"
+                    ) {
+                        return Err(format!(
+                            "{what}: unsupported cache input `{input}`; supported inputs are key, path, restore-keys, scope and fail-on-cache-miss"
+                        ));
+                    }
+                }
+            } else if canonical == CANONICAL_NIX_CACHE {
+                for input in step.with.keys() {
+                    if !matches!(
+                        input.as_str(),
+                        "key"
+                            | "restore-keys"
+                            | "path"
+                            | "flake-lock"
+                            | "system"
+                            | "scope"
+                            | "prune"
+                    ) {
+                        return Err(format!(
+                            "{what}: unsupported nix-cache input `{input}`; supported inputs are key, restore-keys, path, flake-lock, system, scope and prune"
+                        ));
+                    }
+                }
             }
             step.uses = Some(canonical);
         }
@@ -683,6 +711,18 @@ fn parse_step(value: &Value, job_id: &str, step_number: usize) -> Result<StepSpe
 pub fn is_builtin_checkout(uses: &str) -> bool {
     uses == CANONICAL_CHECKOUT
         || canonicalize_uses(uses).is_ok_and(|canonical| canonical == CANONICAL_CHECKOUT)
+}
+
+/// Whether `uses` names or canonicalizes to the built-in generic cache action.
+pub fn is_builtin_cache(uses: &str) -> bool {
+    uses == CANONICAL_CACHE
+        || canonicalize_uses(uses).is_ok_and(|canonical| canonical == CANONICAL_CACHE)
+}
+
+/// Whether `uses` names or canonicalizes to the built-in Nix cache action.
+pub fn is_builtin_nix_cache(uses: &str) -> bool {
+    uses == CANONICAL_NIX_CACHE
+        || canonicalize_uses(uses).is_ok_and(|canonical| canonical == CANONICAL_NIX_CACHE)
 }
 
 fn validate_jobs(jobs: &BTreeMap<String, JobSpec>) -> Result<(), String> {
@@ -1076,6 +1116,67 @@ jobs:
         let permissions = workflow.effective_permissions("build");
         assert_eq!(permissions.grants.len(), 1);
         assert_eq!(permissions.grants[0].action, "contents:read");
+    }
+
+    #[test]
+    fn parses_builtin_cache_and_nix_cache_actions() {
+        let workflow = parse_workflow(
+            "p.yml",
+            r#"
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: x
+    steps:
+      - uses: actions/cache@v4
+        with:
+          key: Linux-rust-${{ github.sha }}
+          path: target
+          restore-keys: |
+            Linux-rust-
+      - uses: actions/nix-cache@v1
+        with:
+          system: x86_64-linux
+          prune: keep=3
+      - name: run
+        run: echo ok
+"#,
+        )
+        .unwrap();
+        let steps = &workflow.jobs["build"].steps;
+        assert_eq!(steps[0].uses.as_deref(), Some(CANONICAL_CACHE));
+        assert_eq!(steps[1].uses.as_deref(), Some(CANONICAL_NIX_CACHE));
+        assert_eq!(
+            steps[1].with.get("prune").map(String::as_str),
+            Some("keep=3")
+        );
+
+        let canonical = parse_workflow(
+            "p.yml",
+            "on: workflow_dispatch\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: grit/cache@v1\n      - uses: grit/nix-cache@v1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            canonical.jobs["a"].steps[0].uses.as_deref(),
+            Some(CANONICAL_CACHE)
+        );
+        assert_eq!(
+            canonical.jobs["a"].steps[1].uses.as_deref(),
+            Some(CANONICAL_NIX_CACHE)
+        );
+
+        let error = parse_workflow(
+            "p.yml",
+            "on: workflow_dispatch\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: actions/cache@v4\n        with:\n          key: k\n          bogus: x\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unsupported cache input"));
+        let error = parse_workflow(
+            "p.yml",
+            "on: workflow_dispatch\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: actions/nix-cache@v1\n        with:\n          bogus: x\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unsupported nix-cache input"));
     }
 
     #[test]
