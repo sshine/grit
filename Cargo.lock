@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "grit"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "aide",
  "anyhow",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "grit-runner"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "whittle"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "anyhow",
  "axum",
