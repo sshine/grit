@@ -366,6 +366,31 @@
     });
   }
 
+  function initBlobViews() {
+    const buttons = Array.from(document.querySelectorAll("[data-blob-view]"));
+    if (!buttons.length) {
+      return;
+    }
+    const box = buttons[0].closest(".blob-box");
+    if (!box) {
+      return;
+    }
+    const panels = Array.from(box.querySelectorAll("[data-blob-panel]"));
+    buttons.forEach(function (button) {
+      button.addEventListener("click", function () {
+        const view = button.getAttribute("data-blob-view");
+        buttons.forEach(function (other) {
+          const active = other === button;
+          other.classList.toggle("active", active);
+          other.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        panels.forEach(function (panel) {
+          panel.hidden = panel.getAttribute("data-blob-panel") !== view;
+        });
+      });
+    });
+  }
+
   function initCharCounters() {
     document.querySelectorAll("[data-char-input]").forEach(function (input) {
       const key = input.getAttribute("data-char-input");
@@ -659,6 +684,7 @@
     initRepoFilter();
     initReleaseFilter();
     initDocTabs();
+    initBlobViews();
     initCharCounters();
     initBindingGroups();
     initRelativeTimes();

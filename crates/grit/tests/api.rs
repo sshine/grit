@@ -1133,6 +1133,59 @@ fn main() {}
 }
 
 #[tokio::test]
+async fn html_repo_page_renders_markdown_blobs_with_source_and_raw_views() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    harness.backend.set_blob(
+        br#"# Grit CI
+
+Runs `workflows` with <script>alert("xss")</script>.
+"#
+        .to_vec(),
+    );
+
+    let page = get(
+        &harness.router,
+        "/r/acme/widget?ref=refs/heads/main&path=docs/cl.md",
+        None,
+    )
+    .await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("<div class=\"markdown-body\" data-blob-panel=\"markdown\">"));
+    assert!(html.contains("id=\"user-content-grit-ci\""));
+    assert!(html.contains("<p>Runs <code>workflows</code> with"));
+    assert!(
+        html.contains(
+            "<div class=\"blob-source\" data-blob-panel=\"source\" hidden><pre># Grit CI"
+        )
+    );
+    assert!(html.contains(
+        "class=\"btn btn-sm active\" data-blob-view=\"markdown\" aria-pressed=\"true\">Markdown</button>"
+    ));
+    assert!(html.contains(
+        "class=\"btn btn-sm\" data-blob-view=\"source\" aria-pressed=\"false\">Source</button>"
+    ));
+    assert!(html.contains("path=docs/cl.md"));
+    assert!(html.contains(">Raw</a>"));
+    assert!(html.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
+    assert!(!html.contains("<script>alert"));
+
+    let non_markdown = get(
+        &harness.router,
+        "/r/acme/widget?ref=refs/heads/main&path=scripts/deploy.sh",
+        None,
+    )
+    .await?;
+    assert_eq!(non_markdown.status, StatusCode::OK);
+    let non_markdown_html = non_markdown.text();
+    assert!(!non_markdown_html.contains("data-blob-view"));
+    assert!(non_markdown_html.contains("<pre># Grit CI"));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_renders_mermaid_fences_and_serves_mermaid_js() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

@@ -1545,6 +1545,7 @@ button.copy-button:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 10px 16px;
   background: var(--bg-muted);
@@ -1563,8 +1564,38 @@ button.copy-button:hover {
 .blob-header .blob-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
   flex: 0 0 auto;
+}
+
+.blob-view-toggle {
+  display: inline-flex;
+  align-items: center;
+}
+
+.blob-view-toggle .btn {
+  margin-left: -1px;
+  border-radius: 0;
+}
+
+.blob-view-toggle .btn:first-child {
+  margin-left: 0;
+  border-radius: var(--control-radius) 0 0 var(--control-radius);
+}
+
+.blob-view-toggle .btn:last-child {
+  border-radius: 0 var(--control-radius) var(--control-radius) 0;
+}
+
+.blob-view-toggle .btn.active,
+.blob-view-toggle .btn.active:hover {
+  position: relative;
+  z-index: 1;
+  background: var(--border-muted);
+  color: var(--fg-muted);
+  cursor: default;
 }
 
 .blob-box pre {

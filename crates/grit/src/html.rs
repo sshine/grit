@@ -6644,6 +6644,14 @@ fn breadcrumb_html(
     output
 }
 
+fn is_markdown_path(path: &str) -> bool {
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    filename.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown"))
+    })
+}
+
 async fn render_blob(
     state: &AppState,
     identity: &Identity,
@@ -6666,6 +6674,7 @@ async fn render_blob(
                 escape_url(target.spec()),
                 escape_url(path)
             );
+            let mut view_toggle = String::new();
             let content = if blob.bytes.contains(&0) {
                 format!(
                     "<div class=\"blob-empty\">Binary object ({} bytes).</div>",
@@ -6673,6 +6682,19 @@ async fn render_blob(
                 )
             } else {
                 match String::from_utf8(blob.bytes) {
+                    Ok(text) if is_markdown_path(path) => {
+                        view_toggle.push_str(
+                            "<div class=\"blob-view-toggle\" role=\"group\" aria-label=\"File view\">\
+                             <button type=\"button\" class=\"btn btn-sm active\" data-blob-view=\"markdown\" aria-pressed=\"true\">Markdown</button>\
+                             <button type=\"button\" class=\"btn btn-sm\" data-blob-view=\"source\" aria-pressed=\"false\">Source</button></div>",
+                        );
+                        format!(
+                            "<div class=\"markdown-body\" data-blob-panel=\"markdown\">{}</div>\
+                             <div class=\"blob-source\" data-blob-panel=\"source\" hidden><pre>{}</pre></div>",
+                            render_markdown(&text),
+                            escape(&text)
+                        )
+                    }
                     Ok(text) => format!("<pre>{}</pre>", escape(&text)),
                     Err(_) => format!(
                         "<div class=\"blob-empty\">Binary object ({} bytes).</div>",
@@ -6681,7 +6703,7 @@ async fn render_blob(
                 }
             };
             let body = format!(
-                "{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\"><button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
+                "{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\">{}<button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
                 repo_header_html(
                     state,
                     identity,
@@ -6695,6 +6717,7 @@ async fn render_blob(
                 breadcrumb_html(org, repo, target, path, false),
                 icon("file"),
                 escape(filename),
+                view_toggle,
                 icon("copy"),
                 escape(&raw_url),
                 content
