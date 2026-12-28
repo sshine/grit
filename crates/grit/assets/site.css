@@ -1458,7 +1458,7 @@ button.copy-button:hover {
 
 .file-row {
   display: grid;
-  grid-template-columns: 22px minmax(140px, 1.2fr) minmax(120px, 1.8fr) 110px;
+  grid-template-columns: 22px minmax(140px, 1.2fr) minmax(120px, 1.8fr) 180px;
   align-items: center;
   gap: 12px;
   padding: 10px 16px;
