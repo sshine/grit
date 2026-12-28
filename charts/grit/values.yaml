@@ -66,6 +66,18 @@ hookKeys:
 #   allowConfigMutations: true
 #   hideUnderscoreRepos: true
 
+# Optional runner definitions applied to _root/_config/config.toml by
+# apply-defaults. Each entry becomes a TOML [[runner]] table. Example:
+#   runners:
+#     - name: nixos
+#       labels: [nixos]
+#       image: cr.shine.town/infra/runners/nixos:latest
+#       pull_policy: Always
+#       privileged: true
+#       capacity: 1
+#       timeout_seconds: 10800
+runners: []
+
 # Attribute the apply-defaults commit to the authenticated user who applied
 # this Deployment, read from Kubernetes API audit logs exported to Loki.
 # Disabled, or when no recent matching event is found, falls back to `helm`.

@@ -28,3 +28,36 @@ data:
     [display]
     # Hide repositories whose names start with an underscore.
     hide_underscore_repos = {{ printf "%t" $hideUnderscoreRepos }}
+{{- range .Values.runners }}
+    [[runner]]
+    name = {{ .name | quote }}
+    labels = [{{ range $i, $label := .labels }}{{ if $i }}, {{ end }}{{ $label | quote }}{{ end }}]
+    image = {{ .image | quote }}
+{{- with .pull_policy }}
+    pull_policy = {{ . | quote }}
+{{- end }}
+{{- if hasKey . "privileged" }}
+    privileged = {{ .privileged }}
+{{- end }}
+{{- with .cpu_request }}
+    cpu_request = {{ . | quote }}
+{{- end }}
+{{- with .memory_request }}
+    memory_request = {{ . | quote }}
+{{- end }}
+{{- with .cpu_limit }}
+    cpu_limit = {{ . | quote }}
+{{- end }}
+{{- with .memory_limit }}
+    memory_limit = {{ . | quote }}
+{{- end }}
+{{- with .capacity }}
+    capacity = {{ . }}
+{{- end }}
+{{- with .timeout_seconds }}
+    timeout_seconds = {{ . }}
+{{- end }}
+{{- with .env }}
+    env = [{{ range $i, $entry := . }}{{ if $i }}, {{ end }}{ name = {{ $entry.name | quote }}, value = {{ $entry.value | quote }} }{{ end }}]
+{{- end }}
+{{- end }}
