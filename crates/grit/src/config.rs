@@ -91,7 +91,9 @@ impl ServerConfig {
                 let client = crate::whittle::WhittleClient::new(whittle_config.clone())
                     .map_err(|error| format!("configure Whittle job token issuer: {error}"))?;
                 job_token_issuer = Some(Arc::new(crate::ci::local::WhittleJobTokenIssuer::new(
-                    client, audience,
+                    client,
+                    audience,
+                    Some(whittle_config.base_url.clone()),
                 )));
                 let whittle = Arc::new(
                     crate::whittle::WhittleVerifier::new(whittle_config)

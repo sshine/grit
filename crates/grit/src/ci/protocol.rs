@@ -66,6 +66,10 @@ pub struct LocalRunnerSpec {
     pub timeout_seconds: u64,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Whittle API base URL for exchanging the job token into per-action
+    /// action tokens. Present when the Grit server has Whittle configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whittle_url: Option<String>,
 }
 
 /// Response to a local runner's long-poll for work.
@@ -405,6 +409,7 @@ mod tests {
                 memory_limit: Some("1Gi".to_string()),
                 timeout_seconds: 10800,
                 env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
+                whittle_url: Some("http://whittle.default.svc:8080".to_string()),
             }),
         };
         let json = serde_json::to_string(&local).unwrap();

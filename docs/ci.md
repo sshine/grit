@@ -377,10 +377,16 @@ grit ci runner stop --name laptop
   runner/job/step environment plus `GRIT_TOKEN`, `GRIT_SERVER`,
   `GRIT_RUNNER_JOB_ID`, `GRIT_RUNNER_JOB_TOKEN` and git askpass settings.
   `actions/checkout` (and `grit/checkout`) checks out on the host into the
-  temporary workspace. Output is streamed to `/api/v1/runner/report`, the
-  runner polls `/api/v1/runner/status` for cancellation, and cancellation
-  removes the container with `podman rm -f` and deletes the temporary
-  workspace.
+  temporary workspace using its attenuated action token. `uses:` CI action
+  steps resolve vendored manifests from the assignment just like the cluster
+  runner; composite action steps also run in Podman containers, receive
+  `INPUT_*`/`GRIT_OUTPUT`/`GITHUB_OUTPUT`, enforce `privileged` opt-in, and
+  obtain per-action action tokens from Whittle through
+  `LocalRunnerSpec.whittle_url` (or `GRIT_WHITTLE_URL`) and fail closed if
+  exchange is needed but unavailable. Output is streamed to
+  `/api/v1/runner/report`, the runner polls `/api/v1/runner/status` for
+  cancellation, and cancellation removes the container with `podman rm -f`
+  and deletes the temporary workspace.
 
 ## CLI
 

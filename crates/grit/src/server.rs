@@ -6220,7 +6220,7 @@ fn local_runner_definitions(state: &AppState) -> Result<Vec<RunnerDefinition>, A
         .map_err(|error| ApiError::internal(format!("parse runner definitions setting: {error}")))
 }
 
-fn local_runner_spec(definition: &RunnerDefinition) -> LocalRunnerSpec {
+fn local_runner_spec(state: &AppState, definition: &RunnerDefinition) -> LocalRunnerSpec {
     LocalRunnerSpec {
         name: definition.name.clone(),
         labels: definition.labels.clone(),
@@ -6235,6 +6235,10 @@ fn local_runner_spec(definition: &RunnerDefinition) -> LocalRunnerSpec {
             .iter()
             .map(|entry| (entry.name.clone(), entry.value.clone()))
             .collect(),
+        whittle_url: state
+            .job_tokens
+            .as_ref()
+            .and_then(|issuer| issuer.whittle_base_url()),
     }
 }
 
@@ -6318,7 +6322,7 @@ async fn try_claim_local_job(
             runner_id = %request.runner_id,
             "claimed job for local runner"
         );
-        return Ok(Some((assignment, local_runner_spec(definition))));
+        return Ok(Some((assignment, local_runner_spec(state, definition))));
     }
     Ok(None)
 }
