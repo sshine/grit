@@ -33,6 +33,7 @@ pub struct JobLaunch {
     pub runner_install_image: String,
     pub namespace: String,
     pub grit_api_url: String,
+    pub whittle_url: Option<String>,
     pub job_token: String,
     pub job_token_expires_at: Option<u64>,
     pub git_url: Option<String>,
@@ -66,6 +67,9 @@ pub fn build_job_manifest(launch: &JobLaunch) -> Value {
     }
     if let Some(expires_at) = launch.job_token_expires_at {
         env.push(json!({"name": "GRIT_TOKEN_EXPIRES_AT", "value": expires_at.to_string()}));
+    }
+    if let Some(whittle_url) = &launch.whittle_url {
+        env.push(json!({"name": "GRIT_WHITTLE_URL", "value": whittle_url}));
     }
     for (key, value) in &launch.runner.env {
         env.push(json!({"name": key, "value": value}));
@@ -190,6 +194,7 @@ mod tests {
             runner_install_image: "cr.shine.town/sshine/grit-runner:latest".to_string(),
             namespace: "grit".to_string(),
             grit_api_url: "https://grit.example.com".to_string(),
+            whittle_url: Some("http://whittle:8080".to_string()),
             job_token: "token".to_string(),
             job_token_expires_at: Some(1234),
             git_url: Some("https://grit.example.com/acme/widget.git".to_string()),

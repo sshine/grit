@@ -7,6 +7,10 @@ use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use grit::ci::actions::{
+    ActionOrigin, ActionValueType, CANONICAL_CHECKOUT, ResolvedAction, builtin_action,
+    validate_action_capabilities,
+};
 use grit::ci::protocol::{
     CANCEL_PATH, CLAIM_PATH, ClaimRequest, ClaimResponse, JobAssignment, JobReport, JobStatus,
     LogStream, REPORT_PATH, ReportEvent, ResolvedStep, StepStatus,
@@ -20,6 +24,9 @@ pub struct ExecutorConfig {
     pub job_id: i64,
     pub token: String,
     pub runner_id: String,
+    /// Optional Whittle base URL used to exchange the job token for per-action
+    /// attenuated tokens.
+    pub whittle_url: Option<String>,
 }
 
 impl ExecutorConfig {
@@ -37,13 +44,23 @@ impl ExecutorConfig {
             .parse::<i64>()
             .context("GRIT_RUNNER_JOB_ID must be an integer")?;
         let runner_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "grit-runner".to_string());
+        let whittle_url = std::env::var("GRIT_WHITTLE_URL")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty());
         Ok(Self {
             server,
             job_id,
             token,
             runner_id,
+            whittle_url,
         })
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExecutionSettings {
+    whittle_url: Option<String>,
 }
 
 struct Api {
@@ -130,6 +147,99 @@ impl Api {
             _ => false,
         }
     }
+
+    /// Exchange the job token at Whittle for a narrower per-action token.
+    async fn exchange_action_token(
+        &self,
+        whittle_url: &str,
+        capabilities: &[String],
+    ) -> Result<String> {
+        if capabilities.is_empty() {
+            return Ok(String::new());
+        }
+        let form = [
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange".to_string(),
+            ),
+            ("subject_token", self.token.clone()),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token".to_string(),
+            ),
+            (
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token".to_string(),
+            ),
+            ("scope", capabilities.join(" ")),
+        ];
+        let response = self
+            .http
+            .post(format!("{}/oauth/token", whittle_url.trim_end_matches('/')))
+            .form(&form)
+            .send()
+            .await
+            .context("exchange per-action token at Whittle")?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!("Whittle token exchange returned HTTP {status}: {body}");
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .context("decode Whittle token exchange response")?;
+        body.get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("Whittle token exchange returned no access_token"))
+    }
+}
+
+struct JobRuntime<'a> {
+    api: &'a Api,
+    assignment: &'a JobAssignment,
+    workspace: &'a Path,
+    askpass: &'a Path,
+    settings: &'a ExecutionSettings,
+}
+
+impl JobRuntime<'_> {
+    /// Validate and obtain the attenuated token for one action invocation.
+    async fn action_token(&self, action: &ResolvedAction) -> Result<String> {
+        validate_action_capabilities(
+            &action.reference,
+            &self.assignment.capabilities,
+            &action.capabilities,
+        )
+        .map_err(|error| anyhow!(error))?;
+        if action.capabilities.is_empty() {
+            return Ok(String::new());
+        }
+        // Backwards compatibility for jobs claimed from a pre-attenuation
+        // server: checkout used the full job token directly.
+        if self.assignment.actions.is_empty()
+            && self.assignment.capabilities.is_empty()
+            && action.reference == CANONICAL_CHECKOUT
+        {
+            return Ok(self.api.token.clone());
+        }
+        let Some(whittle_url) = self.settings.whittle_url.as_deref() else {
+            bail!(
+                "cannot attenuate token for action `{}`: GRIT_WHITTLE_URL is not configured and the action's capabilities are narrower than the job token",
+                action.reference
+            );
+        };
+        self.api
+            .exchange_action_token(whittle_url, &action.capabilities)
+            .await
+    }
+}
+
+struct ActionRunOutcome {
+    exit_code: i32,
+    outputs: BTreeMap<String, String>,
 }
 
 pub async fn execute(config: &ExecutorConfig) -> Result<i32> {
@@ -137,7 +247,10 @@ pub async fn execute(config: &ExecutorConfig) -> Result<i32> {
     let assignment = api.claim(config).await?;
     let workspace = std::env::current_dir().context("resolve working directory")?;
     let askpass = create_askpass(&config.token)?;
-    let result = run_assignment(&api, &assignment, &workspace, &askpass).await;
+    let settings = ExecutionSettings {
+        whittle_url: config.whittle_url.clone(),
+    };
+    let result = run_assignment(&api, &assignment, &workspace, &askpass, &settings).await;
     let _ = std::fs::remove_file(&askpass);
     match result {
         Ok(status) => {
@@ -174,9 +287,18 @@ async fn run_assignment(
     assignment: &JobAssignment,
     workspace: &Path,
     askpass: &Path,
+    settings: &ExecutionSettings,
 ) -> Result<JobStatus> {
     api.report(ReportEvent::JobStarted { started_at: now() })
         .await?;
+    let runtime = JobRuntime {
+        api,
+        assignment,
+        workspace,
+        askpass,
+        settings,
+    };
+    let mut job_outputs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut previous_success = true;
     let mut any_failure = false;
     for step in &assignment.steps {
@@ -200,19 +322,34 @@ async fn run_assignment(
             started_at: now(),
         })
         .await?;
-        let result = if let Some(uses) = &step.uses {
-            if is_checkout_uses(uses) {
-                perform_checkout(api, assignment, step, workspace, askpass).await
-            } else {
-                Err(anyhow!("unsupported built-in action `{uses}`"))
-            }
+        let variables = interpolation_variables(assignment, &job_outputs);
+        let result: Result<(i32, BTreeMap<String, String>)> = if let Some(uses) = &step.uses {
+            execute_top_level_action(&runtime, step, uses, &variables).await
         } else if let Some(script) = &step.run {
-            run_shell(api, assignment, step, script, workspace, askpass).await
+            let script = interpolate(script, &variables);
+            let directory = workspace.join(step.working_directory.as_deref().unwrap_or(""));
+            let mut env = assignment.env.clone();
+            for (key, value) in &step.env {
+                env.insert(key.clone(), interpolate(value, &variables));
+            }
+            run_shell(
+                api,
+                step.index,
+                &script,
+                &env,
+                &directory,
+                step.shell.as_deref(),
+                askpass,
+                None,
+                true,
+            )
+            .await
         } else {
             Err(anyhow!("step has neither `run` nor `uses`"))
         };
         match result {
-            Ok(Some(0)) => {
+            Ok((0, outputs)) => {
+                record_step_outputs(&mut job_outputs, step, outputs);
                 api.report(ReportEvent::StepFinished {
                     index,
                     status: StepStatus::Success,
@@ -221,8 +358,7 @@ async fn run_assignment(
                 })
                 .await?;
             }
-            Ok(exit_code) => {
-                let code = exit_code.unwrap_or(1);
+            Ok((code, _outputs)) => {
                 let cancelled = api.cancelled().await;
                 let status = if cancelled {
                     StepStatus::Cancelled
@@ -280,58 +416,418 @@ async fn run_assignment(
     }
 }
 
+fn record_step_outputs(
+    job_outputs: &mut BTreeMap<String, BTreeMap<String, String>>,
+    step: &ResolvedStep,
+    outputs: BTreeMap<String, String>,
+) {
+    if let Some(id) = &step.id
+        && !outputs.is_empty()
+    {
+        job_outputs.insert(id.clone(), outputs);
+    }
+}
+
+async fn execute_top_level_action(
+    runtime: &JobRuntime<'_>,
+    step: &ResolvedStep,
+    uses: &str,
+    variables: &BTreeMap<String, String>,
+) -> Result<(i32, BTreeMap<String, String>)> {
+    let legacy = runtime.assignment.actions.is_empty()
+        && runtime.assignment.capabilities.is_empty()
+        && uses == CANONICAL_CHECKOUT;
+    let action = match runtime.assignment.actions.get(uses) {
+        Some(action) => action.clone(),
+        None => match builtin_action(uses) {
+            Ok(Some(manifest)) => ResolvedAction {
+                reference: uses.to_string(),
+                origin: ActionOrigin::Builtin,
+                manifest,
+                capabilities: runtime.assignment.capabilities.clone(),
+            },
+            Ok(None) => bail!(
+                "action `{uses}` is not vendored in the job assignment; the server must resolve actions before execution"
+            ),
+            Err(error) => bail!("{error}"),
+        },
+    };
+    if action.manifest.privileged && !runtime.assignment.allow_privileged_actions {
+        bail!(
+            "action `{}` is privileged and requires explicit opt-in; privileged actions are disabled by default",
+            action.reference
+        );
+    }
+    let provided: BTreeMap<String, String> = step
+        .with
+        .iter()
+        .map(|(key, value)| (key.clone(), interpolate(value, variables)))
+        .collect();
+    let inputs = action
+        .manifest
+        .resolve_inputs(&action.reference, &provided)
+        .map_err(|error| anyhow!(error))?;
+    let token = if legacy {
+        runtime.api.token.clone()
+    } else {
+        runtime.action_token(&action).await?
+    };
+    let directory = runtime
+        .workspace
+        .join(step.working_directory.as_deref().unwrap_or(""));
+    let mut env = runtime.assignment.env.clone();
+    for (key, value) in &step.env {
+        env.insert(key.clone(), interpolate(value, variables));
+    }
+    let outcome = execute_action(
+        runtime, &action, inputs, token, &directory, &env, step.index, 0,
+    )
+    .await?;
+    Ok((outcome.exit_code, outcome.outputs))
+}
+
+/// Execute a resolved action. Composite actions get their own `inputs` and
+/// `steps` scopes plus `github.*`.
+#[allow(clippy::too_many_arguments)]
+fn execute_action<'a>(
+    runtime: &'a JobRuntime<'a>,
+    action: &'a ResolvedAction,
+    inputs: BTreeMap<String, String>,
+    token: String,
+    working_directory: &'a Path,
+    base_env: &'a BTreeMap<String, String>,
+    parent_step_index: usize,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ActionRunOutcome>> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > 16 {
+            bail!(
+                "action nesting depth exceeds 16 while executing `{}`",
+                action.reference
+            );
+        }
+        if action.manifest.privileged && !runtime.assignment.allow_privileged_actions {
+            bail!(
+                "action `{}` is privileged and requires explicit opt-in; privileged actions are disabled by default",
+                action.reference
+            );
+        }
+        let github_vars = github_variables(runtime.assignment);
+        let mut action_vars = github_vars.clone();
+        for (key, value) in &inputs {
+            action_vars.insert(format!("inputs.{key}"), value.clone());
+        }
+        let builtin = action.manifest.runs.using == "builtin";
+        if builtin {
+            let builtin_name = action.manifest.runs.builtin.as_deref().unwrap_or("");
+            if builtin_name != "checkout" {
+                bail!(
+                    "unsupported built-in action `{}` for `{}`",
+                    builtin_name,
+                    action.reference
+                );
+            }
+            perform_checkout(
+                runtime.api,
+                runtime.assignment,
+                parent_step_index,
+                &inputs,
+                working_directory,
+                runtime.askpass,
+                Some(token.as_str()),
+            )
+            .await?;
+            let outputs = evaluate_action_outputs(&action.manifest, &action_vars)?;
+            return Ok(ActionRunOutcome {
+                exit_code: 0,
+                outputs,
+            });
+        }
+        let Some(steps) = action.manifest.composite_steps() else {
+            bail!(
+                "action `{}` uses unsupported runtime `{}`",
+                action.reference,
+                action.manifest.runs.using
+            );
+        };
+        let mut previous_success = true;
+        let mut any_failure = false;
+        let mut step_outputs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let input_env = input_env_map(&inputs);
+        for (index, step) in steps.iter().enumerate() {
+            if !should_run(step.condition.as_deref(), previous_success) {
+                continue;
+            }
+            let mut variables = action_vars.clone();
+            for (id, outputs) in &step_outputs {
+                for (key, value) in outputs {
+                    variables.insert(format!("steps.{id}.outputs.{key}"), value.clone());
+                }
+            }
+            let step_result: Result<(i32, BTreeMap<String, String>)> = if let Some(script) =
+                &step.run
+            {
+                let mut env = base_env.clone();
+                for (key, value) in &input_env {
+                    env.insert(key.clone(), value.clone());
+                }
+                let env_vars = variables_with_env(&variables, &env);
+                for (key, value) in &step.env {
+                    env.insert(key.clone(), interpolate(value, &env_vars));
+                }
+                let combined_vars = variables_with_env(&variables, &env);
+                let script = interpolate(script, &combined_vars);
+                let directory = match &step.working_directory {
+                    Some(path) => working_directory.join(interpolate(path, &variables)),
+                    None => working_directory.to_path_buf(),
+                };
+                let shell = step
+                    .shell
+                    .as_deref()
+                    .map(|shell| interpolate(shell, &variables));
+                run_shell(
+                    runtime.api,
+                    parent_step_index,
+                    &script,
+                    &env,
+                    &directory,
+                    shell.as_deref().or(Some("sh")),
+                    runtime.askpass,
+                    Some(token.as_str()),
+                    true,
+                )
+                .await
+            } else if let Some(uses) = &step.uses {
+                let nested = lookup_assignment_action(runtime.assignment, uses)?;
+                if nested.manifest.privileged && !runtime.assignment.allow_privileged_actions {
+                    bail!(
+                        "action `{}` is privileged and requires explicit opt-in; privileged actions are disabled by default",
+                        nested.reference
+                    );
+                }
+                let provided: BTreeMap<String, String> = step
+                    .with
+                    .iter()
+                    .map(|(key, value)| (key.clone(), interpolate(value, &variables)))
+                    .collect();
+                let nested_inputs = nested
+                    .manifest
+                    .resolve_inputs(&nested.reference, &provided)
+                    .map_err(|error| anyhow!(error))?;
+                let nested_token = runtime.action_token(&nested).await?;
+                let mut nested_env = base_env.clone();
+                for (key, value) in &step.env {
+                    nested_env.insert(key.clone(), interpolate(value, &variables));
+                }
+                let nested_dir = match &step.working_directory {
+                    Some(path) => working_directory.join(interpolate(path, &variables)),
+                    None => working_directory.to_path_buf(),
+                };
+                let outcome = execute_action(
+                    runtime,
+                    &nested,
+                    nested_inputs,
+                    nested_token,
+                    &nested_dir,
+                    &nested_env,
+                    parent_step_index,
+                    depth + 1,
+                )
+                .await?;
+                Ok((outcome.exit_code, outcome.outputs))
+            } else {
+                Err(anyhow!(
+                    "action `{}` step {} has neither `run` nor `uses`",
+                    action.reference,
+                    index + 1
+                ))
+            };
+            match step_result {
+                Ok((0, outputs)) => {
+                    if let Some(id) = &step.id {
+                        step_outputs.insert(id.clone(), outputs);
+                    }
+                }
+                Ok((code, _)) => {
+                    if runtime.api.cancelled().await {
+                        return Ok(ActionRunOutcome {
+                            exit_code: 130,
+                            outputs: BTreeMap::new(),
+                        });
+                    }
+                    previous_success = false;
+                    any_failure = true;
+                    if !step.continue_on_error {
+                        return Ok(ActionRunOutcome {
+                            exit_code: if code == 0 { 1 } else { code },
+                            outputs: BTreeMap::new(),
+                        });
+                    }
+                }
+                Err(error) => {
+                    runtime
+                        .api
+                        .report(ReportEvent::Log {
+                            index: Some(parent_step_index),
+                            stream: LogStream::Stderr,
+                            line: format!("grit-runner: action `{}`: {error:#}", action.reference),
+                            ts: now(),
+                        })
+                        .await?;
+                    previous_success = false;
+                    any_failure = true;
+                    if !step.continue_on_error {
+                        return Ok(ActionRunOutcome {
+                            exit_code: 1,
+                            outputs: BTreeMap::new(),
+                        });
+                    }
+                }
+            }
+        }
+        for (id, outputs) in &step_outputs {
+            for (key, value) in outputs {
+                action_vars.insert(format!("steps.{id}.outputs.{key}"), value.clone());
+            }
+        }
+        let outputs = evaluate_action_outputs(&action.manifest, &action_vars)?;
+        Ok(ActionRunOutcome {
+            exit_code: if any_failure { 1 } else { 0 },
+            outputs,
+        })
+    })
+}
+
+fn lookup_assignment_action(assignment: &JobAssignment, reference: &str) -> Result<ResolvedAction> {
+    if let Some(action) = assignment.actions.get(reference) {
+        return Ok(action.clone());
+    }
+    let canonical =
+        grit::ci::actions::canonicalize_uses(reference).map_err(|error| anyhow!(error))?;
+    if let Some(action) = assignment.actions.get(&canonical) {
+        return Ok(action.clone());
+    }
+    match builtin_action(&canonical).map_err(|error| anyhow!(error))? {
+        Some(manifest) => Ok(ResolvedAction {
+            reference: canonical,
+            origin: ActionOrigin::Builtin,
+            manifest,
+            capabilities: assignment.capabilities.clone(),
+        }),
+        None => bail!(
+            "action `{reference}` is not vendored in the job assignment; the server must resolve actions before execution"
+        ),
+    }
+}
+
+fn evaluate_action_outputs(
+    manifest: &grit::ci::actions::ActionManifest,
+    variables: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut outputs = BTreeMap::new();
+    for (name, output) in &manifest.outputs {
+        let raw = interpolate(&output.value, variables);
+        let value = output.value_type.normalize(&raw).map_err(|error| {
+            anyhow!(
+                "output `{name}` has invalid {} value {error}",
+                type_name(output.value_type)
+            )
+        })?;
+        outputs.insert(name.clone(), value);
+    }
+    Ok(outputs)
+}
+
+fn type_name(value_type: ActionValueType) -> &'static str {
+    match value_type {
+        ActionValueType::String => "string",
+        ActionValueType::Number => "number",
+        ActionValueType::Boolean => "boolean",
+    }
+}
+
+fn input_env_map(inputs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    inputs
+        .iter()
+        .map(|(name, value)| {
+            let upper = name
+                .chars()
+                .map(|ch| match ch {
+                    '-' => '_',
+                    other => other.to_ascii_uppercase(),
+                })
+                .collect::<String>();
+            (format!("INPUT_{upper}"), value.clone())
+        })
+        .collect()
+}
+
+fn variables_with_env(
+    variables: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut combined = variables.clone();
+    for (key, value) in env {
+        combined.insert(format!("env.{key}"), value.clone());
+    }
+    combined
+}
+
 async fn mark_remaining(_api: &Api) {
     // Step statuses are also reconciled when the job finishes; this helper
     // exists so future protocol versions can mark skipped steps explicitly.
 }
 
-fn is_checkout_uses(uses: &str) -> bool {
-    uses.starts_with("actions/checkout@")
-        || uses.starts_with("grit/checkout@")
-        || uses == "checkout"
-}
-
 async fn perform_checkout(
     api: &Api,
     assignment: &JobAssignment,
-    step: &ResolvedStep,
+    index: usize,
+    inputs: &BTreeMap<String, String>,
     workspace: &Path,
     askpass: &Path,
-) -> Result<Option<i32>> {
-    let directory = step
-        .with
-        .get("path")
-        .map(|path| workspace.join(path))
-        .unwrap_or_else(|| workspace.to_path_buf());
+    token_override: Option<&str>,
+) -> Result<()> {
+    let path = inputs.get("path").map(String::as_str).unwrap_or(".");
+    let directory = if path == "." || path.is_empty() {
+        workspace.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
     tokio::fs::create_dir_all(&directory)
         .await
         .context("create checkout directory")?;
     let git_url = assignment.git_url.as_str();
-    run_git(api, step.index, &directory, askpass, &["init", "-q"]).await?;
-    if git_has_remote_origin(&directory).await {
+    run_git(
+        api,
+        index,
+        &directory,
+        askpass,
+        &["init", "-q"],
+        token_override,
+    )
+    .await?;
+    if git_has_remote_origin(&directory, token_override).await {
         run_git(
             api,
-            step.index,
+            index,
             &directory,
             askpass,
             &["remote", "set-url", "origin", git_url],
+            token_override,
         )
         .await?;
     } else {
         run_git(
             api,
-            step.index,
+            index,
             &directory,
             askpass,
             &["remote", "add", "origin", git_url],
+            token_override,
         )
         .await?;
     }
-    let depth = step
-        .with
-        .get("fetch-depth")
-        .map(String::as_str)
-        .unwrap_or("1");
+    let depth = inputs.get("fetch-depth").map(String::as_str).unwrap_or("1");
     let mut args = vec!["fetch", "--no-tags"];
     if depth != "0" {
         args.push("--depth");
@@ -339,50 +835,68 @@ async fn perform_checkout(
     }
     args.push("origin");
     args.push(assignment.ref_name.as_str());
-    let fetch = run_git(api, step.index, &directory, askpass, &args).await;
+    let fetch = run_git(api, index, &directory, askpass, &args, token_override).await;
     if fetch.is_err() {
         // Fall back to fetching the exact commit when the ref is gone.
         run_git(
             api,
-            step.index,
+            index,
             &directory,
             askpass,
             &["fetch", "--no-tags", "origin", &assignment.commit_sha],
+            token_override,
         )
         .await?;
     }
     let checkout = run_git(
         api,
-        step.index,
+        index,
         &directory,
         askpass,
         &["checkout", "-q", "--detach", &assignment.commit_sha],
+        token_override,
     )
     .await;
     if checkout.is_err() {
         run_git(
             api,
-            step.index,
+            index,
             &directory,
             askpass,
             &["checkout", "-q", "FETCH_HEAD"],
+            token_override,
         )
         .await?;
     }
-    Ok(Some(0))
+    Ok(())
 }
 
-async fn git_has_remote_origin(directory: &Path) -> bool {
-    Command::new("git")
+async fn git_has_remote_origin(directory: &Path, token_override: Option<&str>) -> bool {
+    let mut command = Command::new("git");
+    command
         .args(["remote", "get-url", "origin"])
         .current_dir(directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    apply_token_env(&mut command, token_override);
+    command
         .status()
         .await
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+fn apply_token_env(command: &mut Command, token_override: Option<&str>) {
+    let Some(token) = token_override else {
+        return;
+    };
+    command.env_remove("GRIT_RUNNER_JOB_TOKEN");
+    if token.is_empty() {
+        command.env_remove("GRIT_TOKEN");
+    } else {
+        command.env("GRIT_TOKEN", token);
+    }
 }
 
 async fn run_git(
@@ -391,6 +905,7 @@ async fn run_git(
     directory: &Path,
     askpass: &Path,
     args: &[&str],
+    token_override: Option<&str>,
 ) -> Result<()> {
     let mut command = Command::new("git");
     command
@@ -401,6 +916,7 @@ async fn run_git(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_token_env(&mut command, token_override);
     let mut child = command.spawn().context("spawn git")?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -478,42 +994,57 @@ async fn stream_lines<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_shell(
     api: &Api,
-    assignment: &JobAssignment,
-    step: &ResolvedStep,
+    index: usize,
     script: &str,
-    workspace: &Path,
+    env: &BTreeMap<String, String>,
+    directory: &Path,
+    shell: Option<&str>,
     askpass: &Path,
-) -> Result<Option<i32>> {
-    let variables = interpolation_variables(assignment);
-    let script = interpolate(script, &variables);
-    let directory = match &step.working_directory {
-        Some(path) => workspace.join(path),
-        None => workspace.to_path_buf(),
-    };
-    tokio::fs::create_dir_all(&directory)
+    token_override: Option<&str>,
+    capture_outputs: bool,
+) -> Result<(i32, BTreeMap<String, String>)> {
+    tokio::fs::create_dir_all(directory)
         .await
         .context("create working directory")?;
-    let (program, args) = match step.shell.as_deref() {
-        None | Some("sh") => ("sh", vec!["-e".to_string(), "-c".to_string(), script]),
-        Some("bash") => ("bash", vec!["-e".to_string(), "-c".to_string(), script]),
-        Some(other) => (other, vec!["-c".to_string(), script]),
+    let output_path = if capture_outputs {
+        Some(std::env::temp_dir().join(format!(
+            "grit-output-{}-{}.txt",
+            api.job_id,
+            uuid::Uuid::new_v4()
+        )))
+    } else {
+        None
+    };
+    let (program, args) = match shell {
+        None | Some("sh") => (
+            "sh",
+            vec!["-e".to_string(), "-c".to_string(), script.to_string()],
+        ),
+        Some("bash") => (
+            "bash",
+            vec!["-e".to_string(), "-c".to_string(), script.to_string()],
+        ),
+        Some(other) => (other, vec!["-c".to_string(), script.to_string()]),
     };
     let mut command = Command::new(program);
     command
         .args(&args)
-        .current_dir(&directory)
+        .current_dir(directory)
         .env("GIT_ASKPASS", askpass)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in &assignment.env {
-        command.env(key, interpolate(value, &variables));
+    apply_token_env(&mut command, token_override);
+    for (key, value) in env {
+        command.env(key, value);
     }
-    for (key, value) in &step.env {
-        command.env(key, interpolate(value, &variables));
+    if let Some(path) = &output_path {
+        command.env("GRIT_OUTPUT", path);
+        command.env("GITHUB_OUTPUT", path);
     }
     let mut child = command.spawn().context("spawn step shell")?;
     let stdout = child.stdout.take();
@@ -521,13 +1052,13 @@ async fn run_shell(
     let out_task = tokio::spawn(stream_lines(
         stdout.expect("piped stdout"),
         api.clone_handle(),
-        step.index,
+        index,
         LogStream::Stdout,
     ));
     let err_task = tokio::spawn(stream_lines(
         stderr.expect("piped stderr"),
         api.clone_handle(),
-        step.index,
+        index,
         LogStream::Stderr,
     ));
     let exit_code = loop {
@@ -547,7 +1078,57 @@ async fn run_shell(
     };
     let _ = out_task.await;
     let _ = err_task.await;
-    Ok(Some(exit_code))
+    let outputs = match &output_path {
+        Some(path) => {
+            let outputs = parse_output_file(path);
+            let _ = std::fs::remove_file(path);
+            outputs
+        }
+        None => BTreeMap::new(),
+    };
+    Ok((exit_code, outputs))
+}
+
+fn parse_output_file(path: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let mut outputs = BTreeMap::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index].trim_end_matches('\r');
+        index += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, delimiter)) = line.split_once("<<") {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let delimiter = delimiter.trim();
+            let mut value = String::new();
+            while index < lines.len() {
+                let next = lines[index].trim_end_matches('\r');
+                index += 1;
+                if next == delimiter {
+                    break;
+                }
+                if !value.is_empty() {
+                    value.push('\n');
+                }
+                value.push_str(next);
+            }
+            outputs.insert(key.to_string(), value);
+        } else if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            if !key.is_empty() {
+                outputs.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    outputs
 }
 
 fn should_run(condition: Option<&str>, previous_success: bool) -> bool {
@@ -576,26 +1157,39 @@ fn should_run(condition: Option<&str>, previous_success: bool) -> bool {
     previous_success
 }
 
-fn interpolation_variables(assignment: &JobAssignment) -> BTreeMap<&'static str, String> {
+fn github_variables(assignment: &JobAssignment) -> BTreeMap<String, String> {
     let mut variables = BTreeMap::new();
-    variables.insert("github.ref", assignment.ref_name.clone());
-    variables.insert("github.ref_name", assignment.ref_short.clone());
-    variables.insert("github.sha", assignment.commit_sha.clone());
+    variables.insert("github.ref".to_string(), assignment.ref_name.clone());
+    variables.insert("github.ref_name".to_string(), assignment.ref_short.clone());
+    variables.insert("github.sha".to_string(), assignment.commit_sha.clone());
     variables.insert(
-        "github.repository",
+        "github.repository".to_string(),
         format!("{}/{}", assignment.org, assignment.repo),
     );
-    variables.insert("github.actor", assignment.actor_subject.clone());
-    variables.insert("github.event_name", assignment.event.clone());
+    variables.insert("github.actor".to_string(), assignment.actor_subject.clone());
+    variables.insert("github.event_name".to_string(), assignment.event.clone());
     variables.insert(
-        "github.workflow",
+        "github.workflow".to_string(),
         assignment.workflow_name.clone().unwrap_or_default(),
     );
-    variables.insert("github.job", assignment.job_name.clone());
+    variables.insert("github.job".to_string(), assignment.job_name.clone());
     variables
 }
 
-fn interpolate(input: &str, variables: &BTreeMap<&'static str, String>) -> String {
+fn interpolation_variables(
+    assignment: &JobAssignment,
+    job_outputs: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut variables = github_variables(assignment);
+    for (id, outputs) in job_outputs {
+        for (key, value) in outputs {
+            variables.insert(format!("steps.{id}.outputs.{key}"), value.clone());
+        }
+    }
+    variables
+}
+
+fn interpolate(input: &str, variables: &BTreeMap<String, String>) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("${{") {
@@ -647,8 +1241,8 @@ mod tests {
     #[test]
     fn interpolates_github_context() {
         let mut vars = BTreeMap::new();
-        vars.insert("github.ref", "refs/heads/main".to_string());
-        vars.insert("github.sha", "abc".to_string());
+        vars.insert("github.ref".to_string(), "refs/heads/main".to_string());
+        vars.insert("github.sha".to_string(), "abc".to_string());
         assert_eq!(
             interpolate("ref=${{ github.ref }} sha=${{ github.sha }}", &vars),
             "ref=refs/heads/main sha=abc"
@@ -666,5 +1260,793 @@ mod tests {
         assert!(should_run(Some("always()"), false));
         assert!(should_run(Some("${{ failure() }}"), false));
         assert!(!should_run(Some("success()"), false));
+    }
+
+    #[test]
+    fn parses_output_file_formats() {
+        let path =
+            std::env::temp_dir().join(format!("grit-test-output-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            "message=hello\nmultiline<<EOF\nline one\nline two\nEOF\nignored\n",
+        )
+        .unwrap();
+        let outputs = parse_output_file(&path);
+        assert_eq!(outputs.get("message").map(String::as_str), Some("hello"));
+        assert_eq!(
+            outputs.get("multiline").map(String::as_str),
+            Some("line one\nline two")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn input_env_names_are_uppercased_with_underscores() {
+        let inputs = BTreeMap::from([
+            ("fetch-depth".to_string(), "0".to_string()),
+            ("message".to_string(), "hi".to_string()),
+        ]);
+        let env = input_env_map(&inputs);
+        assert_eq!(env.get("INPUT_FETCH_DEPTH").map(String::as_str), Some("0"));
+        assert_eq!(env.get("INPUT_MESSAGE").map(String::as_str), Some("hi"));
+    }
+
+    #[test]
+    fn parses_action_refs_for_nested_lookup() {
+        assert!(grit::ci::actions::ActionRef::parse("acme/widget/greet@v1").is_ok());
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Form, State as AxumState};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use grit::ci::actions::{
+        ActionOrigin, CANONICAL_ECHO, builtin_action, derive_action_capabilities,
+        parse_action_manifest,
+    };
+    use grit::ci::permissions::{
+        DELEGATION_CAPABILITY, JobCapabilityInput, derive_job_capabilities,
+    };
+    use serde_json::{Value, json};
+
+    #[derive(Default)]
+    struct MockState {
+        reports: Vec<JobReport>,
+        exchange_scopes: Vec<Vec<String>>,
+    }
+
+    type SharedMock = Arc<Mutex<MockState>>;
+
+    async fn mock_report(
+        AxumState(state): AxumState<SharedMock>,
+        Json(report): Json<JobReport>,
+    ) -> Json<Value> {
+        state.lock().unwrap().reports.push(report);
+        Json(json!({"ok": true}))
+    }
+
+    async fn mock_status() -> Json<Value> {
+        Json(json!({"cancel": false}))
+    }
+
+    async fn mock_exchange(
+        AxumState(state): AxumState<SharedMock>,
+        Form(form): Form<std::collections::HashMap<String, String>>,
+    ) -> Json<Value> {
+        let scope = form.get("scope").cloned().unwrap_or_default();
+        let capabilities: Vec<String> = scope.split_whitespace().map(str::to_string).collect();
+        state
+            .lock()
+            .unwrap()
+            .exchange_scopes
+            .push(capabilities.clone());
+        Json(json!({
+            "access_token": format!("attenuated[{}]", capabilities.join(" ")),
+            "token_type": "Bearer"
+        }))
+    }
+
+    async fn spawn_mock() -> (String, SharedMock) {
+        let shared: SharedMock = Arc::new(Mutex::new(MockState::default()));
+        let app = Router::new()
+            .route(REPORT_PATH, post(mock_report))
+            .route(CANCEL_PATH, get(mock_status))
+            .route("/oauth/token", post(mock_exchange))
+            .with_state(shared.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), shared)
+    }
+
+    fn run_step(index: usize, id: &str, script: &str) -> ResolvedStep {
+        ResolvedStep {
+            index,
+            id: Some(id.to_string()),
+            name: format!("run {id}"),
+            run: Some(script.to_string()),
+            uses: None,
+            with: BTreeMap::new(),
+            env: BTreeMap::new(),
+            condition: None,
+            shell: None,
+            working_directory: None,
+            continue_on_error: false,
+            action_capabilities: Vec::new(),
+        }
+    }
+
+    fn action_step(
+        index: usize,
+        id: &str,
+        uses: &str,
+        with: BTreeMap<String, String>,
+        action_capabilities: Vec<String>,
+    ) -> ResolvedStep {
+        ResolvedStep {
+            index,
+            id: Some(id.to_string()),
+            name: uses.to_string(),
+            run: None,
+            uses: Some(uses.to_string()),
+            with,
+            env: BTreeMap::new(),
+            condition: None,
+            shell: None,
+            working_directory: None,
+            continue_on_error: false,
+            action_capabilities,
+        }
+    }
+
+    fn test_assignment(
+        steps: Vec<ResolvedStep>,
+        actions: BTreeMap<String, ResolvedAction>,
+        capabilities: Vec<String>,
+        allow_privileged_actions: bool,
+    ) -> JobAssignment {
+        JobAssignment {
+            job_id: 7,
+            run_id: 3,
+            org: "acme".to_string(),
+            repo: "widget".to_string(),
+            workflow_path: ".grit/workflows/ci.yml".to_string(),
+            workflow_name: Some("CI".to_string()),
+            job_key: "build".to_string(),
+            job_name: "Build".to_string(),
+            run_number: 1,
+            attempt: 1,
+            ref_name: "refs/heads/main".to_string(),
+            ref_short: "main".to_string(),
+            commit_sha: "abc123".to_string(),
+            event: "push".to_string(),
+            actor_subject: "user:alice".to_string(),
+            actor_name: Some("Alice".to_string()),
+            default_branch: "refs/heads/main".to_string(),
+            git_url: "https://git.example/acme/widget.git".to_string(),
+            api_url: "https://git.example".to_string(),
+            job_token: "job-token".to_string(),
+            token_expires_at: None,
+            env: BTreeMap::from([("JOB_VAR".to_string(), "job".to_string())]),
+            steps,
+            actions,
+            capabilities,
+            allow_privileged_actions,
+            timeout_seconds: 900,
+            checkout_enabled: true,
+            labels: vec!["nixos".to_string()],
+        }
+    }
+
+    fn repo_contents_read() -> String {
+        "grit:repo:acme/widget:contents:read?ref=refs/heads/main".to_string()
+    }
+
+    fn resolved(
+        reference: &str,
+        yaml: &str,
+        origin: ActionOrigin,
+        capabilities: Vec<String>,
+    ) -> ResolvedAction {
+        ResolvedAction {
+            reference: reference.to_string(),
+            origin,
+            manifest: parse_action_manifest("test action.yml", yaml).expect("manifest"),
+            capabilities,
+        }
+    }
+
+    async fn run_test_assignment(
+        assignment: JobAssignment,
+        whittle_url: Option<String>,
+    ) -> (
+        JobStatus,
+        Vec<ReportEvent>,
+        Vec<Vec<String>>,
+        tempfile::TempDir,
+    ) {
+        let (base, mock) = spawn_mock().await;
+        let config = ExecutorConfig {
+            server: base.clone(),
+            job_id: assignment.job_id,
+            token: assignment.job_token.clone(),
+            runner_id: "test-runner".to_string(),
+            whittle_url: whittle_url.map(|_| base.clone()),
+        };
+        let api = Api::new(&config).expect("api");
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let askpass = create_askpass(&config.token).expect("askpass");
+        let settings = ExecutionSettings {
+            whittle_url: config.whittle_url.clone(),
+        };
+        let status = run_assignment(&api, &assignment, workspace.path(), &askpass, &settings)
+            .await
+            .expect("run assignment");
+        let _ = std::fs::remove_file(&askpass);
+        let state = mock.lock().unwrap();
+        let events = state
+            .reports
+            .iter()
+            .map(|report| report.event.clone())
+            .collect();
+        let exchanges = state.exchange_scopes.clone();
+        (status, events, exchanges, workspace)
+    }
+
+    fn log_lines(events: &[ReportEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ReportEvent::Log { line, .. } => Some(line.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn composite_actions_execute_with_inputs_outputs_nesting_and_attenuated_tokens() {
+        let greet_yaml = r#"
+name: Greet
+inputs:
+  who:
+    type: string
+    required: true
+  loud:
+    type: boolean
+    default: false
+outputs:
+  greeting:
+    type: string
+    value: ${{ steps.first.outputs.greeting }}
+  count:
+    type: number
+    value: ${{ steps.second.outputs.count }}
+  inner:
+    type: string
+    value: ${{ steps.inner.outputs.message }}
+permissions:
+  contents: read
+runs:
+  using: composite
+  steps:
+    - id: first
+      shell: sh
+      working-directory: sub
+      env:
+        GREETING: hello-${{ inputs.who }}
+      run: |
+        printf '%s\n' "$GREETING" > greeting.txt
+        printf 'greeting=%s\n' "$GREETING" >> "$GRIT_OUTPUT"
+        printf 'greeting=%s\n' "$GREETING"
+        printf 'token=%s\n' "${GRIT_TOKEN:-unset}"
+        printf 'input=%s job=%s top=%s\n' "$INPUT_WHO" "$JOB_VAR" "$TOP_VAR"
+    - id: second
+      shell: sh
+      working-directory: sub
+      env:
+        GREETING: ${{ steps.first.outputs.greeting }}
+      run: |
+        printf 'second=%s\n' "$GREETING"
+        printf 'count=3\n' >> "$GRIT_OUTPUT"
+    - id: inner
+      uses: grit/echo@v1
+      with:
+        message: nested-${{ steps.first.outputs.greeting }}
+        uppercase: true
+    - id: report
+      shell: sh
+      run: printf 'inner=%s\n' "${{ steps.inner.outputs.message }}"
+"#;
+        let contents_read = repo_contents_read();
+        let job_capabilities = vec![
+            DELEGATION_CAPABILITY.to_string(),
+            contents_read.clone(),
+            "grit:repo:acme/widget:contents:write?ref=refs/heads/main".to_string(),
+            "grit:repo:acme/widget:release:write?ref=refs/heads/main".to_string(),
+        ];
+        let mut actions = BTreeMap::new();
+        actions.insert(
+            "acme/widget/greet@v1".to_string(),
+            resolved(
+                "acme/widget/greet@v1",
+                greet_yaml,
+                ActionOrigin::Repository,
+                vec![contents_read.clone()],
+            ),
+        );
+        actions.insert(
+            CANONICAL_ECHO.to_string(),
+            ResolvedAction {
+                reference: CANONICAL_ECHO.to_string(),
+                origin: ActionOrigin::Builtin,
+                manifest: builtin_action(CANONICAL_ECHO).unwrap().unwrap(),
+                capabilities: Vec::new(),
+            },
+        );
+        let steps = vec![
+            {
+                let mut step = action_step(
+                    0,
+                    "greet",
+                    "acme/widget/greet@v1",
+                    BTreeMap::from([("who".to_string(), "grit".to_string())]),
+                    vec![contents_read],
+                );
+                step.env = BTreeMap::from([("TOP_VAR".to_string(), "top".to_string())]);
+                step
+            },
+            run_step(
+                1,
+                "after",
+                "printf 'from-action=%s count=%s inner=%s\\n' \"${{ steps.greet.outputs.greeting }}\" \"${{ steps.greet.outputs.count }}\" \"${{ steps.greet.outputs.inner }}\"",
+            ),
+            action_step(
+                2,
+                "echo",
+                CANONICAL_ECHO,
+                BTreeMap::from([
+                    (
+                        "message".to_string(),
+                        "hello ${{ github.ref_name }}".to_string(),
+                    ),
+                    ("uppercase".to_string(), "true".to_string()),
+                ]),
+                Vec::new(),
+            ),
+            run_step(
+                3,
+                "after-echo",
+                "printf 'echoed=%s\\n' \"${{ steps.echo.outputs.message }}\"",
+            ),
+        ];
+        let assignment = test_assignment(steps, actions, job_capabilities, false);
+        let (status, events, exchanges, workspace) =
+            run_test_assignment(assignment, Some("http://whittle".to_string())).await;
+        assert_eq!(status, JobStatus::Success, "logs: {:?}", log_lines(&events));
+        let logs = log_lines(&events).join("\n");
+        assert!(logs.contains("greeting=hello-grit"), "{logs}");
+        assert!(
+            logs.contains(
+                "token=attenuated[grit:repo:acme/widget:contents:read?ref=refs/heads/main]"
+            ),
+            "{logs}"
+        );
+        assert!(logs.contains("input=grit job=job top=top"), "{logs}");
+        assert!(logs.contains("second=hello-grit"), "{logs}");
+        assert!(logs.contains("inner=NESTED-HELLO-GRIT"), "{logs}");
+        assert!(
+            logs.contains("from-action=hello-grit count=3 inner=NESTED-HELLO-GRIT"),
+            "{logs}"
+        );
+        assert!(logs.contains("HELLO MAIN"), "{logs}");
+        assert!(logs.contains("echoed=HELLO MAIN"), "{logs}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("sub/greeting.txt")).unwrap(),
+            "hello-grit\n"
+        );
+        assert_eq!(exchanges, vec![vec![repo_contents_read()]]);
+        let finished: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ReportEvent::StepFinished { index, status, .. } => Some((*index, *status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            finished,
+            vec![
+                (0, StepStatus::Success),
+                (1, StepStatus::Success),
+                (2, StepStatus::Success),
+                (3, StepStatus::Success),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn composite_failure_and_continue_on_error_semantics() {
+        let tolerated_yaml = r#"
+name: Tolerated
+runs:
+  using: composite
+  steps:
+    - id: fail
+      shell: sh
+      run: exit 3
+      continue-on-error: true
+    - id: after
+      if: always()
+      shell: sh
+      run: printf 'after-tolerated\n'
+    - id: skipped
+      shell: sh
+      run: printf 'should-not-run\n'
+"#;
+        let fatal_yaml = r#"
+name: Fatal
+runs:
+  using: composite
+  steps:
+    - id: fail
+      shell: sh
+      run: exit 4
+    - id: after
+      if: always()
+      shell: sh
+      run: printf 'never-ran\n'
+"#;
+        let actions = BTreeMap::from([
+            (
+                "acme/widget/tolerated@v1".to_string(),
+                resolved(
+                    "acme/widget/tolerated@v1",
+                    tolerated_yaml,
+                    ActionOrigin::Repository,
+                    Vec::new(),
+                ),
+            ),
+            (
+                "acme/widget/fatal@v1".to_string(),
+                resolved(
+                    "acme/widget/fatal@v1",
+                    fatal_yaml,
+                    ActionOrigin::Repository,
+                    Vec::new(),
+                ),
+            ),
+        ]);
+        let assignment = test_assignment(
+            vec![action_step(
+                0,
+                "tolerated",
+                "acme/widget/tolerated@v1",
+                BTreeMap::new(),
+                Vec::new(),
+            )],
+            actions.clone(),
+            vec![DELEGATION_CAPABILITY.to_string()],
+            false,
+        );
+        let (status, events, _, _) = run_test_assignment(assignment, None).await;
+        assert_eq!(status, JobStatus::Failure);
+        let logs = log_lines(&events).join("\n");
+        assert!(logs.contains("after-tolerated"), "{logs}");
+        assert!(!logs.contains("should-not-run"), "{logs}");
+
+        let assignment = test_assignment(
+            vec![action_step(
+                0,
+                "fatal",
+                "acme/widget/fatal@v1",
+                BTreeMap::new(),
+                Vec::new(),
+            )],
+            actions,
+            vec![DELEGATION_CAPABILITY.to_string()],
+            false,
+        );
+        let (status, events, _, _) = run_test_assignment(assignment, None).await;
+        assert_eq!(status, JobStatus::Failure);
+        let logs = log_lines(&events).join("\n");
+        assert!(!logs.contains("never-ran"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn privileged_actions_require_opt_in() {
+        let yaml = r#"
+name: Root
+privileged: true
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: touch privileged-ran
+"#;
+        let action = resolved(
+            "acme/widget/root@v1",
+            yaml,
+            ActionOrigin::Repository,
+            Vec::new(),
+        );
+        let make_assignment = |allow: bool| {
+            test_assignment(
+                vec![action_step(
+                    0,
+                    "root",
+                    "acme/widget/root@v1",
+                    BTreeMap::new(),
+                    Vec::new(),
+                )],
+                BTreeMap::from([("acme/widget/root@v1".to_string(), action.clone())]),
+                vec![DELEGATION_CAPABILITY.to_string()],
+                allow,
+            )
+        };
+        let (status, events, _, workspace) =
+            run_test_assignment(make_assignment(false), None).await;
+        assert_eq!(status, JobStatus::Failure);
+        let logs = log_lines(&events).join("\n");
+        assert!(logs.contains("privileged"), "{logs}");
+        assert!(logs.contains("disabled by default"), "{logs}");
+        assert!(!workspace.path().join("privileged-ran").exists());
+
+        let (status, events, _, workspace) = run_test_assignment(make_assignment(true), None).await;
+        assert_eq!(status, JobStatus::Success, "{:?}", log_lines(&events));
+        assert!(workspace.path().join("privileged-ran").exists());
+    }
+
+    #[tokio::test]
+    async fn action_capabilities_must_be_attenuated_from_job_token() {
+        let yaml = r#"
+name: Writes
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: touch action-ran
+"#;
+        let action = resolved(
+            "acme/widget/writes@v1",
+            yaml,
+            ActionOrigin::Repository,
+            vec!["grit:repo:acme/widget:contents:write?ref=refs/heads/main".to_string()],
+        );
+        let assignment = test_assignment(
+            vec![action_step(
+                0,
+                "writes",
+                "acme/widget/writes@v1",
+                BTreeMap::new(),
+                action.capabilities.clone(),
+            )],
+            BTreeMap::from([("acme/widget/writes@v1".to_string(), action)]),
+            vec![DELEGATION_CAPABILITY.to_string(), repo_contents_read()],
+            false,
+        );
+        let (status, events, _, workspace) =
+            run_test_assignment(assignment, Some("http://whittle".to_string())).await;
+        assert_eq!(status, JobStatus::Failure);
+        let logs = log_lines(&events).join("\n");
+        assert!(logs.contains("not granted to the job token"), "{logs}");
+        assert!(!workspace.path().join("action-ran").exists());
+
+        // Narrowed action capabilities fail closed without a Whittle URL.
+        let yaml = r#"
+name: Reads
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: touch action-ran
+"#;
+        let contents_read = repo_contents_read();
+        let action = resolved(
+            "acme/widget/reads@v1",
+            yaml,
+            ActionOrigin::Repository,
+            vec![contents_read.clone()],
+        );
+        let assignment = test_assignment(
+            vec![action_step(
+                0,
+                "reads",
+                "acme/widget/reads@v1",
+                BTreeMap::new(),
+                vec![contents_read],
+            )],
+            BTreeMap::from([("acme/widget/reads@v1".to_string(), action)]),
+            vec![DELEGATION_CAPABILITY.to_string(), repo_contents_read()],
+            false,
+        );
+        let (status, events, exchanges, workspace) = run_test_assignment(assignment, None).await;
+        assert_eq!(status, JobStatus::Failure);
+        let logs = log_lines(&events).join("\n");
+        assert!(
+            logs.contains("GRIT_WHITTLE_URL is not configured"),
+            "{logs}"
+        );
+        assert!(exchanges.is_empty());
+        assert!(!workspace.path().join("action-ran").exists());
+    }
+
+    #[tokio::test]
+    async fn fixture_workflow_actions_resolve_and_execute_end_to_end() {
+        use std::process::Command as StdCommand;
+
+        use grit::ci::actions::{
+            ActionCapabilityContext, ActionResolutionPolicy, ActionSource,
+            derive_action_capabilities, resolve_action,
+        };
+        use grit::ci::protocol::resolve_steps;
+        use grit::ci::workflow::parse_workflow;
+
+        let origin = tempfile::tempdir().expect("origin tempdir");
+        let git = |args: &[&str]| {
+            let output = StdCommand::new("git")
+                .args(args)
+                .current_dir(origin.path())
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.test"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(origin.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "fixture"]);
+        let commit_sha = git(&["rev-parse", "HEAD"]);
+
+        let greet_yaml = r#"
+name: Greet
+inputs:
+  who:
+    type: string
+    required: true
+outputs:
+  greeting:
+    type: string
+    value: ${{ steps.say.outputs.greeting }}
+permissions:
+  contents: read
+runs:
+  using: composite
+  steps:
+    - id: say
+      shell: sh
+      run: |
+        printf 'greeting=hello-%s\n' "${{ inputs.who }}" >> "$GRIT_OUTPUT"
+        printf 'hello-%s\n' "${{ inputs.who }}"
+"#;
+        let workflow_yaml = r#"
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/echo@v1
+        with:
+          message: built-${{ github.ref_name }}
+          uppercase: true
+      - id: greet
+        uses: acme/widget/greet@v1
+        with:
+          who: end-to-end
+      - run: test -f README.md && printf 'e2e=%s\n' "${{ steps.greet.outputs.greeting }}"
+"#;
+        let workflow = parse_workflow(".grit/workflows/ci.yml", workflow_yaml).expect("workflow");
+        let job = &workflow.jobs["build"];
+        let mut steps = resolve_steps(job, None);
+        let permissions = workflow.effective_permissions("build");
+        let job_capabilities = derive_job_capabilities(&JobCapabilityInput {
+            repo_org: "acme",
+            repo_name: "widget",
+            default_branch: "refs/heads/main",
+            trigger_ref: "refs/heads/main",
+            trigger_event: "workflow_dispatch",
+            effective_permissions: &permissions,
+            delegable: true,
+        })
+        .unwrap();
+        let action_files =
+            BTreeMap::from([("greet/action.yml".to_string(), greet_yaml.to_string())]);
+        let source = ActionSource {
+            org: "acme",
+            repo: "widget",
+            action_files: &action_files,
+        };
+        let policy = ActionResolutionPolicy::default();
+        let cap_context = ActionCapabilityContext {
+            repo_org: "acme",
+            repo_name: "widget",
+            default_branch: "refs/heads/main",
+            trigger_ref: "refs/heads/main",
+            trigger_event: "workflow_dispatch",
+        };
+        let mut actions = BTreeMap::new();
+        for step in &mut steps {
+            let Some(uses) = step.uses.clone() else {
+                continue;
+            };
+            let mut action = resolve_action(&uses, &source, &policy).expect("resolve action");
+            action.capabilities =
+                derive_action_capabilities(&job_capabilities, &action.manifest, &cap_context)
+                    .unwrap();
+            step.with = action
+                .manifest
+                .resolve_inputs(&action.reference, &step.with)
+                .expect("resolve inputs");
+            step.action_capabilities = action.capabilities.clone();
+            actions.insert(action.reference.clone(), action);
+        }
+        let mut assignment = test_assignment(steps, actions, job_capabilities, false);
+        assignment.git_url = origin.path().display().to_string();
+        assignment.commit_sha = commit_sha;
+        assignment.ref_name = "refs/heads/main".to_string();
+        assignment.ref_short = "main".to_string();
+        assignment.event = "workflow_dispatch".to_string();
+
+        let (status, events, exchanges, workspace) =
+            run_test_assignment(assignment, Some("http://whittle".to_string())).await;
+        let logs = log_lines(&events).join("\n");
+        assert_eq!(status, JobStatus::Success, "{logs}");
+        assert!(logs.contains("BUILT-MAIN"), "{logs}");
+        assert!(logs.contains("hello-end-to-end"), "{logs}");
+        assert!(logs.contains("e2e=hello-end-to-end"), "{logs}");
+        assert!(workspace.path().join("README.md").exists());
+        let contents_read = repo_contents_read();
+        assert!(
+            exchanges
+                .iter()
+                .all(|scope| scope == &vec![contents_read.clone()]),
+            "{exchanges:?}"
+        );
+        assert!(!exchanges.is_empty());
+    }
+
+    #[test]
+    fn derived_manifest_capabilities_are_subset_of_job_capabilities() {
+        let permissions: grit::ci::permissions::PermissionsSpec =
+            "contents: write\nrelease: write\n".parse().unwrap();
+        let job = derive_job_capabilities(&JobCapabilityInput {
+            repo_org: "acme",
+            repo_name: "widget",
+            default_branch: "refs/heads/main",
+            trigger_ref: "refs/heads/main",
+            trigger_event: "push",
+            effective_permissions: &permissions,
+            delegable: true,
+        })
+        .unwrap();
+        let manifest = parse_action_manifest(
+            "action.yml",
+            "name: Read\npermissions:\n  contents: read\nruns:\n  using: composite\n  steps:\n    - run: echo\n",
+        )
+        .unwrap();
+        let caps = derive_action_capabilities(
+            &job,
+            &manifest,
+            &grit::ci::actions::ActionCapabilityContext {
+                repo_org: "acme",
+                repo_name: "widget",
+                default_branch: "refs/heads/main",
+                trigger_ref: "refs/heads/main",
+                trigger_event: "push",
+            },
+        )
+        .unwrap();
+        assert_eq!(caps, vec![repo_contents_read()]);
+        assert!(!caps.iter().any(|cap| cap == DELEGATION_CAPABILITY));
+        assert!(job.iter().any(|cap| cap == DELEGATION_CAPABILITY));
     }
 }

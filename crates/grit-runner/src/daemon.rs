@@ -250,6 +250,7 @@ async fn launch_job(
         runner_install_image: config.runner_install_image.clone(),
         namespace: namespace.to_string(),
         grit_api_url: config.grit_api_url.trim_end_matches('/').to_string(),
+        whittle_url: Some(config.whittle.base_url.trim_end_matches('/').to_string()),
         job_token: token.access_token,
         job_token_expires_at: Some((now.max(0) as u64).saturating_add(ttl_seconds.min(24 * 3600))),
         git_url: None,
