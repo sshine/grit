@@ -22,7 +22,11 @@ when the preference changes.
 The model is deliberately small: a **workflow** declares triggers, jobs and
 steps; a **workflow run** is one trigger occurrence for a commit and ref; a
 **job** is one entry under `jobs:` scheduled onto a **runner definition** by its
-`runs-on` labels; a **step** is a built-in action or a shell command.
+`runs-on` labels; a **step** is a **CI action** or a shell command. Grit CI
+actions are vendored with Grit or resolved from the triggering repository; Grit
+never fetches actions over the network. See
+[CI actions](#ci-actions) below and `docs/domain-model.md` for the entity
+vocabulary.
 
 ## Components
 
@@ -35,8 +39,10 @@ steps; a **workflow run** is one trigger occurrence for a commit and ref; a
   a short-lived job token for the job's stored capability list, creates a
   `batch/v1` Job, and deletes it when a run is cancelled or times out.
 - **`grit-runner`** runs inside each Job. It claims its assigned job from Grit
-  with the job token, performs checkout and runs steps in the runner image
-  (infra/runners-compatible), streams logs/status back to Grit and exits. The
+  with the job token (including vendored action manifests and per-step
+  attenuated capabilities), performs checkout and runs shell and CI action
+  steps in the runner image (infra/runners-compatible), streams logs/status
+  back to Grit and exits. The
   Job's init container copies a relocatable runner payload (binary, dynamic
   loader and libraries) into a shared volume so the runner works inside an
   infra/runners image built from a different Nix store. If a job step runs an
@@ -66,6 +72,116 @@ credential helper/askpass to use it, so both the Grit API and Git use the same
 short-lived token. The `grit-ci` daemon revokes the job token when the job
 finishes or is cancelled.
 
+### Per-action action tokens
+
+A CI action does not share the full job token. At run creation the server
+derives an **action token** for each referenced action by resolving the action
+manifest's `permissions:` in the same repository/ref context as the job and
+intersecting the result with the job's capabilities. An action manifest with no
+`permissions:` grants the action no capabilities, and the delegation capability
+`delegation:token:*:delegate` is never included in an action token. The
+attenuated capability list travels in the job assignment
+(`JobAssignment.actions[ref].capabilities` and
+`ResolvedStep.action_capabilities`) alongside `JobAssignment.capabilities`.
+
+Before executing an action the runner validates that its action capabilities
+are a subset of the job capabilities and in the denied privileged case rejects
+the step. To obtain the token, the runner exchanges the job token at Whittle's
+`POST /oauth/token` endpoint with the action's narrowed `scope` and passes the
+returned token as `GRIT_TOKEN` to the action's child processes (removing
+`GRIT_RUNNER_JOB_TOKEN`). The job token needs the delegation capability for this
+exchange; the action token is terminal (no delegation). The runner reads the
+Whittle base URL from `GRIT_WHITTLE_URL`; the `grit-ci` daemon injects it into
+job containers. If the action needs narrower capabilities and no Whittle URL is
+configured, the runner fails closed with a clear diagnostic rather than leaking
+the full job token. Reporting to Grit continues to use the original job token.
+
+## CI actions
+
+A step may use a CI action with `uses: org/repo[/path]@ref` instead of `run:`.
+References are validated at parse/translation time; malformed references,
+local paths (`./...`), Docker actions (`docker://...`), remote URLs and unknown
+built-in names fail with a clear diagnostic. Compatible GitHub/Forgejo
+references are mapped to vendored built-ins:
+
+- `actions/checkout@*` and `grit/checkout@*` canonicalize to
+  `grit/checkout@v1`;
+- `actions/echo@v1` (major version 1 shorthand) and `grit/echo@v1` resolve to
+  the built-in composite action `grit/echo@v1`;
+- unknown names in the `actions/` or `grit/` namespaces are rejected rather
+  than fetched from a marketplace.
+
+Built-in actions are embedded in the Grit binary and upgraded only with Grit.
+They include the native checkout action and the composite `echo` example.
+Custom actions must live in the triggering repository at the triggering commit
+and provide an `action.yml`/`action.yaml` manifest at `action.yml` (repository
+root), `<path>/action.yml` for `org/repo/<path>@ref`, or
+`.grit/actions/<path>/action.yml`. Cross-repository custom action resolution is
+not fetched over the network and currently fails with a diagnostic instructing
+the author to vendor the action in the triggering repository.
+
+### Action manifest format
+
+```yaml
+name: Greet
+description: Print a greeting and expose it as an output.
+inputs:
+  who:
+    description: Who to greet.
+    type: string
+    required: true
+  uppercase:
+    type: boolean
+    default: false
+outputs:
+  greeting:
+    description: The greeting that was printed.
+    type: string
+    value: ${{ steps.say.outputs.greeting }}
+permissions:
+  contents: read
+privileged: false
+runs:
+  using: composite
+  steps:
+    - id: say
+      name: Say hello
+      shell: sh
+      working-directory: sub
+      env:
+        WHO: ${{ inputs.who }}
+      run: |
+        printf 'greeting=hello-%s\n' "$WHO" >> "$GRIT_OUTPUT"
+```
+
+Manifest rules:
+
+- Inputs and outputs are typed as `string`, `number` or `boolean`; defaults
+  are validated, required inputs must be supplied, and unknown inputs are
+  rejected at run creation. Runtime expressions (`${{ ... }}`) are type-checked
+  after interpolation.
+- `runs.using` is `composite` (steps of `run:` or nested `uses:`) or `builtin`
+  (embedded Grit actions only; custom manifests may not declare `builtin`).
+  JavaScript (`node*`) and Docker runtimes are rejected.
+- Composite steps support `run`, `uses`, `with`, `env`, `if`, `shell`,
+  `working-directory` and `continue-on-error`, in order. Step outputs written
+  to `GRIT_OUTPUT` (also exported as `GITHUB_OUTPUT`) as `key=value` or
+  `key<<DELIMITER` blocks are mapped into `steps.<id>.outputs.<key>` and action
+  `outputs:` expressions. Each input is also exported to composite processes as
+  `INPUT_<NAME>`.
+- Nested `uses:` resolve from the vendored action catalog in the assignment;
+  cycles and nesting beyond depth 16 are rejected. A failed composite step
+  aborts the action unless `continue-on-error: true`, in which case subsequent
+  steps follow normal `success()`/`always()`/`failure()` condition semantics;
+  like job steps, any failure makes the action step fail so the workflow can
+  see it and apply the top-level `continue-on-error`.
+- `permissions:` declares the Grit actions the CI action needs; it is the upper
+  bound for its **action token**.
+- `privileged:` defaults to `false`. A manifest with `privileged: true` is
+  rejected at resolution and again by the runner unless policy explicitly opts
+  in (`ActionResolutionPolicy::allow_privileged_actions` /
+  `JobAssignment.allow_privileged_actions`).
+
 ## Workflow example
 
 ```yaml
@@ -88,6 +204,9 @@ jobs:
         - repo:acme/shared:contents:read@refs/heads/main
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/echo@v1
+        with:
+          message: Building ${{ github.ref_name }}
       - name: Check, test and build
         run: nix flake check
 ```
@@ -134,6 +253,14 @@ The job token subject identifies the job (`job:<run>/<job>`); Grit verifies the
 Whittle signature, audience, capability and revocation before accepting
 runner reports.
 
+Claim responses include the resolved job spec with vendored action manifests
+(`actions`), the job's granted (`capabilities`), and `allow_privileged_actions`,
+plus per-step `action_capabilities`. The runner verifies that each action's
+attenuated capabilities are a subset of the job token and refuses to run an
+action whose requested capabilities are wider or which is privileged without
+opt-in. Runner reporting and cancellation continue to authenticate with the
+job token; only CI action child processes receive the exchanged action token.
+
 ## Storage
 
 SQLite tables `workflow_runs`, `workflow_jobs`, `workflow_steps` and
@@ -168,4 +295,6 @@ grit ci rerun --org acme --repo widget <run>
 
 See `docs/wishlist.md` for distributed tracing/audit, Kubernetes ServiceAccount
 OIDC bootstrap identities, ZITADEL subject-token exchange at Whittle, sender
-binding and the revocation security-audit item.
+binding, the revocation security-audit item, per-action filesystem/network
+sandboxing, cross-repository action resolution/pinning, and allow-list settings
+wiring for privileged opt-in.

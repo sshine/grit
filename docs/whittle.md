@@ -300,6 +300,20 @@ scope/audience failures and `401` for client authentication failures.
 Dropping the delegation capability from `scope` produces a terminal token; any
 later exchange using it fails because the delegation capability is required.
 
+#### Attenuated workflow action tokens
+
+Grit uses this same exchange endpoint for CI actions. A job token issued by
+Whittle carries the job's Grit capabilities plus the delegation capability.
+Before running a CI action, the Grit runner exchanges the job token with a
+`scope` containing only that action's attenuated capabilities (the manifest's
+`permissions:` intersected with the job token). The returned token is a child
+token in the lineage, terminal (it has no delegation capability), expires no
+later than the job token, and is the only token exposed to the action's process
+as `GRIT_TOKEN`. Runner reporting and cancellation continue to use the job
+token; revoking the job token cascades to all action tokens. The exchange is
+done as the subject-token holder without client authentication; Grit's server
+does not need to issue per-action tokens itself for this path.
+
 #### Introspection: `POST /oauth/introspect`
 
 Form-encoded with `token` and required service client authentication (Basic or

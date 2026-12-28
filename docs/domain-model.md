@@ -146,19 +146,46 @@ prefer the canonical term below and treat the other word as a bug.
 - **job** — One unit of work in a workflow run, selected for a **runner** by its
   `runs-on` labels. Each job executes its **steps** in the runner's container
   and receives a **job token**.
-- **step** — One command or action inside a job, executed in order on the job's
-  runner.
+- **step** — One shell command (`run:`) or **CI action** (`uses:`) inside a job,
+  executed in order on the job's runner.
 - **job token** — A short-lived Whittle-issued JWT scoped to one job, used by
   workflow steps to authenticate Grit and Enroute operations. The canonical
   term is **job token**, not "job capability token" or "CI token".
+- **CI action** — A reusable, versioned workflow step implementation referenced
+  by a step's `uses:` as `org/repo[/path]@ref`, for example
+  `actions/checkout@v4` or `acme/shared-action@v1`. A CI action is defined by
+  an **action manifest** (`action.yml` or `action.yaml`) with typed inputs and
+  outputs, optional `permissions`, a `privileged` flag defaulting to `false`,
+  and a `runs:` block that is either an embedded `builtin` or a `composite`
+  sequence of steps. **Built-in CI actions** are vendored in lockstep with Grit
+  and embedded in the binary; the `actions/` and `grit/` namespaces resolve to
+  built-ins (with `actions/checkout@*` and `grit/checkout@*` canonicalized to
+  `grit/checkout@v1`). Custom CI actions are resolved from manifests in the
+  triggering repository at the triggering commit; Grit never fetches actions
+  over the network. Use **CI action** (or **built-in action**, **composite
+  action**, **action manifest**) for this entity, not bare "action", which in
+  authorization means a permission string.
+- **action token** — The attenuated token derived for one CI action step from
+  the job token by intersecting the action manifest's `permissions:` with the
+  job's capabilities. An action token is strictly narrower than the job token,
+  never carries the delegation capability, and is passed to the action's
+  process as `GRIT_TOKEN` for the duration of that action invocation. The
+  canonical term is **action token**, not "action capability token".
+- **privileged action** — A CI action whose manifest sets `privileged: true`.
+  Privileged actions are disabled by default and are rejected when resolved or
+  executed unless policy explicitly opts in.
 
 ## Terms to avoid and their canonical replacements
 
 | Avoid / casual term | Use |
 |---|---|
 | capability (for a permission string or scope grant) | **action** (for `contents:write`, `rule:manage`, etc.) or **scope** (for the token scope that allows actions) |
+| capability (for a reusable workflow step implementation) | **CI action** |
 | `ci:` actions such as `ci:run` or `ci:manage` | **`runner:` actions** (`runner:exec`, `runner:manage`) |
 | job capability token, CI token | **job token** |
+| action capability token, scoped action token | **action token** |
+| workflow plugin, marketplace action | **CI action** (built-in or custom) |
+| privileged plugin/action bypass | **privileged action** with explicit opt-in |
 | pipeline, CI config | **workflow** |
 | CI run, build | **workflow run** |
 | ruleset, ref rule, ref guard | **rule** |

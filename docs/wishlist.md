@@ -104,3 +104,30 @@ to jobs without weakening Grit's single authorization model:
   role-preset grants become common, add a bundle expansion as a convenience
   over ordinary bindings; it must not become a second authorization concept.
   Keep explicit bindings and named actions as the canonical model.
+
+## CI actions deferred work
+
+- **Per-action filesystem and network sandboxing** — Token attenuation and the
+  privileged opt-in flag are enforced now, but CI actions still run as ordinary
+  steps in the job container without a per-action mount/user/net namespace or
+  seccomp profile. Deferred beyond action token scoping and `privileged:
+  false` enforcement.
+- **Cross-repository custom action resolution and pinning** — Current execution
+  resolves built-ins embedded in Grit and custom action manifests in the
+  triggering repository at the triggering commit. Resolving `org/other@ref`
+  from another repository on the same Grit instance, plus pin-file/triple
+  binding validation for actions, depends on the G1 resolver integration and is
+  intentionally not fetched over the network yet.
+- **Action allow-list and privileged opt-in settings** — `ActionResolutionPolicy`
+  and `JobAssignment.allow_privileged_actions` exist and default to built-ins
+  only / privileged disabled; wiring the root/org/repo allow-list modes and
+  privileged opt-in to `_config` settings and the settings wizard belongs to
+  the settings/UI follow-up (G3).
+- **Server-side per-action token issuance** — The server derives and passes
+  attenuated capability lists; the runner exchanges the job token at Whittle to
+  obtain the actual child token. Issuing and delivering per-action tokens
+  centrally from the server or daemon (and persisting/revoking them
+  individually) is deferred; cascading revocation of the job token already
+  invalidates descendants.
+- **Per-action observability and structured logs** — Timing, resource usage and
+  structured per-action logs remain part of the later observability iteration.
