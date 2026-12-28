@@ -1626,6 +1626,26 @@ button.copy-button:hover {
   cursor: default;
 }
 
+.blob-action-group {
+  display: inline-flex;
+  align-items: center;
+}
+
+.blob-action-group .btn,
+.blob-action-group .copy-button {
+  margin-left: -1px;
+  border-radius: 0;
+}
+
+.blob-action-group > :first-child {
+  margin-left: 0;
+  border-radius: var(--control-radius) 0 0 var(--control-radius);
+}
+
+.blob-action-group > :last-child {
+  border-radius: 0 var(--control-radius) var(--control-radius) 0;
+}
+
 .blob-box pre {
   margin: 0;
   padding: 16px;

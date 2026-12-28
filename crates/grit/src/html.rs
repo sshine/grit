@@ -6787,7 +6787,7 @@ async fn render_blob(
                 }
             };
             let body = format!(
-                "{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\">{}<button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button><a class=\"btn btn-sm\" href=\"{}\">Raw</a></div></div>{}</div>",
+                "{}{}<div class=\"blob-box\"><div class=\"blob-header\"><div class=\"blob-path\">{}<strong>{}</strong></div><div class=\"blob-actions\">{}<div class=\"blob-action-group\" role=\"group\" aria-label=\"File actions\"><a class=\"btn btn-sm\" href=\"{}\">Raw</a><button type=\"button\" class=\"copy-button\" data-copy=\".blob-box pre\">{} Copy</button></div></div></div>{}</div>",
                 repo_header_html(
                     state,
                     identity,
@@ -6803,8 +6803,8 @@ async fn render_blob(
                 icon("file"),
                 escape(filename),
                 view_toggle,
-                icon("copy"),
                 escape(&raw_url),
+                icon("copy"),
                 content
             );
             let title = format!("{}/{} — {}", repo.org, repo.name, path);
