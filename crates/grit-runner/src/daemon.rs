@@ -205,6 +205,11 @@ fn runner_spec(definition: &RunnerDefinition) -> RunnerSpec {
         memory_limit: definition.memory_limit.clone(),
         capacity: definition.capacity,
         timeout_seconds: definition.timeout_seconds,
+        node_selector: definition.node_selector.clone(),
+        affinity: definition.affinity.clone(),
+        tolerations: definition.tolerations.clone(),
+        pod_labels: definition.pod_labels.clone(),
+        pod_annotations: definition.pod_annotations.clone(),
         env: definition
             .env
             .iter()
