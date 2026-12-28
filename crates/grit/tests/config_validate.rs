@@ -611,6 +611,78 @@ block_force_push = true
     Ok(())
 }
 
+#[test]
+fn cli_validate_accepts_action_policy_and_reports_invalid_policy() -> Result<()> {
+    let root_dir = tempfile::tempdir()?;
+    write_tree(
+        root_dir.path(),
+        &[
+            (
+                "config.toml",
+                r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+
+[site]
+title = "grit"
+
+[actions]
+mode = "allowlist"
+allow = ["acme/*", "actions/checkout"]
+fast_forward = "advisory"
+
+[[actions.fast_forward_override]]
+action = "acme/actions/deploy"
+policy = "strict"
+"#,
+            ),
+            ("org-template.toml", "[org]\ndescription = \"\"\n"),
+            (
+                "repo-defaults.toml",
+                "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\n\n[repo.actions]\nmode = \"all\"\n",
+            ),
+            ("orgs.toml", "orgs = [\"acme\"]\n"),
+        ],
+    )?;
+    let output = run_grit_validate(&[root_dir.path().to_str().unwrap_or(".")])?;
+    ensure!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bad_dir = tempfile::tempdir()?;
+    write_tree(
+        bad_dir.path(),
+        &[
+            (
+                "config.toml",
+                "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[actions]\nmode = \"allowlist\"\nallow = [\"acme/*\", \"acme//deploy\"]\n",
+            ),
+            ("org-template.toml", "[org]\ndescription = \"\"\n"),
+            (
+                "repo-defaults.toml",
+                "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\n",
+            ),
+            ("orgs.toml", "orgs = [\"acme\"]\n"),
+        ],
+    )?;
+    let output = run_grit_validate(&[bad_dir.path().to_str().unwrap_or("."), "--format", "json"])?;
+    ensure!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        json["diagnostics"].as_array().is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "config::invalid-action-allow-entry")
+        }),
+        "{json}"
+    );
+    Ok(())
+}
+
 fn ensure_eq_reports(left: &str, right: &str) -> Result<()> {
     if left != right {
         anyhow::bail!("reports differ\n--- left ---\n{left}\n--- right ---\n{right}");

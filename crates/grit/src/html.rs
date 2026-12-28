@@ -3167,6 +3167,14 @@ async fn load_settings_values(
         if defaults.repo.immutable_releases.is_none() {
             defaults.repo.immutable_releases = Some(false);
         }
+        if defaults.repo.actions.is_none() {
+            defaults.repo.actions = Some(
+                state
+                    .gitops
+                    .action_policy()
+                    .unwrap_or_else(|_| config_files::ActionPolicySettings::default()),
+            );
+        }
         let bindings = group_binding_rows(org_file.bindings.iter().map(|binding| {
             (
                 binding.subject.clone(),
@@ -3633,6 +3641,7 @@ struct RepoFormValues {
     archived: bool,
     immutable_releases: bool,
     workflows: Option<config_files::WorkflowSource>,
+    actions: Option<config_files::ActionPolicySettings>,
     config_from: Option<String>,
     bindings: Vec<BindingSpec>,
     base_commit: String,
@@ -3674,6 +3683,21 @@ async fn load_repo_form_values(
             .get(&path)
             .ok_or_else(|| format!("`{path}` is missing from {}/{}", org.name, CONFIG_REPO))?,
     )?;
+    let resolved_actions = config_files::validate_org_files(&files)
+        .ok()
+        .and_then(|resolved| resolved.repos.get(&repo.name).cloned())
+        .and_then(|resolved| resolved.actions);
+    let root_actions = state
+        .gitops
+        .action_policy()
+        .unwrap_or_else(|_| config_files::ActionPolicySettings::default());
+    let effective_actions = root_actions.resolve_with(
+        repo_file
+            .repo
+            .actions
+            .as_ref()
+            .or(resolved_actions.as_ref()),
+    );
     Ok(RepoFormValues {
         description: repo_file.repo.description.clone(),
         visibility: repo.visibility.clone(),
@@ -3685,6 +3709,7 @@ async fn load_repo_form_values(
         archived: repo.archived,
         immutable_releases: repo.immutable_releases,
         workflows: repo_file.repo.workflows,
+        actions: Some(effective_actions),
         config_from: repo_file.repo.config_from.clone(),
         bindings: repo_file
             .bindings
@@ -3723,6 +3748,7 @@ fn render_repo_settings_form(
             archived: Some(values.archived),
             immutable_releases: Some(values.immutable_releases),
             workflows: values.workflows,
+            actions: values.actions.clone(),
         },
         bindings: values.bindings.clone(),
     };
@@ -4107,6 +4133,7 @@ pub async fn repo_settings_post(
             .repo
             .immutable_releases
             .unwrap_or(values.immutable_releases);
+        values.actions = repo_file.repo.actions.clone();
         values.bindings = repo_file.bindings.clone();
         values.base_commit = base_commit.clone();
         let location = format!(

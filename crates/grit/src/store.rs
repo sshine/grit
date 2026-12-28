@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
+use crate::config_files::ActionPolicySettings;
 use crate::model::{
     Action, AuditEvent, BindingRecord, LanguageStat, OrgRecord, ReleaseAssetRecord, ReleaseAuthor,
     ReleaseRecord, RepoRecord, SubjectRef, VisibilityPreset,
@@ -98,6 +99,8 @@ impl Store {
                 workflow_source TEXT NOT NULL DEFAULT 'grit',
                 workflow_source_override TEXT,
                 workflow_count INTEGER,
+                action_policy TEXT,
+                action_policy_override TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(org_id, name)
             );
@@ -296,6 +299,8 @@ impl Store {
         )?;
         ensure_column(&connection, "repos", "workflow_source_override", "TEXT")?;
         ensure_column(&connection, "repos", "workflow_count", "INTEGER")?;
+        ensure_column(&connection, "repos", "action_policy", "TEXT")?;
+        ensure_column(&connection, "repos", "action_policy_override", "TEXT")?;
         Ok(())
     }
 
@@ -824,6 +829,72 @@ impl Store {
              workflow_source = ?1 WHERE workflow_source_override IS NULL",
             params![source],
         )?;
+        Ok(())
+    }
+
+    pub fn repo_action_policy(
+        &self,
+        repo_id: i64,
+    ) -> Result<Option<ActionPolicySettings>, StoreError> {
+        let connection = self.lock()?;
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT action_policy FROM repos WHERE id = ?1",
+                params![repo_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
+    }
+
+    /// Store a repository's projected action policy and the narrower-scope
+    /// override (if any) that produced it.
+    pub fn set_repo_action_policy(
+        &self,
+        repo_id: i64,
+        override_policy: Option<&ActionPolicySettings>,
+        effective: &ActionPolicySettings,
+    ) -> Result<(), StoreError> {
+        let effective = serde_json::to_string(effective)
+            .map_err(|error| StoreError::Invalid(format!("encode action policy: {error}")))?;
+        let override_json = override_policy
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StoreError::Invalid(format!("encode action policy: {error}")))?;
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET action_policy = ?1, action_policy_override = ?2 WHERE id = ?3",
+            params![effective, override_json, repo_id],
+        )?;
+        Ok(())
+    }
+
+    /// Recompute effective action policies after a root policy change,
+    /// preserving every organisation/repository override.
+    pub fn refresh_default_action_policies(
+        &self,
+        root: &ActionPolicySettings,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare("SELECT id, action_policy_override FROM repos")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (repo_id, override_json) in rows {
+            let override_policy = override_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<ActionPolicySettings>(raw).ok());
+            let effective = root.resolve_with(override_policy.as_ref());
+            let encoded = serde_json::to_string(&effective)
+                .map_err(|error| StoreError::Invalid(format!("encode action policy: {error}")))?;
+            connection.execute(
+                "UPDATE repos SET action_policy = ?1 WHERE id = ?2",
+                params![encoded, repo_id],
+            )?;
+        }
         Ok(())
     }
 

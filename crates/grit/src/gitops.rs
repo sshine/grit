@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config_files::{
-    self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, OrgFile, ROOT_CONFIG_FILE, ROOT_ORG,
-    ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE, RepoDefaults,
-    RepoDefaultsFile, RepoFile, RepoSection, RootConfigBundle, RootConfigFile,
+    self, ActionPolicySettings, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, OrgFile,
+    ROOT_CONFIG_FILE, ROOT_ORG, ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE,
+    RepoDefaults, RepoDefaultsFile, RepoFile, RepoSection, RootConfigBundle, RootConfigFile,
     is_reserved_repo_name, repo_file_path,
 };
 use crate::enroute::{
@@ -136,6 +136,23 @@ impl GitOps {
             return Ok(default);
         }
         Ok(serde_json::from_str(&raw).unwrap_or(default))
+    }
+
+    /// Instance-wide Grit Actions policy projected from `_root/_config/config.toml`.
+    pub fn action_policy(&self) -> Result<ActionPolicySettings, GitOpsError> {
+        let raw = self.store.setting_string("action_policy", "")?;
+        if raw.trim().is_empty() {
+            return Ok(ActionPolicySettings::default());
+        }
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    /// Effective per-repository Grit Actions policy projected from `_config`.
+    pub fn repo_action_policy(&self, repo_id: i64) -> Result<ActionPolicySettings, GitOpsError> {
+        if let Some(policy) = self.store.repo_action_policy(repo_id)? {
+            return Ok(policy);
+        }
+        self.action_policy()
     }
 
     pub fn site_settings(&self) -> Result<config_files::SiteSettings, GitOpsError> {
@@ -273,6 +290,7 @@ impl GitOps {
                     archived: None,
                     immutable_releases: None,
                     workflows: None,
+                    actions: None,
                 },
             };
             let mut initial_config = self.defaults.clone();
@@ -573,6 +591,7 @@ impl GitOps {
                     archived: Some(repo.archived),
                     immutable_releases: Some(repo.immutable_releases),
                     workflows: None,
+                    actions: None,
                 },
                 bindings: dedup_specs(bindings),
             };
@@ -919,6 +938,12 @@ impl GitOps {
         self.store
             .set_setting_string("workflow_source", workflow_source)?;
         self.store.set_default_workflow_source(workflow_source)?;
+        let action_policy = serde_json::to_string(&bundle.config.actions)
+            .map_err(|error| GitOpsError::Config(format!("serialize action policy: {error}")))?;
+        self.store
+            .set_setting_string("action_policy", &action_policy)?;
+        self.store
+            .refresh_default_action_policies(&bundle.config.actions)?;
         for org in &bundle.orgs {
             self.store.ensure_org(org)?;
         }
@@ -935,6 +960,7 @@ impl GitOps {
             &self.store.setting_string("workflow_source", "grit")?,
         )
         .unwrap_or_default();
+        let root_action_policy = self.action_policy()?;
         self.store
             .set_org_description(org.id, &resolved.description)?;
         let org_bindings = resolved
@@ -1062,6 +1088,12 @@ impl GitOps {
                 existing.id,
                 override_source,
                 effective_source.as_str(),
+            )?;
+            let effective_action_policy = root_action_policy.resolve_with(wanted.actions.as_ref());
+            self.store.set_repo_action_policy(
+                existing.id,
+                wanted.actions.as_ref(),
+                &effective_action_policy,
             )?;
         }
         Ok(())
@@ -1306,6 +1338,7 @@ impl GitOps {
                 archived: root_bundle.repo_defaults.repo.archived,
                 immutable_releases: root_bundle.repo_defaults.repo.immutable_releases,
                 workflows: root_bundle.repo_defaults.repo.workflows,
+                actions: root_bundle.repo_defaults.repo.actions,
             },
         };
         let config_repo_file = RepoFile {
@@ -1319,6 +1352,7 @@ impl GitOps {
                 archived: Some(config_repo.archived),
                 immutable_releases: Some(config_repo.immutable_releases),
                 workflows: None,
+                actions: None,
             },
             bindings: Vec::new(),
         };
@@ -1699,6 +1733,10 @@ impl GitOps {
         if !ci_explicit {
             defaults.ci = current.config.ci.clone();
         }
+        let actions_explicit = defaults_value.get("actions").is_some();
+        if !actions_explicit {
+            defaults.actions = current.config.actions.clone();
+        }
         let mut updated = BTreeMap::from([
             (
                 ROOT_CONFIG_FILE.to_string(),
@@ -1708,6 +1746,7 @@ impl GitOps {
                     display: defaults.display,
                     site: current.config.site,
                     ci: defaults.ci,
+                    actions: defaults.actions,
                     runner: defaults.runner,
                 })
                 .map_err(GitOpsError::Config)?,

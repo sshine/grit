@@ -749,3 +749,97 @@
 
   window.__gritInitSettingsOrderedLists = initSettingsOrderedLists;
 })();
+
+(function () {
+  function initSettingsStringLists() {
+    document.querySelectorAll(".string-list-field").forEach(function (field) {
+      if (field.getAttribute("data-string-list-ready") === "true") {
+        return;
+      }
+      field.setAttribute("data-string-list-ready", "true");
+      const list = field.querySelector("[data-string-list]");
+      const template = field.querySelector("[data-string-list-template]");
+      const addButton = field.querySelector("[data-add-string-row]");
+      if (!list || !template || !addButton) {
+        return;
+      }
+      let nextIndex = list.querySelectorAll("[data-string-list-row]").length;
+      addButton.addEventListener("click", function () {
+        if (addButton.disabled) {
+          return;
+        }
+        const fragment = template.content.cloneNode(true);
+        const row = fragment.querySelector("[data-string-list-row]");
+        if (!row) {
+          return;
+        }
+        row.querySelectorAll("[id]").forEach(function (element) {
+          element.id = element.id.replace("__INDEX__", String(nextIndex));
+        });
+        nextIndex += 1;
+        list.appendChild(fragment);
+        const input = row.querySelector('input[type="text"]');
+        if (input && !input.disabled) {
+          input.focus();
+        }
+      });
+      list.addEventListener("click", function (event) {
+        const button = event.target.closest
+          ? event.target.closest("[data-remove-string-row]")
+          : null;
+        if (!button || button.disabled) {
+          return;
+        }
+        const row = button.closest("[data-string-list-row]");
+        if (row) {
+          row.remove();
+        }
+      });
+    });
+
+    document.querySelectorAll(".fast-forward-field").forEach(function (field) {
+      if (field.getAttribute("data-fast-forward-ready") === "true") {
+        return;
+      }
+      field.setAttribute("data-fast-forward-ready", "true");
+      const list = field.querySelector("[data-fast-forward-list]");
+      const template = field.querySelector("[data-fast-forward-template]");
+      const addButton = field.querySelector("[data-add-fast-forward-row]");
+      if (!list || !template || !addButton) {
+        return;
+      }
+      addButton.addEventListener("click", function () {
+        if (addButton.disabled) {
+          return;
+        }
+        const fragment = template.content.cloneNode(true);
+        list.appendChild(fragment);
+        const row = list.querySelector("[data-fast-forward-row]:last-child");
+        const input = row ? row.querySelector('input[type="text"]') : null;
+        if (input && !input.disabled) {
+          input.focus();
+        }
+      });
+      list.addEventListener("click", function (event) {
+        const button = event.target.closest
+          ? event.target.closest("[data-remove-fast-forward-row]")
+          : null;
+        if (!button || button.disabled) {
+          return;
+        }
+        const row = button.closest("[data-fast-forward-row]");
+        if (row) {
+          row.remove();
+        }
+      });
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initSettingsStringLists);
+  } else {
+    initSettingsStringLists();
+  }
+
+  window.__gritInitSettingsStringLists = initSettingsStringLists;
+})();

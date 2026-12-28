@@ -3289,6 +3289,245 @@ async fn root_settings_wizard_reorders_and_hides_sidebar_components() -> Result<
 }
 
 #[tokio::test]
+async fn actions_policy_settings_wizard_round_trips_all_scopes_and_projects() -> Result<()> {
+    let (harness, _org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+    let created = post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos",
+        Some("alice-owner"),
+        &json!({ "name": "widget", "visibility": "public" }),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let widget = harness
+        .store
+        .find_repo("acme", "widget")?
+        .ok_or_else(|| anyhow!("widget missing"))?;
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+    let acme_config = harness
+        .store
+        .find_repo("acme", CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("acme config missing"))?;
+
+    // Default policy is built-ins only, strict fast-forward.
+    let root_page = get(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(root_page.status, StatusCode::OK);
+    let root_html = root_page.text();
+    assert!(root_html.contains("<h2>Grit Actions</h2>"));
+    assert!(root_html.contains(r#"name="actions.mode" value="builtins" checked"#));
+    assert!(root_html.contains(r#"name="actions.mode" value="all""#));
+    assert!(root_html.contains(r#"name="actions.mode" value="allowlist""#));
+    assert!(root_html.contains(r#"name="actions.allow""#));
+    assert!(root_html.contains(r#"<datalist id="actions.allow-suggestions">"#));
+    assert!(root_html.contains("data-add-string-row"));
+    assert!(root_html.contains(r#"name="actions.fast_forward""#));
+    assert!(root_html.contains(r#"<option value="strict" selected>"#));
+    assert!(root_html.contains(r#"name="actions.fast_forward_override__action""#));
+    assert!(root_html.contains("data-add-fast-forward-row"));
+
+    let root_readonly = get(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-read"),
+    )
+    .await?;
+    assert_eq!(root_readonly.status, StatusCode::OK);
+    let root_readonly_html = root_readonly.text();
+    assert!(root_readonly_html.contains("Read-only"));
+    assert!(
+        root_readonly_html.contains(r#"name="actions.mode" value="builtins" checked disabled"#)
+    );
+    assert!(!root_readonly_html.contains("data-add-string-row"));
+
+    let (root_head, _) = harness.state.gitops.load_files(&root_repo).await?;
+    let root_head = root_head.ok_or_else(|| anyhow!("root head missing"))?;
+    let saved = post_form(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &root_head),
+            ("actions.mode", "allowlist"),
+            ("actions.allow__present", "1"),
+            ("actions.allow", "acme/*"),
+            ("actions.allow", "actions/checkout"),
+            ("actions.fast_forward", "advisory"),
+            ("actions.fast_forward_override__present", "1"),
+            (
+                "actions.fast_forward_override__action",
+                "acme/actions/deploy",
+            ),
+            ("actions.fast_forward_override__policy", "strict"),
+        ]),
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    let root_files = harness.backend.latest_files(&root_repo.storage_key);
+    let root_config = config_files::parse_root_config(std::str::from_utf8(
+        root_files
+            .get(ROOT_CONFIG_FILE)
+            .ok_or_else(|| anyhow!("root config.toml missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(
+        root_config.actions.mode,
+        config_files::ActionPolicyMode::Allowlist
+    );
+    assert_eq!(
+        root_config.actions.allow,
+        vec!["acme/*", "actions/checkout"]
+    );
+    assert_eq!(
+        root_config.actions.fast_forward,
+        config_files::FastForwardPolicy::Advisory
+    );
+    assert_eq!(
+        root_config.actions.fast_forward_override,
+        vec![config_files::FastForwardOverride {
+            action: "acme/actions/deploy".to_string(),
+            policy: config_files::FastForwardPolicy::Strict,
+        }]
+    );
+    assert_eq!(harness.state.gitops.action_policy()?, root_config.actions);
+    // Repositories without an org/repo override follow the root policy.
+    assert_eq!(
+        harness.state.gitops.repo_action_policy(widget.id)?.mode,
+        config_files::ActionPolicyMode::Allowlist
+    );
+
+    // Organisation defaults wizard renders and saves repo.actions.
+    let org_page = get(
+        &harness.router,
+        "/r/acme/_config/settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(org_page.status, StatusCode::OK);
+    let org_html = org_page.text();
+    assert!(org_html.contains(r#"name="repo.actions.mode" value="allowlist" checked"#));
+    assert!(org_html.contains(r#"name="repo.actions.allow""#));
+    assert!(org_html.contains(r#"name="repo.actions.fast_forward""#));
+    assert!(org_html.contains(r#"name="repo.actions.fast_forward_override__action""#));
+
+    let org_readonly = get(
+        &harness.router,
+        "/r/acme/_config/settings",
+        Some("alice-read"),
+    )
+    .await?;
+    assert!(org_readonly.text().contains("Read-only"));
+    assert!(org_readonly.text().contains("disabled"));
+
+    let (org_head, _) = harness.state.gitops.load_files(&acme_config).await?;
+    let org_head = org_head.ok_or_else(|| anyhow!("org head missing"))?;
+    let saved = post_form(
+        &harness.router,
+        "/r/acme/_config/settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &org_head),
+            ("repo.actions.mode", "all"),
+            ("repo.actions.allow__present", "1"),
+            ("repo.actions.fast_forward", "advisory"),
+            ("repo.actions.fast_forward_override__present", "1"),
+        ]),
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    let org_files = harness.backend.latest_files(&acme_config.storage_key);
+    let defaults = config_files::parse_repo_defaults(std::str::from_utf8(
+        org_files
+            .get("defaults.toml")
+            .ok_or_else(|| anyhow!("defaults.toml missing"))?,
+    )?)
+    .map_err(|error| anyhow!(error))?;
+    let org_policy = defaults
+        .repo
+        .actions
+        .ok_or_else(|| anyhow!("defaults actions missing"))?;
+    assert_eq!(org_policy.mode, config_files::ActionPolicyMode::All);
+    assert_eq!(
+        org_policy.fast_forward,
+        config_files::FastForwardPolicy::Advisory
+    );
+    assert_eq!(
+        harness.state.gitops.repo_action_policy(widget.id)?.mode,
+        config_files::ActionPolicyMode::All
+    );
+
+    // Repository settings wizard overrides the org default.
+    let repo_page = get(
+        &harness.router,
+        "/r/acme/widget/settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(repo_page.status, StatusCode::OK);
+    let repo_html = repo_page.text();
+    assert!(repo_html.contains(r#"name="repo.actions.mode" value="all" checked"#));
+    assert!(repo_html.contains(r#"name="repo.actions.allow""#));
+    assert!(repo_html.contains(r#"name="repo.actions.fast_forward""#));
+    let repo_readonly = get(
+        &harness.router,
+        "/r/acme/widget/settings",
+        Some("alice-read"),
+    )
+    .await?;
+    assert!(repo_readonly.text().contains("Read-only"));
+    assert!(repo_readonly.text().contains("disabled"));
+
+    let (repo_head, _) = harness.state.gitops.load_files(&acme_config).await?;
+    let repo_head = repo_head.ok_or_else(|| anyhow!("repo head missing"))?;
+    let saved = post_form(
+        &harness.router,
+        "/r/acme/widget/settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &repo_head),
+            ("repo.actions.mode", "builtins"),
+            ("repo.actions.allow__present", "1"),
+            ("repo.actions.fast_forward", "strict"),
+            ("repo.actions.fast_forward_override__present", "1"),
+        ]),
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    let repo_files = harness.backend.latest_files(&acme_config.storage_key);
+    let repo_file = config_files::parse_repo_file(
+        &repo_file_path("widget"),
+        std::str::from_utf8(
+            repo_files
+                .get(&repo_file_path("widget"))
+                .ok_or_else(|| anyhow!("widget config missing"))?,
+        )?,
+    )
+    .map_err(|error| anyhow!(error))?;
+    let repo_policy = repo_file
+        .repo
+        .actions
+        .ok_or_else(|| anyhow!("repo actions missing"))?;
+    assert_eq!(repo_policy.mode, config_files::ActionPolicyMode::Builtins);
+    assert_eq!(
+        repo_policy.fast_forward,
+        config_files::FastForwardPolicy::Strict
+    );
+    assert_eq!(
+        harness.state.gitops.repo_action_policy(widget.id)?.mode,
+        config_files::ActionPolicyMode::Builtins
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn repo_settings_wizard_rules_and_code_focus() -> Result<()> {
     let (harness, _org) = seeded_harness().await?;
     let created = post_json(

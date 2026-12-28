@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use toml::de::{DeTable, DeValue};
 
 use crate::config_files::{
-    BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE, OrgFile,
-    OrgsFile, ROOT_CONFIG_FILE, ROOT_ORG, ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE,
-    ROOT_REPO_DEFAULTS_FILE, RepoDefaultsFile, RepoFile, RepoSidebarComponent, RootConfigFile,
-    RunnerDefinition, normalize_branch, repo_file_path, runner_definition_errors,
-    validate_org_name, validate_repo_description, validate_repo_name,
+    ActionPolicyMode, ActionPolicySettings, BindingSpec, CONFIG_REPO, DEFAULTS_FILE,
+    MAX_REPO_DESCRIPTION_CHARS, ORG_FILE, OrgFile, OrgsFile, ROOT_CONFIG_FILE, ROOT_ORG,
+    ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE, RepoDefaultsFile, RepoFile,
+    RepoSidebarComponent, RootConfigFile, RunnerDefinition, normalize_branch, repo_file_path,
+    runner_definition_errors, validate_action_policy_target, validate_org_name,
+    validate_repo_description, validate_repo_name,
 };
 use crate::model::{Action, SubjectRef, VisibilityPreset};
 use crate::rules::{
@@ -554,6 +555,7 @@ fn root_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnosti
             diagnostics,
         };
         validate_runners(&mut check, &root_config.runner, &meta.runners);
+        validate_action_policy(&mut check, &root_config.actions, "actions", &meta);
     }
 
     if let Some(org_template) = &org_template {
@@ -1236,6 +1238,7 @@ fn schema_check_root_config(
             "display",
             "site",
             "ci",
+            "actions",
             "runner",
         ],
         None,
@@ -1308,7 +1311,140 @@ fn schema_check_root_config(
         check.unknown_fields(ci, &["workflows"], Some("ci"));
         let _ = string_field(&mut check, ci, "workflows", false, "ci", None);
     }
+    if let Some(actions) = table_field(&mut check, table, "actions", false, "root", true) {
+        schema_check_action_policy(&mut check, actions, "actions");
+    }
     schema_check_runners(&mut check, table);
+}
+
+fn schema_check_action_policy(check: &mut SchemaCheck<'_>, table: &DeTable<'_>, parent: &str) {
+    check.unknown_fields(
+        table,
+        &["mode", "allow", "fast_forward", "fast_forward_override"],
+        Some(parent),
+    );
+    let _ = enum_string_field(
+        check,
+        table,
+        "mode",
+        &["builtins", "all", "allowlist"],
+        "config::invalid-action-policy-mode",
+        parent,
+    );
+    let _ = string_array_field(check, table, "allow", false, parent);
+    let _ = enum_string_field(
+        check,
+        table,
+        "fast_forward",
+        &["strict", "advisory"],
+        "config::invalid-fast-forward-policy",
+        parent,
+    );
+    schema_check_fast_forward_override(check, table, parent);
+}
+
+fn schema_check_fast_forward_override(
+    check: &mut SchemaCheck<'_>,
+    table: &DeTable<'_>,
+    parent: &str,
+) {
+    let Some(entry) = table.get("fast_forward_override") else {
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        check.push(
+            "config::wrong-type",
+            format!(
+                "`{parent}.fast_forward_override` must be an array of tables, found {}",
+                entry.get_ref().type_str()
+            ),
+            Some(entry.span()),
+            Some(format!(
+                "declare overrides with `[[{parent}.fast_forward_override]]`"
+            )),
+        );
+        return;
+    };
+    for (index, item) in array.iter().enumerate() {
+        let item_parent = format!("{parent}.fast_forward_override[{index}]");
+        let Some(override_table) = item.get_ref().as_table() else {
+            check.push(
+                "config::wrong-type",
+                format!(
+                    "`{item_parent}` must be a table, found {}",
+                    item.get_ref().type_str()
+                ),
+                Some(item.span()),
+                Some("declare each override as a table with `action` and `policy`".to_string()),
+            );
+            continue;
+        };
+        check.unknown_fields(override_table, &["action", "policy"], Some(&item_parent));
+        let anchor = Some(item.span());
+        let _ = string_field(
+            check,
+            override_table,
+            "action",
+            true,
+            &item_parent,
+            anchor.clone(),
+        );
+        if override_table.get("policy").is_none() {
+            check.missing_field(
+                "policy",
+                &item_parent,
+                anchor,
+                "add `policy = \"strict\"` or `policy = \"advisory\"`",
+            );
+        } else {
+            let _ = enum_string_field(
+                check,
+                override_table,
+                "policy",
+                &["strict", "advisory"],
+                "config::invalid-fast-forward-policy",
+                &item_parent,
+            );
+        }
+    }
+}
+
+fn enum_string_field(
+    check: &mut SchemaCheck<'_>,
+    table: &DeTable<'_>,
+    key: &str,
+    allowed: &[&str],
+    code: &str,
+    parent: &str,
+) -> Option<String> {
+    let entry = table.get(key)?;
+    let Some(value) = entry.get_ref().as_str() else {
+        check.push(
+            "config::wrong-type",
+            format!(
+                "`{}` must be a string, found {}",
+                field_path(parent, key),
+                entry.get_ref().type_str()
+            ),
+            Some(entry.span()),
+            Some(format!("allowed values: {}", allowed.join(", "))),
+        );
+        return None;
+    };
+    if !allowed.contains(&value) {
+        check.push(
+            code,
+            format!(
+                "invalid value `{value}` for `{}`; allowed values: {}",
+                field_path(parent, key),
+                allowed.join(", ")
+            ),
+            Some(entry.span()),
+            Some(format!("use one of: {}", allowed.join(", "))),
+        );
+        return None;
+    }
+    Some(value.to_string())
 }
 
 fn schema_check_runners(check: &mut SchemaCheck<'_>, table: &DeTable<'_>) {
@@ -1500,6 +1636,7 @@ fn schema_check_repo_defaults(
                 "archived",
                 "immutable_releases",
                 "workflows",
+                "actions",
             ],
             Some("repo"),
         );
@@ -1508,6 +1645,9 @@ fn schema_check_repo_defaults(
         let _ = bool_field(&mut check, repo, "archived", false, "repo", None);
         let _ = bool_field(&mut check, repo, "immutable_releases", false, "repo", None);
         let _ = string_field(&mut check, repo, "workflows", false, "repo", None);
+        if let Some(actions) = table_field(&mut check, repo, "actions", false, "repo", true) {
+            schema_check_action_policy(&mut check, actions, "repo.actions");
+        }
     }
 }
 
@@ -1536,6 +1676,7 @@ fn schema_check_repo_file(
                 "archived",
                 "immutable_releases",
                 "workflows",
+                "actions",
             ],
             Some("repo"),
         );
@@ -1548,6 +1689,9 @@ fn schema_check_repo_file(
         let _ = bool_field(&mut check, repo, "archived", false, "repo", None);
         let _ = bool_field(&mut check, repo, "immutable_releases", false, "repo", None);
         let _ = string_field(&mut check, repo, "workflows", false, "repo", None);
+        if let Some(actions) = table_field(&mut check, repo, "actions", false, "repo", true) {
+            schema_check_action_policy(&mut check, actions, "repo.actions");
+        }
     }
     schema_check_bindings(&mut check, table);
 }
@@ -2615,6 +2759,9 @@ fn validate_repo_defaults(
             meta.fields.get("repo.default_branch").cloned(),
         );
     }
+    if let Some(actions) = defaults.repo.actions.as_ref() {
+        validate_action_policy(check, actions, "repo.actions", meta);
+    }
 }
 
 fn validate_repo(
@@ -2687,6 +2834,7 @@ fn validate_repo(
             ("archived", "repo.archived"),
             ("immutable_releases", "repo.immutable_releases"),
             ("workflows", "repo.workflows"),
+            ("actions", "repo.actions"),
         ] {
             if let Some(range) = meta.fields.get(key).cloned() {
                 check.push(
@@ -2741,7 +2889,73 @@ fn validate_repo(
             );
         }
     }
+    if let Some(actions) = repo.repo.actions.as_ref() {
+        validate_action_policy(check, actions, "repo.actions", meta);
+    }
     validate_bindings(check, &repo.bindings, &meta.bindings);
+}
+
+fn validate_action_policy(
+    check: &mut SemanticCheck<'_>,
+    policy: &ActionPolicySettings,
+    prefix: &str,
+    meta: &FileMeta,
+) {
+    let allow_range = meta.fields.get(&format!("{prefix}.allow")).cloned();
+    let mut seen = BTreeSet::new();
+    for entry in &policy.allow {
+        if let Err(error) = validate_action_policy_target(entry) {
+            check.push(
+                "config::invalid-action-allow-entry",
+                error,
+                allow_range.clone(),
+                Some(
+                    "use a namespace like `org` or `org/*`, or an action like `org/repo/path` without `@version`"
+                        .to_string(),
+                ),
+            );
+        } else if !seen.insert(entry.clone()) {
+            check.push(
+                "config::duplicate-action-allow-entry",
+                format!("duplicate action allowlist entry `{entry}`"),
+                allow_range.clone(),
+                Some("remove the duplicate entry".to_string()),
+            );
+        }
+    }
+    if policy.mode == ActionPolicyMode::Allowlist && policy.allow.is_empty() {
+        check.push(
+            "config::empty-action-allowlist",
+            "Grit Actions policy mode `allowlist` requires at least one entry in `allow`",
+            meta.fields.get(&format!("{prefix}.mode")).cloned(),
+            Some("add a namespace/action to `allow`, or use mode `builtins` or `all`".to_string()),
+        );
+    }
+    let override_range = meta
+        .fields
+        .get(&format!("{prefix}.fast_forward_override"))
+        .cloned();
+    let mut seen_overrides = BTreeSet::new();
+    for entry in &policy.fast_forward_override {
+        if let Err(error) = validate_action_policy_target(&entry.action) {
+            check.push(
+                "config::invalid-action-fast-forward-override",
+                error,
+                override_range.clone(),
+                Some("use an allowlist-style namespace or action target in `action`".to_string()),
+            );
+        } else if !seen_overrides.insert(entry.action.clone()) {
+            check.push(
+                "config::duplicate-action-fast-forward-override",
+                format!(
+                    "duplicate fast_forward_override for action target `{}`",
+                    entry.action
+                ),
+                override_range.clone(),
+                Some("keep one override per action or namespace target".to_string()),
+            );
+        }
+    }
 }
 
 fn validate_visibility(
@@ -4487,5 +4701,222 @@ name = "empty"
             );
             assert!(diagnostic.context.is_some());
         }
+    }
+
+    #[test]
+    fn action_policy_valid_root_org_and_repo_configs_pass() {
+        let mut root = root_files();
+        root.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+
+[site]
+title = "grit"
+
+[actions]
+mode = "allowlist"
+allow = ["acme/*", "actions/checkout"]
+fast_forward = "advisory"
+
+[[actions.fast_forward_override]]
+action = "acme/actions/deploy"
+policy = "strict"
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let mut org = org_files();
+        org.insert(
+            DEFAULTS_FILE.to_string(),
+            r#"[repo]
+visibility = "internal"
+default_branch = "main"
+
+[repo.actions]
+mode = "all"
+fast_forward = "advisory"
+"#
+            .to_string(),
+        );
+        org.insert(
+            "repos/widget.toml".to_string(),
+            r#"[repo]
+storage_key = "repo-widget"
+extends = "base"
+
+[repo.actions]
+mode = "allowlist"
+allow = ["acme/*", "grit/release"]
+
+[[repo.actions.fast_forward_override]]
+action = "acme/actions/deploy"
+policy = "strict"
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &org);
+        assert!(report.is_valid(), "{}", report.render_human());
+    }
+
+    #[test]
+    fn action_policy_reports_invalid_modes_entries_types_and_conflicts() {
+        let mut root = root_files();
+        root.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+
+[actions]
+mode = "allowlist"
+allow = ["acme/*", "acme/*", "acme//deploy", "acme/actions@v4"]
+fast_forward = "advisory"
+
+[[actions.fast_forward_override]]
+action = "acme/actions/deploy"
+policy = "strict"
+
+[[actions.fast_forward_override]]
+action = "acme/actions/deploy"
+policy = "advisory"
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root);
+        assert!(!report.is_valid(), "{}", report.render_human());
+        let codes = report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "config::invalid-action-allow-entry",
+            "config::duplicate-action-allow-entry",
+            "config::duplicate-action-fast-forward-override",
+        ] {
+            assert!(
+                codes.contains(&expected),
+                "missing {expected}: {}",
+                report.render_human()
+            );
+        }
+
+        let mut root_bad_mode = root_files();
+        root_bad_mode.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[actions]\nmode = \"sometimes\"\nfast_forward = \"floating\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root_bad_mode);
+        let codes = report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            codes.contains(&"config::invalid-action-policy-mode"),
+            "{}",
+            report.render_human()
+        );
+        assert!(
+            codes.contains(&"config::invalid-fast-forward-policy"),
+            "{}",
+            report.render_human()
+        );
+
+        let mut root_bad_override_policy = root_files();
+        root_bad_override_policy.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[actions]\nmode = \"all\"\n\n[[actions.fast_forward_override]]\naction = \"actions/checkout\"\npolicy = \"sometimes\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root_bad_override_policy);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "config::invalid-fast-forward-policy"),
+            "{}",
+            report.render_human()
+        );
+
+        let mut root_empty = root_files();
+        root_empty.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[actions]\nmode = \"allowlist\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root_empty);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "config::empty-action-allowlist"),
+            "{}",
+            report.render_human()
+        );
+
+        let mut root_types = root_files();
+        root_types.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[actions]\nallow = \"acme/*\"\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root_types);
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "config::wrong-type"
+                && diagnostic.message.contains("`actions.allow`")
+        }));
+
+        let mut org = org_files();
+        org.insert(
+            "repos/child.toml".to_string(),
+            r#"[repo]
+config_from = "widget"
+storage_key = "repo-child"
+
+[repo.actions]
+mode = "all"
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &org);
+        let conflict = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::config-from-conflict")
+            .unwrap_or_else(|| panic!("{}", report.render_human()));
+        assert!(conflict.message.contains("actions"), "{}", conflict.message);
+
+        let mut bad_override = org_files();
+        bad_override.insert(
+            DEFAULTS_FILE.to_string(),
+            r#"[repo]
+visibility = "internal"
+default_branch = "main"
+
+[repo.actions]
+mode = "allowlist"
+allow = ["acme/*"]
+
+[[repo.actions.fast_forward_override]]
+action = "acme/actions@v4"
+policy = "strict"
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Org, &bad_override);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "config::invalid-action-fast-forward-override"),
+            "{}",
+            report.render_human()
+        );
     }
 }

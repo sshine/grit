@@ -104,6 +104,149 @@ pub struct CiSettings {
     pub workflows: WorkflowSource,
 }
 
+/// Which Grit action references may be resolved and executed.
+///
+/// `Builtins` allows only the curated actions shipped with Grit (the default),
+/// `All` also allows custom actions from repositories in this Grit instance,
+/// and `Allowlist` allows only namespaces/actions listed in `allow`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPolicyMode {
+    /// Only the curated built-in actions shipped with Grit.
+    #[default]
+    Builtins,
+    /// Any custom action living in a repository on this Grit instance.
+    All,
+    /// Only namespaces and actions listed in `actions.allow`.
+    Allowlist,
+}
+
+impl ActionPolicyMode {
+    pub const ALL: [Self; 3] = [Self::Builtins, Self::All, Self::Allowlist];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtins => "builtins",
+            Self::All => "all",
+            Self::Allowlist => "allowlist",
+        }
+    }
+}
+
+impl std::fmt::Display for ActionPolicyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ActionPolicyMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "builtins" => Ok(Self::Builtins),
+            "all" => Ok(Self::All),
+            "allowlist" => Ok(Self::Allowlist),
+            other => Err(format!(
+                "unknown Grit Actions policy mode `{other}`; allowed values: builtins, all, allowlist"
+            )),
+        }
+    }
+}
+
+/// Whether an action pinned to a floating version may fast-forward to a newer
+/// compatible release, or must stay on the exact hash recorded in the pin file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastForwardPolicy {
+    /// Keep the exact pinned version/hash; never fast-forward automatically.
+    #[default]
+    Strict,
+    /// Treat the pin as advisory for matching allowlisted actions and resolve
+    /// the latest compatible release, recording the new hash.
+    Advisory,
+}
+
+impl FastForwardPolicy {
+    pub const ALL: [Self; 2] = [Self::Strict, Self::Advisory];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Advisory => "advisory",
+        }
+    }
+}
+
+impl std::fmt::Display for FastForwardPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FastForwardPolicy {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "strict" => Ok(Self::Strict),
+            "advisory" => Ok(Self::Advisory),
+            other => Err(format!(
+                "unknown fast-forward policy `{other}`; allowed values: strict, advisory"
+            )),
+        }
+    }
+}
+
+/// Per-action or per-namespace override of the fast-forward policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastForwardOverride {
+    /// Namespace (`org`, `org/*`, `org/repo`) or action (`org/repo/path`)
+    /// pattern this override applies to.
+    pub action: String,
+    pub policy: FastForwardPolicy,
+}
+
+/// Grit Actions policy: which actions are allowed and how pinned versions may
+/// fast-forward. Root config stores the default in `[actions]`; org
+/// `defaults.toml` and repository files may set `[repo.actions]` to override it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActionPolicySettings {
+    pub mode: ActionPolicyMode,
+    /// Namespace or action patterns allowed when `mode = "allowlist"`. Entries
+    /// are namespaces (`org`, `org/*`, `org/repo`) or action references without
+    /// a version suffix (`org/repo/path`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    pub fast_forward: FastForwardPolicy,
+    /// Per-action overrides of `fast_forward`, rendered as
+    /// `[[actions.fast_forward_override]]` in TOML.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_forward_override: Vec<FastForwardOverride>,
+}
+
+impl Default for ActionPolicySettings {
+    fn default() -> Self {
+        Self {
+            mode: ActionPolicyMode::Builtins,
+            allow: Vec::new(),
+            fast_forward: FastForwardPolicy::Strict,
+            fast_forward_override: Vec::new(),
+        }
+    }
+}
+
+impl ActionPolicySettings {
+    /// Resolve the effective policy when `overrides` is set at a narrower
+    /// scope (repository or organisation defaults). A set policy replaces the
+    /// broader one as a whole; absent fields already carry defaults in TOML.
+    pub fn resolve_with(&self, overrides: Option<&ActionPolicySettings>) -> ActionPolicySettings {
+        overrides.cloned().unwrap_or_else(|| self.clone())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootConfigFile {
@@ -116,6 +259,9 @@ pub struct RootConfigFile {
     pub site: SiteSettings,
     #[serde(default)]
     pub ci: CiSettings,
+    /// Instance-wide Grit Actions policy. Missing values keep built-ins only.
+    #[serde(default)]
+    pub actions: ActionPolicySettings,
     /// Runner definitions available to workflows, rendered as `[[runner]]`.
     #[serde(default, rename = "runner", skip_serializing_if = "Vec::is_empty")]
     pub runner: Vec<RunnerDefinition>,
@@ -335,6 +481,7 @@ impl Default for RootConfigFile {
             },
             site: SiteSettings::default(),
             ci: CiSettings::default(),
+            actions: ActionPolicySettings::default(),
             runner: Vec::new(),
         }
     }
@@ -381,6 +528,9 @@ pub struct RepoDefaults {
     /// Org-wide workflow directory selection; repositories may override it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflows: Option<WorkflowSource>,
+    /// Org-wide Grit Actions policy override for repositories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<ActionPolicySettings>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +573,9 @@ pub struct RepoSection {
     /// Workflow directory selection for this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflows: Option<WorkflowSource>,
+    /// Grit Actions policy override for this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<ActionPolicySettings>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +624,7 @@ pub struct ResolvedRepo {
     pub archived: bool,
     pub immutable_releases: bool,
     pub workflows: Option<WorkflowSource>,
+    pub actions: Option<ActionPolicySettings>,
     pub bindings: Vec<ValidatedBinding>,
     pub rules: Vec<RuleSpec>,
     pub hidden: bool,
@@ -503,6 +657,7 @@ impl Default for RootConfigBundle {
                     archived: None,
                     immutable_releases: None,
                     workflows: None,
+                    actions: None,
                 },
             },
             orgs: Vec::new(),
@@ -514,6 +669,8 @@ pub fn parse_root_config(text: &str) -> Result<RootConfigFile, String> {
     let config: RootConfigFile =
         toml::from_str(text).map_err(|error| format!("parse {ROOT_CONFIG_FILE}: {error}"))?;
     validate_runner_definitions(&config.runner)
+        .map_err(|error| format!("{ROOT_CONFIG_FILE}: {error}"))?;
+    validate_action_policy(&config.actions)
         .map_err(|error| format!("{ROOT_CONFIG_FILE}: {error}"))?;
     Ok(config)
 }
@@ -586,6 +743,7 @@ pub fn snapshot_repo_config(
         archived,
         immutable_releases,
         workflows,
+        actions,
         bindings,
         rules,
         hidden: _,
@@ -601,6 +759,7 @@ pub fn snapshot_repo_config(
             archived: Some(*archived),
             immutable_releases: Some(*immutable_releases),
             workflows: *workflows,
+            actions: actions.clone(),
         },
         bindings: bindings
             .iter()
@@ -714,6 +873,8 @@ pub fn validate_root_files(files: &BTreeMap<String, String>) -> Result<RootConfi
         .ok_or_else(|| format!("{ROOT_CONFIG_FILE} is required"))?;
     let config = parse_root_config(config_text)?;
     validate_runner_definitions(&config.runner)
+        .map_err(|error| format!("{ROOT_CONFIG_FILE}: {error}"))?;
+    validate_action_policy(&config.actions)
         .map_err(|error| format!("{ROOT_CONFIG_FILE}: {error}"))?;
     let template_text = files
         .get(ROOT_ORG_TEMPLATE_FILE)
@@ -882,6 +1043,88 @@ pub fn runner_definition_errors(runners: &[RunnerDefinition]) -> Vec<(usize, Str
     errors
 }
 
+/// Validate an allowlist or fast-forward override target.
+///
+/// A target is a namespace (`org`, `org/*`, `org/repo`, `org/repo/*`) or an
+/// action reference without a version suffix (`org/repo/path`). A trailing
+/// `*` segment matches every action below that namespace.
+pub fn validate_action_policy_target(target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err("action policy target must not be empty".to_string());
+    }
+    if target.trim() != target {
+        return Err(format!(
+            "action policy target `{target}` cannot have leading or trailing whitespace"
+        ));
+    }
+    if target.len() > 255 {
+        return Err("action policy target must be at most 255 bytes".to_string());
+    }
+    if target.contains('@') {
+        return Err(format!(
+            "action policy target `{target}` must not include a version suffix (`@...`)"
+        ));
+    }
+    let segments = target.split('/').collect::<Vec<_>>();
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.is_empty() {
+            return Err(format!(
+                "action policy target `{target}` contains an empty path segment"
+            ));
+        }
+        if *segment == "*" {
+            if index == 0 || index != segments.len() - 1 {
+                return Err(format!(
+                    "action policy target `{target}` may only use `*` as the final namespace segment"
+                ));
+            }
+            continue;
+        }
+        if !segment.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        }) {
+            return Err(format!(
+                "action policy target `{target}` has an invalid segment `{segment}`; use ASCII letters, digits, `.`, `_` and `-`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a complete Grit Actions policy.
+pub fn validate_action_policy(policy: &ActionPolicySettings) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in &policy.allow {
+        if let Err(error) = validate_action_policy_target(entry) {
+            errors.push(format!("allow: {error}"));
+        } else if !seen.insert(entry.clone()) {
+            errors.push(format!("allow: duplicate action policy target `{entry}`"));
+        }
+    }
+    if policy.mode == ActionPolicyMode::Allowlist && policy.allow.is_empty() {
+        errors.push(
+            "mode = \"allowlist\" requires at least one entry in `allow`; add a namespace/action or choose mode \"builtins\" or \"all\"".to_string(),
+        );
+    }
+    let mut seen_overrides = BTreeSet::new();
+    for entry in &policy.fast_forward_override {
+        if let Err(error) = validate_action_policy_target(&entry.action) {
+            errors.push(format!("fast_forward_override: {error}"));
+        } else if !seen_overrides.insert(entry.action.clone()) {
+            errors.push(format!(
+                "fast_forward_override: duplicate override for `{}`",
+                entry.action
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 pub fn validate_runner_definitions(runners: &[RunnerDefinition]) -> Result<(), String> {
     let errors = runner_definition_errors(runners);
     if errors.is_empty() {
@@ -990,6 +1233,9 @@ fn validate_repo_defaults(defaults: &RepoDefaultsFile) -> Result<(), String> {
     }
     if let Some(branch) = &defaults.repo.default_branch {
         normalize_branch(branch).map_err(|error| format!("{DEFAULTS_FILE}: {error}"))?;
+    }
+    if let Some(actions) = &defaults.repo.actions {
+        validate_action_policy(actions).map_err(|error| format!("{DEFAULTS_FILE}: {error}"))?;
     }
     Ok(())
 }
@@ -1128,6 +1374,7 @@ fn resolve_repo(
             archived: source.archived,
             immutable_releases: source.immutable_releases,
             workflows: source.workflows,
+            actions: source.actions,
             bindings: source.bindings,
             rules: source.rules,
             hidden: is_hidden_repo_name(name),
@@ -1146,6 +1393,7 @@ fn resolve_repo(
         base_archived,
         base_immutable_releases,
         base_workflows,
+        base_actions,
         mut bindings,
     ) = if let Some(base_name) = &file.repo.extends {
         if base_name == name {
@@ -1158,10 +1406,11 @@ fn resolve_repo(
             Some(base.archived),
             Some(base.immutable_releases),
             base.workflows,
+            base.actions,
             base.bindings,
         )
     } else {
-        (None, None, None, None, None, Vec::new())
+        (None, None, None, None, None, None, Vec::new())
     };
     bindings.extend(own_bindings);
     bindings.sort_by(|a, b| {
@@ -1217,6 +1466,16 @@ fn resolve_repo(
         .workflows
         .or(base_workflows)
         .or(defaults.repo.workflows);
+    let actions = file
+        .repo
+        .actions
+        .clone()
+        .or(base_actions)
+        .or_else(|| defaults.repo.actions.clone());
+    if let Some(actions) = &actions {
+        validate_action_policy(actions)
+            .map_err(|error| format!("{}: {error}", repo_file_path(name)))?;
+    }
 
     let rules = rule_files
         .get(name)
@@ -1235,6 +1494,7 @@ fn resolve_repo(
         archived,
         immutable_releases,
         workflows,
+        actions,
         bindings,
         rules,
         hidden: is_hidden_repo_name(name),
@@ -2059,5 +2319,200 @@ restrict_deletions = true
         let rules = rule_file.expect("rules snapshot");
         assert_eq!(rules.rules.len(), 1);
         assert_eq!(rules.rules[0].name, "protect-trunk");
+    }
+
+    #[test]
+    fn action_policy_defaults_to_builtins_and_strict_fast_forward() {
+        let root = parse_root_config(
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
+        )
+        .expect("root config without actions");
+        assert_eq!(root.actions, ActionPolicySettings::default());
+        assert_eq!(root.actions.mode, ActionPolicyMode::Builtins);
+        assert!(root.actions.allow.is_empty());
+        assert_eq!(root.actions.fast_forward, FastForwardPolicy::Strict);
+        assert!(root.actions.fast_forward_override.is_empty());
+
+        let defaults = parse_repo_defaults("[repo]\nvisibility = \"internal\"\n")
+            .expect("defaults without actions");
+        assert!(defaults.repo.actions.is_none());
+        let repo = parse_repo_file("repos/widget.toml", "[repo]\nvisibility = \"public\"\n")
+            .expect("repo without actions");
+        assert!(repo.repo.actions.is_none());
+    }
+
+    #[test]
+    fn action_policy_roundtrips_in_root_org_and_repo_files() {
+        let policy = ActionPolicySettings {
+            mode: ActionPolicyMode::Allowlist,
+            allow: vec![
+                "acme/*".to_string(),
+                "actions/checkout".to_string(),
+                "grit/build".to_string(),
+            ],
+            fast_forward: FastForwardPolicy::Advisory,
+            fast_forward_override: vec![FastForwardOverride {
+                action: "acme/actions/deploy".to_string(),
+                policy: FastForwardPolicy::Strict,
+            }],
+        };
+
+        let config = RootConfigFile {
+            actions: policy.clone(),
+            ..RootConfigFile::default()
+        };
+        let rendered = render_root_config(&config).expect("render root action policy");
+        assert!(rendered.contains("[actions]"), "{rendered}");
+        assert!(rendered.contains("mode = \"allowlist\""), "{rendered}");
+        assert!(
+            rendered.contains("[[actions.fast_forward_override]]"),
+            "{rendered}"
+        );
+        let reparsed = parse_root_config(&rendered).expect("reparse root action policy");
+        assert_eq!(reparsed.actions, policy);
+
+        let defaults = RepoDefaultsFile {
+            repo: RepoDefaults {
+                actions: Some(policy.clone()),
+                ..RepoDefaults::default()
+            },
+        };
+        let rendered_defaults =
+            render_repo_defaults(&defaults).expect("render defaults action policy");
+        assert!(
+            rendered_defaults.contains("[repo.actions]"),
+            "{rendered_defaults}"
+        );
+        assert!(
+            rendered_defaults.contains("[[repo.actions.fast_forward_override]]"),
+            "{rendered_defaults}"
+        );
+        let reparsed_defaults =
+            parse_repo_defaults(&rendered_defaults).expect("reparse defaults action policy");
+        assert_eq!(reparsed_defaults.repo.actions, Some(policy.clone()));
+
+        let repo = RepoFile {
+            repo: RepoSection {
+                actions: Some(policy.clone()),
+                ..RepoSection::default()
+            },
+            bindings: Vec::new(),
+        };
+        let rendered_repo = render_repo_file(&repo).expect("render repo action policy");
+        assert!(rendered_repo.contains("[repo.actions]"), "{rendered_repo}");
+        let reparsed_repo =
+            parse_repo_file("repos/widget.toml", &rendered_repo).expect("reparse repo policy");
+        assert_eq!(reparsed_repo.repo.actions, Some(policy));
+    }
+
+    #[test]
+    fn action_policy_resolves_through_defaults_extends_config_from_and_snapshot() {
+        let defaults_policy = ActionPolicySettings {
+            mode: ActionPolicyMode::Allowlist,
+            allow: vec!["acme/*".to_string()],
+            fast_forward: FastForwardPolicy::Strict,
+            fast_forward_override: Vec::new(),
+        };
+        let base_policy = ActionPolicySettings {
+            mode: ActionPolicyMode::All,
+            fast_forward: FastForwardPolicy::Advisory,
+            ..ActionPolicySettings::default()
+        };
+        let widget_policy = ActionPolicySettings {
+            mode: ActionPolicyMode::Builtins,
+            ..ActionPolicySettings::default()
+        };
+
+        let mut files = org_files();
+        files.insert(
+            DEFAULTS_FILE.to_string(),
+            "[repo]\nvisibility = \"internal\"\ndefault_branch = \"main\"\n\n[repo.actions]\nmode = \"allowlist\"\nallow = [\"acme/*\"]\nfast_forward = \"strict\"\n".to_string(),
+        );
+        files.insert(
+            repo_file_path("base").to_string(),
+            "[repo]\nstorage_key = \"repo-base\"\nvisibility = \"public\"\n\n[repo.actions]\nmode = \"all\"\nfast_forward = \"advisory\"\n".to_string(),
+        );
+        files.insert(
+            repo_file_path("widget").to_string(),
+            "[repo]\nstorage_key = \"repo-widget\"\nextends = \"base\"\n\n[repo.actions]\nmode = \"builtins\"\n".to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid action policy inheritance");
+        assert_eq!(resolved.repos["base"].actions.as_ref(), Some(&base_policy));
+        assert_eq!(
+            resolved.repos["widget"].actions.as_ref(),
+            Some(&widget_policy)
+        );
+        // A sibling repository without its own section inherits defaults.
+        files.insert(
+            repo_file_path("plain").to_string(),
+            "[repo]\nstorage_key = \"repo-plain\"\n".to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid default action policy");
+        assert_eq!(
+            resolved.repos["plain"].actions.as_ref(),
+            Some(&defaults_policy)
+        );
+
+        // config_from copies the source policy live.
+        files.insert(
+            repo_file_path("child").to_string(),
+            "[repo]\nconfig_from = \"widget\"\nstorage_key = \"repo-child\"\n".to_string(),
+        );
+        let resolved = validate_org_files(&files).expect("valid config_from action policy");
+        assert_eq!(
+            resolved.repos["child"].actions.as_ref(),
+            Some(&widget_policy)
+        );
+        let (snapshot, _) = snapshot_repo_config("repo-copy".to_string(), &resolved.repos["child"]);
+        assert_eq!(snapshot.repo.actions.as_ref(), Some(&widget_policy));
+    }
+
+    #[test]
+    fn validates_action_policy_targets_and_duplicates() {
+        assert!(validate_action_policy_target("acme").is_ok());
+        assert!(validate_action_policy_target("acme/*").is_ok());
+        assert!(validate_action_policy_target("acme/actions").is_ok());
+        assert!(validate_action_policy_target("acme/actions/deploy").is_ok());
+        assert!(validate_action_policy_target("acme/actions/*").is_ok());
+        for bad in [
+            "",
+            "*",
+            "acme//deploy",
+            "acme/actions@v4",
+            "acme actions",
+            "acme/a*b",
+            "*/deploy",
+        ] {
+            assert!(
+                validate_action_policy_target(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+        let empty_allowlist = ActionPolicySettings {
+            mode: ActionPolicyMode::Allowlist,
+            allow: Vec::new(),
+            ..ActionPolicySettings::default()
+        };
+        assert!(validate_action_policy(&empty_allowlist).is_err());
+        let duplicate = ActionPolicySettings {
+            mode: ActionPolicyMode::Allowlist,
+            allow: vec!["acme/*".to_string(), "acme/*".to_string()],
+            ..ActionPolicySettings::default()
+        };
+        assert!(validate_action_policy(&duplicate).is_err());
+        let duplicate_override = ActionPolicySettings {
+            fast_forward_override: vec![
+                FastForwardOverride {
+                    action: "actions/checkout".to_string(),
+                    policy: FastForwardPolicy::Strict,
+                },
+                FastForwardOverride {
+                    action: "actions/checkout".to_string(),
+                    policy: FastForwardPolicy::Advisory,
+                },
+            ],
+            ..ActionPolicySettings::default()
+        };
+        assert!(validate_action_policy(&duplicate_override).is_err());
     }
 }

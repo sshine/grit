@@ -1857,6 +1857,7 @@ pub(crate) async fn create_repo_for_org(
                         archived: Some(false),
                         immutable_releases: None,
                         workflows: None,
+                        actions: None,
                     },
                     bindings: Vec::new(),
                 },

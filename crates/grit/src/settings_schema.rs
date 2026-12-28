@@ -39,9 +39,21 @@ use std::marker::PhantomData;
 use std::str::FromStr;
 
 use crate::config_files::{
-    DisplaySettings, GitopsSettings, OrgSettings, RepoDefaults, RepoDefaultsFile, RepoSection,
+    ActionPolicyMode, ActionPolicySettings, DisplaySettings, FastForwardOverride,
+    FastForwardPolicy, GitopsSettings, OrgSettings, RepoDefaults, RepoDefaultsFile, RepoSection,
     RepoSidebarComponent, RootConfigFile, SiteSettings,
 };
+
+/// Suggestions offered by the allowlist/override inputs. These are the
+/// curated built-ins; operators can still type any instance namespace/action.
+pub const ACTION_POLICY_SUGGESTIONS: &[&str] = &[
+    "actions",
+    "actions/*",
+    "actions/checkout",
+    "actions/cache",
+    "actions/nix-cache",
+    "grit/*",
+];
 
 /// A typed wizard control for one configuration field type.
 pub trait WizardControl<T> {
@@ -461,6 +473,530 @@ impl WizardControl<Option<String>> for Select {
             }
             None => Ok(current.clone()),
         }
+    }
+}
+
+/// A radio group for the Grit Actions policy mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionPolicyModeControl {
+    label: String,
+    help: String,
+}
+
+impl ActionPolicyModeControl {
+    pub fn new(label: impl Into<String>, help: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            help: help.into(),
+        }
+    }
+
+    fn option_copy(mode: ActionPolicyMode) -> (&'static str, &'static str) {
+        match mode {
+            ActionPolicyMode::Builtins => (
+                "Built-ins only",
+                "Only the curated actions shipped with Grit.",
+            ),
+            ActionPolicyMode::All => (
+                "All instance actions",
+                "Also allow custom actions from repositories on this Grit instance.",
+            ),
+            ActionPolicyMode::Allowlist => (
+                "Allowlist",
+                "Only allow namespaces and actions listed below.",
+            ),
+        }
+    }
+}
+
+impl WizardControl<ActionPolicyMode> for ActionPolicyModeControl {
+    fn render(
+        &self,
+        name: &str,
+        value: &ActionPolicyMode,
+        disabled: bool,
+        _code_base_url: &str,
+    ) -> String {
+        let name_attr = escape_html(name);
+        let label = escape_html(&self.label);
+        let disabled = disabled_attr(disabled);
+        let options = ActionPolicyMode::ALL
+            .iter()
+            .map(|mode| {
+                let (title, description) = Self::option_copy(*mode);
+                let id = escape_html(&format!("{name}-{}", mode.as_str()));
+                let checked = if mode == value { " checked" } else { "" };
+                format!(
+                    r#"<label class="policy-choice" for="{id}"><input id="{id}" type="radio" name="{name_attr}" value="{value}"{checked}{disabled}><span class="policy-choice-copy"><strong>{title}</strong><small>{description}</small></span></label>"#,
+                    value = escape_html(mode.as_str()),
+                    title = escape_html(title),
+                    description = escape_html(description),
+                )
+            })
+            .collect::<String>();
+        let inner = format!(
+            r#"<div class="field-label">{label}</div><div class="policy-choices" role="radiogroup" aria-label="{label}">{options}</div>"#
+        );
+        form_field(
+            "policy-mode-field",
+            &format!(r#" data-field="{}""#, escape_html(name)),
+            &inner,
+            &self.help,
+        )
+    }
+
+    fn apply(
+        &self,
+        form: &[(String, String)],
+        name: &str,
+        current: &ActionPolicyMode,
+    ) -> Result<ActionPolicyMode, String> {
+        match last_form_value(form, name) {
+            Some(raw) => {
+                ActionPolicyMode::from_str(raw).map_err(|error| format!("`{name}`: {error}"))
+            }
+            None => Ok(*current),
+        }
+    }
+}
+
+/// A `<select>` for the fast-forward policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastForwardPolicyControl {
+    label: String,
+    help: String,
+}
+
+impl FastForwardPolicyControl {
+    pub fn new(label: impl Into<String>, help: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            help: help.into(),
+        }
+    }
+
+    fn option_label(policy: FastForwardPolicy) -> &'static str {
+        match policy {
+            FastForwardPolicy::Strict => "Strict — keep pinned versions",
+            FastForwardPolicy::Advisory => "Advisory — fast-forward allowed actions",
+        }
+    }
+}
+
+impl WizardControl<FastForwardPolicy> for FastForwardPolicyControl {
+    fn render(
+        &self,
+        name: &str,
+        value: &FastForwardPolicy,
+        disabled: bool,
+        _code_base_url: &str,
+    ) -> String {
+        let name_attr = escape_html(name);
+        let label = escape_html(&self.label);
+        let disabled = disabled_attr(disabled);
+        let options = FastForwardPolicy::ALL
+            .iter()
+            .map(|policy| {
+                let selected = if policy == value { " selected" } else { "" };
+                format!(
+                    r#"<option value="{}"{selected}>{}</option>"#,
+                    escape_html(policy.as_str()),
+                    escape_html(Self::option_label(*policy)),
+                )
+            })
+            .collect::<String>();
+        let inner = format!(
+            r#"<label class="field-label" for="{name_attr}">{label}</label><select class="form-control" id="{name_attr}" name="{name_attr}"{disabled}>{options}</select>"#
+        );
+        form_field("", "", &inner, &self.help)
+    }
+
+    fn apply(
+        &self,
+        form: &[(String, String)],
+        name: &str,
+        current: &FastForwardPolicy,
+    ) -> Result<FastForwardPolicy, String> {
+        match last_form_value(form, name) {
+            Some(raw) => FastForwardPolicy::from_str(raw.trim())
+                .map_err(|error| format!("`{name}`: {error}")),
+            None => Ok(*current),
+        }
+    }
+}
+
+/// An editable list of strings (namespaces/actions) with autocomplete-like
+/// `<datalist>` suggestions and add/remove rows enhanced by `site.js`.
+///
+/// `[data-string-list]` is the container, `[data-add-string-row]` clones the
+/// row template, and `[data-remove-string-row]` removes its row. Each row
+/// submits the repeated `{name}` input; `{name}__present` lets an empty list
+/// clear the previous value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StringList {
+    label: String,
+    help: String,
+    placeholder: String,
+    suggestions: &'static [&'static str],
+}
+
+impl StringList {
+    pub fn new(
+        label: impl Into<String>,
+        help: impl Into<String>,
+        suggestions: &'static [&'static str],
+    ) -> Self {
+        Self {
+            label: label.into(),
+            help: help.into(),
+            placeholder: "org, org/*, org/repo or org/repo/path".to_string(),
+            suggestions,
+        }
+    }
+
+    fn datalist_id(name: &str) -> String {
+        format!("{name}-suggestions")
+    }
+
+    fn datalist_html(&self, name: &str) -> String {
+        let id = escape_html(&Self::datalist_id(name));
+        let options = self
+            .suggestions
+            .iter()
+            .map(|suggestion| format!(r#"<option value="{}"></option>"#, escape_html(suggestion)))
+            .collect::<String>();
+        format!(r#"<datalist id="{id}">{options}</datalist>"#)
+    }
+
+    fn row_html(&self, name: &str, value: &str, index: &str, disabled: bool) -> String {
+        let name_attr = escape_html(name);
+        let id = escape_html(&format!("{name}-{index}"));
+        let value = escape_html(value);
+        let list_id = escape_html(&Self::datalist_id(name));
+        let placeholder = escape_html(&self.placeholder);
+        let disabled_attr = disabled_attr(disabled);
+        let action_label = escape_html(&self.label);
+        let remove_button = if disabled {
+            String::new()
+        } else {
+            format!(
+                r#"<button type="button" class="btn btn-sm string-list-remove" data-remove-string-row aria-label="Remove {action_label} entry">Remove</button>"#
+            )
+        };
+        format!(
+            r#"<li class="string-list-row" data-string-list-row><input class="form-control" id="{id}" type="text" name="{name_attr}" value="{value}" placeholder="{placeholder}" list="{list_id}" aria-label="{action_label}"{disabled_attr}>{remove_button}</li>"#
+        )
+    }
+}
+
+impl WizardControl<Vec<String>> for StringList {
+    fn render(
+        &self,
+        name: &str,
+        value: &Vec<String>,
+        disabled: bool,
+        _code_base_url: &str,
+    ) -> String {
+        let label = escape_html(&self.label);
+        let datalist = self.datalist_html(name);
+        if disabled {
+            let rows = value
+                .iter()
+                .map(|entry| {
+                    format!(
+                        r#"<li class="string-list-row string-list-readonly"><input class="form-control" type="text" value="{}" list="{}" aria-label="{}" disabled></li>"#,
+                        escape_html(entry),
+                        escape_html(&Self::datalist_id(name)),
+                        escape_html(&self.label),
+                    )
+                })
+                .collect::<String>();
+            let empty = if value.is_empty() {
+                r#"<li class="field-hint">No entries.</li>"#.to_string()
+            } else {
+                String::new()
+            };
+            let inner = format!(
+                r#"<div class="field-label">{label}</div>{datalist}<ul class="string-list string-list-readonly" data-string-list>{rows}{empty}</ul>"#
+            );
+            return form_field(
+                "string-list-field",
+                &format!(r#" data-field="{}""#, escape_html(name)),
+                &inner,
+                &self.help,
+            );
+        }
+        let rows = if value.is_empty() {
+            self.row_html(name, "", "0", false)
+        } else {
+            value
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| self.row_html(name, entry, &index.to_string(), false))
+                .collect::<String>()
+        };
+        let template = self.row_html(name, "", "__INDEX__", false);
+        let name_attr = escape_html(name);
+        let inner = format!(
+            r#"<div class="field-label">{label}</div>{datalist}<ul class="string-list" data-string-list>{rows}</ul><template data-string-list-template>{template}</template><input type="hidden" name="{name_attr}__present" value="1"><div class="string-list-actions"><button type="button" class="btn btn-sm" data-add-string-row>Add entry</button></div>"#
+        );
+        form_field(
+            "string-list-field",
+            &format!(r#" data-field="{}""#, escape_html(name)),
+            &inner,
+            &self.help,
+        )
+    }
+
+    fn apply(
+        &self,
+        form: &[(String, String)],
+        name: &str,
+        current: &Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        let present_key = format!("{name}__present");
+        let present = form
+            .iter()
+            .any(|(key, _)| key == &present_key || key == name);
+        if !present {
+            return Ok(current.clone());
+        }
+        let values = form
+            .iter()
+            .filter(|(key, _)| key == name)
+            .filter_map(|(_, value)| {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+            .collect();
+        Ok(values)
+    }
+}
+
+/// An editable list of per-action fast-forward overrides.
+///
+/// Rows submit `{name}__action` and `{name}__policy`; `{name}__present`
+/// distinguishes an explicitly empty list from a field absent from the form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastForwardOverrideList {
+    label: String,
+    help: String,
+    suggestions: &'static [&'static str],
+}
+
+impl FastForwardOverrideList {
+    pub fn new(
+        label: impl Into<String>,
+        help: impl Into<String>,
+        suggestions: &'static [&'static str],
+    ) -> Self {
+        Self {
+            label: label.into(),
+            help: help.into(),
+            suggestions,
+        }
+    }
+
+    fn datalist_html(&self, name: &str) -> String {
+        let id = escape_html(&format!("{name}-suggestions"));
+        let options = self
+            .suggestions
+            .iter()
+            .map(|suggestion| format!(r#"<option value="{}"></option>"#, escape_html(suggestion)))
+            .collect::<String>();
+        format!(r#"<datalist id="{id}">{options}</datalist>"#)
+    }
+
+    fn select_html(name: &str, value: FastForwardPolicy, disabled: bool) -> String {
+        let name_attr = escape_html(&format!("{name}__policy"));
+        let disabled = disabled_attr(disabled);
+        let options = FastForwardPolicy::ALL
+            .iter()
+            .map(|policy| {
+                let selected = if policy == &value { " selected" } else { "" };
+                let label = match policy {
+                    FastForwardPolicy::Strict => "Strict",
+                    FastForwardPolicy::Advisory => "Advisory",
+                };
+                format!(
+                    r#"<option value="{}"{selected}>{}</option>"#,
+                    escape_html(policy.as_str()),
+                    label
+                )
+            })
+            .collect::<String>();
+        format!(
+            r#"<select class="form-control" name="{name_attr}" aria-label="Fast-forward policy"{disabled}>{options}</select>"#
+        )
+    }
+
+    fn row_html(
+        &self,
+        name: &str,
+        action: &str,
+        policy: FastForwardPolicy,
+        disabled: bool,
+    ) -> String {
+        let action_name = escape_html(&format!("{name}__action"));
+        let list_id = escape_html(&format!("{name}-suggestions"));
+        let disabled_attr = disabled_attr(disabled);
+        let remove = if disabled {
+            String::new()
+        } else {
+            r#"<button type="button" class="btn btn-sm fast-forward-remove" data-remove-fast-forward-row>Remove</button>"#.to_string()
+        };
+        format!(
+            r#"<li class="fast-forward-row" data-fast-forward-row><input class="form-control" type="text" name="{action_name}" value="{}" list="{list_id}" placeholder="actions/checkout or org/*" aria-label="Action or namespace"{disabled_attr}>{} {remove}</li>"#,
+            escape_html(action),
+            Self::select_html(name, policy, disabled),
+        )
+    }
+}
+
+impl WizardControl<Vec<FastForwardOverride>> for FastForwardOverrideList {
+    fn render(
+        &self,
+        name: &str,
+        value: &Vec<FastForwardOverride>,
+        disabled: bool,
+        _code_base_url: &str,
+    ) -> String {
+        let label = escape_html(&self.label);
+        let datalist = self.datalist_html(name);
+        if disabled {
+            let rows = if value.is_empty() {
+                r#"<li class="field-hint">No per-action overrides.</li>"#.to_string()
+            } else {
+                value
+                    .iter()
+                    .map(|entry| self.row_html(name, &entry.action, entry.policy, true))
+                    .collect::<String>()
+            };
+            let inner = format!(
+                r#"<div class="field-label">{label}</div>{datalist}<ul class="fast-forward-list fast-forward-readonly" data-fast-forward-list>{rows}</ul>"#
+            );
+            return form_field(
+                "fast-forward-field",
+                &format!(r#" data-field="{}""#, escape_html(name)),
+                &inner,
+                &self.help,
+            );
+        }
+        let rows = value
+            .iter()
+            .map(|entry| self.row_html(name, &entry.action, entry.policy, false))
+            .collect::<String>();
+        let template = self.row_html(name, "", FastForwardPolicy::Strict, false);
+        let name_attr = escape_html(name);
+        let inner = format!(
+            r#"<div class="field-label">{label}</div>{datalist}<ul class="fast-forward-list" data-fast-forward-list>{rows}</ul><template data-fast-forward-template>{template}</template><input type="hidden" name="{name_attr}__present" value="1"><div class="string-list-actions"><button type="button" class="btn btn-sm" data-add-fast-forward-row>Add override</button></div>"#
+        );
+        form_field(
+            "fast-forward-field",
+            &format!(r#" data-field="{}""#, escape_html(name)),
+            &inner,
+            &self.help,
+        )
+    }
+
+    fn apply(
+        &self,
+        form: &[(String, String)],
+        name: &str,
+        current: &Vec<FastForwardOverride>,
+    ) -> Result<Vec<FastForwardOverride>, String> {
+        let present_key = format!("{name}__present");
+        let action_key = format!("{name}__action");
+        let policy_key = format!("{name}__policy");
+        let present = form
+            .iter()
+            .any(|(key, _)| key == &present_key || key == &action_key || key == &policy_key);
+        if !present {
+            return Ok(current.clone());
+        }
+        let actions = form
+            .iter()
+            .filter(|(key, _)| key == &action_key)
+            .map(|(_, value)| value.trim().to_string())
+            .collect::<Vec<_>>();
+        let policies = form
+            .iter()
+            .filter(|(key, _)| key == &policy_key)
+            .map(|(_, value)| value.trim().to_string())
+            .collect::<Vec<_>>();
+        let mut result = Vec::new();
+        for (index, action) in actions.iter().enumerate() {
+            if action.is_empty() {
+                continue;
+            }
+            let raw_policy = policies.get(index).map(String::as_str).unwrap_or("strict");
+            let policy = FastForwardPolicy::from_str(raw_policy)
+                .map_err(|error| format!("`{name}`: {error}"))?;
+            result.push(FastForwardOverride {
+                action: action.clone(),
+                policy,
+            });
+        }
+        Ok(result)
+    }
+}
+
+/// A nested settings section whose `Option<M>` value is created when any
+/// child field is submitted, and preserved as `None` otherwise.
+pub struct OptionalSection<M> {
+    heading: String,
+    _marker: PhantomData<fn() -> M>,
+}
+
+impl<M> OptionalSection<M> {
+    pub fn new(heading: impl Into<String>) -> Self {
+        Self {
+            heading: heading.into(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<M> WizardControl<Option<M>> for OptionalSection<M>
+where
+    M: WizardProjection + Clone + Default,
+{
+    fn render(&self, name: &str, value: &Option<M>, disabled: bool, code_base_url: &str) -> String {
+        let value = value.clone().unwrap_or_default();
+        let fields = value.render_fields(name, disabled, code_base_url);
+        if self.heading.is_empty() {
+            fields
+        } else {
+            format!(
+                r#"<section class="creation-card settings-card" data-optional-section="{}"><h2>{}</h2>{}</section>"#,
+                escape_html(name),
+                escape_html(&self.heading),
+                fields,
+            )
+        }
+    }
+
+    fn apply(
+        &self,
+        form: &[(String, String)],
+        name: &str,
+        current: &Option<M>,
+    ) -> Result<Option<M>, String> {
+        let dotted = format!("{name}.");
+        let double = format!("{name}__");
+        let present = form
+            .iter()
+            .any(|(key, _)| key == name || key.starts_with(&dotted) || key.starts_with(&double));
+        if !present {
+            return Ok(current.clone());
+        }
+        let mut updated = current.clone().unwrap_or_default();
+        updated.apply_fields(form, name)?;
+        Ok(Some(updated))
     }
 }
 
@@ -951,6 +1487,29 @@ impl_wizard_projection! {
 }
 
 impl_wizard_projection! {
+    ActionPolicySettings, "config.toml", {
+        mode => ActionPolicyModeControl::new(
+            "Policy mode",
+            "Choose which Grit action references workflows may use. The default is built-ins only.",
+        ),
+        allow => StringList::new(
+            "Allowed namespaces and actions",
+            "Used when policy mode is Allowlist. Enter a namespace such as `acme` or `acme/*`, a repository such as `acme/actions`, or an action such as `acme/actions/deploy`. Do not include `@version`.",
+            ACTION_POLICY_SUGGESTIONS,
+        ),
+        fast_forward => FastForwardPolicyControl::new(
+            "Fast-forward policy",
+            "Strict keeps the exact pinned version and hash. Advisory lets allowed actions resolve the latest compatible version and records the new hash.",
+        ),
+        fast_forward_override => FastForwardOverrideList::new(
+            "Per-action fast-forward overrides",
+            "Override the fast-forward policy for a specific action or namespace, for example keep a deploy action Strict while actions/* are Advisory.",
+            ACTION_POLICY_SUGGESTIONS,
+        ),
+    }
+}
+
+impl_wizard_projection! {
     RootConfigFile, "config.toml", {
         schema_version => CodeOnly::new(
             "Schema version",
@@ -967,6 +1526,7 @@ impl_wizard_projection! {
             "config.toml",
             "ci",
         ),
+        actions => Section::<ActionPolicySettings>::new("Grit Actions"),
         runner => CodeOnly::new(
             "Runner definitions",
             "Runner definitions for workflows, stored as [[runner]] entries in config.toml.",
@@ -1012,6 +1572,7 @@ impl_wizard_projection! {
             "defaults.toml",
             "repo.workflows",
         ),
+        actions => OptionalSection::<ActionPolicySettings>::new("Grit Actions policy"),
     }
 }
 
@@ -1070,6 +1631,7 @@ impl_wizard_projection! {
             "repos/<name>.toml",
             "repo.workflows",
         ),
+        actions => OptionalSection::<ActionPolicySettings>::new("Grit Actions policy"),
     }
 }
 
@@ -1108,6 +1670,10 @@ mod tests {
             ]
         );
         assert_eq!(
+            ActionPolicySettings::TOML_FIELDS,
+            ["mode", "allow", "fast_forward", "fast_forward_override"]
+        );
+        assert_eq!(
             RootConfigFile::TOML_FIELDS,
             [
                 "schema_version",
@@ -1115,6 +1681,7 @@ mod tests {
                 "display",
                 "site",
                 "ci",
+                "actions",
                 "runner"
             ]
         );
@@ -1127,7 +1694,8 @@ mod tests {
                 "default_branch",
                 "archived",
                 "immutable_releases",
-                "workflows"
+                "workflows",
+                "actions"
             ]
         );
         assert_eq!(RepoDefaultsFile::TOML_FIELDS, ["repo"]);
@@ -1142,7 +1710,8 @@ mod tests {
                 "default_branch",
                 "archived",
                 "immutable_releases",
-                "workflows"
+                "workflows",
+                "actions"
             ]
         );
     }
@@ -1647,6 +2216,7 @@ mod tests {
             archived: Some(false),
             immutable_releases: None,
             workflows: None,
+            actions: None,
         };
         let html = repo.render_fields("", false, "/code");
         assert!(html.contains("wizard-code-only"));
@@ -1696,5 +2266,163 @@ mod tests {
         let unchanged = org.clone();
         org.apply_fields(&pairs(&[("other", "x")]), "org").unwrap();
         assert_eq!(org, unchanged);
+    }
+
+    #[test]
+    fn action_policy_projection_renders_and_applies_all_controls() {
+        let mut policy = ActionPolicySettings {
+            mode: ActionPolicyMode::Allowlist,
+            allow: vec!["acme/*".to_string(), "actions/checkout".to_string()],
+            fast_forward: FastForwardPolicy::Advisory,
+            fast_forward_override: vec![FastForwardOverride {
+                action: "acme/actions/deploy".to_string(),
+                policy: FastForwardPolicy::Strict,
+            }],
+        };
+        let html = policy.render_fields("actions", false, "/code");
+        for mode in ["builtins", "all", "allowlist"] {
+            assert!(
+                html.contains(&format!(r#"name="actions.mode" value="{mode}""#)),
+                "{html}"
+            );
+        }
+        assert!(html.contains(r#"name="actions.mode" value="allowlist" checked"#));
+        assert!(html.contains("Built-ins only"));
+        assert!(html.contains("All instance actions"));
+        assert!(html.contains("Allowlist"));
+        assert!(html.contains(r#"name="actions.allow""#));
+        assert!(html.contains("acme/*"));
+        assert!(html.contains("actions/checkout"));
+        assert!(html.contains(r#"list="actions.allow-suggestions""#));
+        assert!(html.contains(r#"<datalist id="actions.allow-suggestions">"#));
+        assert!(html.contains(r#"<option value="actions/checkout"></option>"#));
+        assert!(html.contains("data-add-string-row"));
+        assert!(html.contains("data-remove-string-row"));
+        assert!(html.contains(r#"name="actions.allow__present" value="1""#));
+        assert!(html.contains(r#"name="actions.fast_forward""#));
+        assert!(html.contains(r#"<option value="advisory" selected>"#));
+        assert!(html.contains(r#"name="actions.fast_forward_override__action""#));
+        assert!(html.contains("acme/actions/deploy"));
+        assert!(html.contains(r#"name="actions.fast_forward_override__policy""#));
+        assert!(html.contains("data-add-fast-forward-row"));
+        assert!(html.contains("data-remove-fast-forward-row"));
+
+        let form = pairs(&[
+            ("actions.mode", "allowlist"),
+            ("actions.allow__present", "1"),
+            ("actions.allow", "acme/*"),
+            ("actions.allow", " "),
+            ("actions.allow", "actions/checkout"),
+            ("actions.fast_forward", "advisory"),
+            ("actions.fast_forward_override__present", "1"),
+            (
+                "actions.fast_forward_override__action",
+                "acme/actions/deploy",
+            ),
+            ("actions.fast_forward_override__policy", "strict"),
+        ]);
+        policy.apply_fields(&form, "actions").unwrap();
+        assert_eq!(policy.mode, ActionPolicyMode::Allowlist);
+        assert_eq!(policy.allow, vec!["acme/*", "actions/checkout"]);
+        assert_eq!(policy.fast_forward, FastForwardPolicy::Advisory);
+        assert_eq!(
+            policy.fast_forward_override,
+            vec![FastForwardOverride {
+                action: "acme/actions/deploy".to_string(),
+                policy: FastForwardPolicy::Strict,
+            }]
+        );
+
+        // Present marker with no rows clears the allowlist and overrides.
+        policy
+            .apply_fields(
+                &pairs(&[
+                    ("actions.allow__present", "1"),
+                    ("actions.fast_forward_override__present", "1"),
+                ]),
+                "actions",
+            )
+            .unwrap();
+        assert!(policy.allow.is_empty());
+        assert!(policy.fast_forward_override.is_empty());
+
+        // Absent fields preserve current values.
+        policy
+            .apply_fields(&pairs(&[("other", "x")]), "actions")
+            .unwrap();
+        assert_eq!(policy.mode, ActionPolicyMode::Allowlist);
+
+        let error = policy
+            .apply_fields(&pairs(&[("actions.mode", "nonsense")]), "actions")
+            .unwrap_err();
+        assert!(error.contains("nonsense"), "{error}");
+        assert!(error.contains("builtins"), "{error}");
+        let error = policy
+            .apply_fields(
+                &pairs(&[
+                    ("actions.fast_forward_override__present", "1"),
+                    ("actions.fast_forward_override__action", "actions/checkout"),
+                    ("actions.fast_forward_override__policy", "sometimes"),
+                ]),
+                "actions",
+            )
+            .unwrap_err();
+        assert!(error.contains("sometimes"), "{error}");
+    }
+
+    #[test]
+    fn action_policy_readonly_and_optional_sections_preserve_inheritance() {
+        let policy = ActionPolicySettings {
+            mode: ActionPolicyMode::Allowlist,
+            allow: vec!["acme/*".to_string()],
+            fast_forward: FastForwardPolicy::Advisory,
+            fast_forward_override: vec![FastForwardOverride {
+                action: "actions/checkout".to_string(),
+                policy: FastForwardPolicy::Strict,
+            }],
+        };
+        let readonly = policy.render_fields("actions", true, "/code");
+        assert!(readonly.contains("disabled"));
+        assert!(!readonly.contains("data-add-string-row"));
+        assert!(!readonly.contains("data-remove-string-row"));
+        assert!(!readonly.contains("data-add-fast-forward-row"));
+        assert!(!readonly.contains("data-remove-fast-forward-row"));
+        assert!(readonly.contains("acme/*"));
+        assert!(readonly.contains("actions/checkout"));
+        assert!(readonly.contains(r#"value="allowlist" checked disabled"#));
+
+        // Root projection includes the Grit Actions section and controls.
+        let root_html = RootConfigFile::default().render_fields("", false, "/code");
+        assert!(root_html.contains("<h2>Grit Actions</h2>"));
+        assert!(root_html.contains(r#"name="actions.mode""#));
+        assert!(root_html.contains(r#"name="actions.allow""#));
+        assert!(root_html.contains("data-add-string-row"));
+
+        // OptionalSection preserves None when no child fields are submitted.
+        let section = OptionalSection::<ActionPolicySettings>::new("Grit Actions");
+        assert_eq!(
+            section
+                .apply(&pairs(&[("other", "x")]), "repo.actions", &None)
+                .unwrap(),
+            None
+        );
+        let html = section.render("repo.actions", &None, false, "/code");
+        assert!(html.contains("<h2>Grit Actions</h2>"));
+        assert!(html.contains(r#"name="repo.actions.mode""#));
+        let applied = section
+            .apply(
+                &pairs(&[
+                    ("repo.actions.mode", "all"),
+                    ("repo.actions.allow__present", "1"),
+                    ("repo.actions.fast_forward", "advisory"),
+                    ("repo.actions.fast_forward_override__present", "1"),
+                ]),
+                "repo.actions",
+                &None,
+            )
+            .unwrap()
+            .expect("overrides created");
+        assert_eq!(applied.mode, ActionPolicyMode::All);
+        assert_eq!(applied.fast_forward, FastForwardPolicy::Advisory);
     }
 }
