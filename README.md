@@ -472,7 +472,7 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 - `just release` builds the `x86_64-linux` and `aarch64-linux` CLI archives, the packaged Helm chart and the container image archive, tags the commit as `v<version>`, pushes the tag, and creates the release on `grit.shine.town` with those assets. It fails early if a release for that version already exists.
 - `just helm-lint` / `helm lint charts/grit` checks the chart.
 - The configuration editor frontend lives in the standalone `crates/grit-ui/` Cargo workspace; its committed `dist/` bundle is copied to `crates/grit/assets/` and embedded by the server. Rebuild instructions are in `crates/grit-ui/README.md`.
-- `nix build .#grit-image` builds the OCI image archive with `pkgs.dockerTools`, suitable for loading into rootless Podman and pushing to a registry.
+- `nix build .#grit-image` builds the x86_64 OCI image archive with `pkgs.dockerTools`, suitable for loading into rootless Podman and pushing to a registry. `nix build .#grit-image-aarch64-linux` builds the cross-compiled aarch64 image archive.
 - Registry publishing uses the zot registry at `cr.shine.town`. Sign in at `https://cr.shine.town` with ZITADEL, create an API key, and store it in the system keyring with `just zot-seed` (`secretspec set ZOT_API_KEY --provider keyring`). `just zot-auth` logs skopeo in using that key, and `just push [tag]` builds the image and pushes `:latest`, the optional version tag, and the short git sha to `cr.shine.town/sshine/grit`. The Kubernetes deployment tracks `:latest` with Keel force + match-tag, so no semantic version tag is required.
 - `just flake-check` / `nix flake check` evaluates the flake.
 

@@ -83,16 +83,22 @@ chart_src="$dist/grit-${version}.tgz"
 [ -f "$chart_src" ] || die "helm package did not create grit-${version}.tgz"
 mv "$chart_src" "$dist/grit-${version}-chart.tgz"
 
-echo "==> building container image archive"
-image_out="$(nix_build .#packages.x86_64-linux.grit-image)"
-[ -f "$image_out" ] || die "image build did not produce a tar.gz file at $image_out"
-cp "$image_out" "$dist/grit-${version}-image.tar.gz"
+echo "==> building container image archive for x86_64-linux"
+x86_image_out="$(nix_build .#packages.x86_64-linux.grit-image)"
+[ -f "$x86_image_out" ] || die "image build did not produce a tar.gz file at $x86_image_out"
+cp "$x86_image_out" "$dist/grit-${version}-x86_64-linux-image.tar.gz"
+
+echo "==> building container image archive for aarch64-linux (cross)"
+arm_image_out="$(nix_build .#packages.x86_64-linux.grit-image-aarch64-linux)"
+[ -f "$arm_image_out" ] || die "image build did not produce a tar.gz file at $arm_image_out"
+cp "$arm_image_out" "$dist/grit-${version}-aarch64-linux-image.tar.gz"
 
 artifacts=(
   "$dist/grit-${version}-x86_64-linux.tar.gz"
   "$dist/grit-${version}-aarch64-linux.tar.gz"
   "$dist/grit-${version}-chart.tgz"
-  "$dist/grit-${version}-image.tar.gz"
+  "$dist/grit-${version}-x86_64-linux-image.tar.gz"
+  "$dist/grit-${version}-aarch64-linux-image.tar.gz"
 )
 for artifact in "${artifacts[@]}"; do
   [ -s "$artifact" ] || die "missing release artifact $artifact"

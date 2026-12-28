@@ -122,24 +122,30 @@
             EOF
                     chmod +x $out/bin/grit-runner
           '';
-      grit-image = pkgs.dockerTools.buildLayeredImage {
-        name = "grit";
-        tag = "0.1.44";
-        contents = [
-          grit
-          pkgs.cacert
-        ];
-        config = {
-          Entrypoint = [ "${grit}/bin/grit" ];
-          Cmd = [ "serve" ];
-          ExposedPorts = {
-            "8081/tcp" = { };
-          };
-          Env = [
-            "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+      imageFor =
+        buildPkgs:
+        let
+          imageGrit = gritFor buildPkgs;
+        in
+        buildPkgs.dockerTools.buildLayeredImage {
+          name = "grit";
+          tag = "0.1.44";
+          contents = [
+            imageGrit
+            buildPkgs.cacert
           ];
+          config = {
+            Entrypoint = [ "${imageGrit}/bin/grit" ];
+            Cmd = [ "serve" ];
+            ExposedPorts = {
+              "8081/tcp" = { };
+            };
+            Env = [
+              "SSL_CERT_FILE=${buildPkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            ];
+          };
         };
-      };
+      grit-image = imageFor pkgs;
       whittle-image = pkgs.dockerTools.buildLayeredImage {
         name = "whittle";
         tag = "0.1.44";
@@ -211,6 +217,7 @@
         # Cross-compiled CLI artifact for releases without running a full
         # aarch64 build under qemu emulation on the x86_64 release host.
         grit-aarch64-linux = gritFor pkgs.pkgsCross.aarch64-multiplatform;
+        grit-image-aarch64-linux = imageFor pkgs.pkgsCross.aarch64-multiplatform;
         whittle-aarch64-linux = whittleFor pkgs.pkgsCross.aarch64-multiplatform;
         grit-runner-aarch64-linux = gritRunnerFor pkgs.pkgsCross.aarch64-multiplatform;
       };
