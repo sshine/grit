@@ -964,6 +964,7 @@ pub async fn repo_page(
         Err(_) => Vec::new(),
     };
     let row_commits = entry_commits(&state, &repo, &target, &entries, commits.first()).await;
+    let recent_commits_label = commit_count_label(commits.len());
     let docs = docs_section(&state, &org, &repo, &target, &entries).await;
     let ci_status = target.policy_ref().and_then(|ref_name| {
         latest_ci_status(&state.store, repo.id, ref_name)
@@ -1006,6 +1007,7 @@ pub async fn repo_page(
             &visible_refs,
             "code",
             "",
+            Some(&recent_commits_label),
         ),
         main,
         sidebar
@@ -1249,7 +1251,8 @@ pub async fn commits_page(
             &target,
             &visible_refs,
             "commits",
-            ""
+            "",
+            None,
         ),
         main,
         sidebar
@@ -1429,7 +1432,8 @@ async fn refs_overview_page(
             &target,
             &visible_refs,
             kind,
-            ""
+            "",
+            None,
         ),
         main,
         sidebar
@@ -1576,7 +1580,8 @@ async fn releases_page_response(
             &target,
             &visible_refs,
             "releases",
-            ""
+            "",
+            None,
         ),
         main,
         sidebar
@@ -2076,7 +2081,8 @@ pub async fn commit_page(
             &target,
             &visible_refs,
             "commits",
-            ""
+            "",
+            None,
         ),
         main,
         sidebar
@@ -2246,6 +2252,7 @@ pub async fn repo_settings_code_page(
         &visible_refs,
         "settings",
         "",
+        None,
     );
     let sidebar = repo_settings_sidebar_html(&org, &display_repo, "code");
     let main = format!(
@@ -3299,6 +3306,7 @@ async fn render_config_settings_page(
         &visible_refs,
         "settings",
         "",
+        None,
     );
     let is_root = org.name == config_files::ROOT_ORG;
     let heading = if is_root {
@@ -3807,6 +3815,7 @@ async fn render_repo_settings_page(
         &visible_refs,
         "settings",
         "",
+        None,
     );
     let sidebar = repo_settings_sidebar_html(org, repo, "settings");
     let error_html = error
@@ -4787,6 +4796,7 @@ async fn render_rules_page(
         &visible_refs,
         "rules",
         "",
+        None,
     );
     let inherited_from = doc.config_from.as_deref();
     let can_manage = doc.can_manage && inherited_from.is_none();
@@ -5885,6 +5895,14 @@ fn ref_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, path: &str) -> S
     )
 }
 
+fn commit_count_label(count: usize) -> String {
+    if count >= 10 {
+        "Recent commits".to_string()
+    } else {
+        format!("{} {}", count, ref_count_name("Commit", "Commits", count))
+    }
+}
+
 fn ref_count_name(single: &str, plural: &str, count: usize) -> String {
     if count == 1 {
         single.to_string()
@@ -5940,6 +5958,7 @@ fn repo_header_html(
     visible_refs: &[RefView],
     active: &str,
     path: &str,
+    recent_commits: Option<&str>,
 ) -> String {
     let root_url = repo_path_url(org, repo, target, None);
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
@@ -6008,9 +6027,7 @@ fn repo_header_html(
          <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Actions <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
+         <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>",
         code_active,
         escape(&root_url),
         icon("code"),
@@ -6024,17 +6041,7 @@ fn repo_header_html(
         releases_active,
         escape(&releases_url),
         icon("tag"),
-        release_count,
-        branches_active,
-        escape(&branches_url),
-        icon("branch"),
-        branch_label,
-        branch_count,
-        tags_active,
-        escape(&tags_url),
-        icon("tag"),
-        tag_label,
-        tag_count
+        release_count
     );
     let settings_url = format!(
         "/r/{}/{}/settings",
@@ -6047,25 +6054,52 @@ fn repo_header_html(
         icon("settings")
     ));
     tabs.push_str("</nav>");
+    let subnav = format!(
+        "<nav class=\"repo-tabs\" aria-label=\"Branches and tags\">\
+         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a></nav>",
+        branches_active,
+        escape(&branches_url),
+        icon("branch"),
+        branch_label,
+        branch_count,
+        tags_active,
+        escape(&tags_url),
+        icon("tag"),
+        tag_label,
+        tag_count
+    );
+    let recent_commits_html = recent_commits
+        .map(|label| {
+            format!(
+                "<span class=\"commit-count\"><a href=\"{}\">{}</a></span>",
+                escape(&commits_url),
+                escape(label)
+            )
+        })
+        .unwrap_or_default();
     format!(
         "<header class=\"repo-header\">\
          <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div></div>\
-         <div class=\"repo-tabs-row\">{}<div class=\"repo-header-controls\">\
+         <div class=\"repo-tabs-row\">{}</div>\
+         <div class=\"repo-tabs-row repo-subnav-row\">{}<div class=\"repo-header-controls\">\
          <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
          <div class=\"dropdown-menu right\"><h3>Switch ref</h3>{}</div></details>\
          <div class=\"clone-inline\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\">\
          <button type=\"button\" class=\"btn btn-primary copy-button\" data-copy=\"#clone-url\">{} Copy</button></div>\
-         </div></div></header>",
+         {}</div></div></header>",
         icon("repo"),
         escape(&root_url),
         escape(&repo.name),
         badges,
         tabs,
+        subnav,
         icon("branch"),
         escape(&ref_label(target.spec())),
         ref_links,
         escape(&clone_url),
-        icon("copy")
+        icon("copy"),
+        recent_commits_html
     )
 }
 
@@ -6114,16 +6148,6 @@ fn file_box_html(
     let header_time = header_commit
         .map(|commit| relative_time_html(commit.author.timestamp))
         .unwrap_or_else(|| "recently".to_string());
-    let commit_count = if commits.len() >= 10 {
-        "Recent commits".to_string()
-    } else {
-        format!(
-            "{} {}",
-            commits.len(),
-            ref_count_name("Commit", "Commits", commits.len())
-        )
-    };
-    let commits_url = commits_page_url(org, repo, target.spec(), 1);
     let ci_status_html = match ci_status {
         Some((run_id, status)) => format!(
             "<a class=\"commit-ci\" href=\"/r/{}/{}/actions/runs/{}\" title=\"Latest CI run: {}\">{}</a>",
@@ -6139,16 +6163,14 @@ fn file_box_html(
         "<div class=\"file-box directory-box\"><div class=\"file-list-header\">\
          {}<span class=\"commit-author\">{}</span>{}\
          <span class=\"commit-summary\">{}</span>\
-         <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span><span>{}</span><span class=\"commit-count\"><a href=\"{}\">{}</a></span></span>\
+         <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span></span><span class=\"commit-time\">{}</span>\
          </div>",
         avatar_name_html(&header_author, "gh-avatar-sm"),
         escape(&header_author),
         ci_status_html,
         header_summary_html,
         header_sha_html,
-        header_time,
-        escape(&commits_url),
-        escape(&commit_count)
+        header_time
     );
     let prefix = if path.is_empty() {
         String::new()
@@ -6566,6 +6588,7 @@ async fn render_path(
                 .await
                 .unwrap_or_default();
             let commits = fetch_commits(state, repo, target, 10, Some(path)).await;
+            let recent_commits_label = commit_count_label(commits.len());
             let entries = resolve_collapsed_entries(state, repo, target, tree.entries).await;
             let row_commits = entry_commits(state, repo, target, &entries, commits.first()).await;
             let mut main = breadcrumb_html(org, repo, target, path, true);
@@ -6593,7 +6616,8 @@ async fn render_path(
                     target,
                     &visible_refs,
                     "code",
-                    path
+                    path,
+                    Some(&recent_commits_label),
                 ),
                 main,
                 sidebar
@@ -6772,7 +6796,8 @@ async fn render_blob(
                     target,
                     &visible_refs,
                     "code",
-                    path
+                    path,
+                    None
                 ),
                 breadcrumb_html(org, repo, target, path, false),
                 icon("file"),
@@ -7330,6 +7355,7 @@ pub async fn actions_page(
             &visible_refs,
             "actions",
             "",
+            None,
         ),
         main
     );
@@ -7518,6 +7544,7 @@ pub async fn workflow_run_page(
         &visible_refs,
         "actions",
         "",
+        None,
     );
     let body = format!(
         "{header}<div class=\"ci-run-page\">{page_head}{refresh_html}<div class=\"ci-run-layout\">{sidebar}{main}</div></div>{CI_LOG_FILTER_SCRIPT}{action_script}"

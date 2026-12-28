@@ -997,7 +997,6 @@ button.copy-button:hover {
 .clone-inline {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
 }
 
 .clone-inline input {
@@ -1005,17 +1004,25 @@ button.copy-button:hover {
   height: var(--control-height);
   padding: 0 var(--control-padding-x-sm);
   border: 1px solid var(--border);
-  border-radius: var(--control-radius);
+  border-radius: var(--control-radius) 0 0 var(--control-radius);
   background: var(--bg-muted);
   color: var(--fg);
   font-family: var(--font-mono);
   font-size: var(--control-font-size-sm);
 }
 
-.repo-header-controls .copy-button {
+.repo-header-controls .clone-inline .copy-button {
   height: var(--control-height);
   padding: 0 var(--control-padding-x-sm);
+  margin-left: -1px;
+  border-radius: 0 var(--control-radius) var(--control-radius) 0;
   font-size: var(--control-font-size);
+}
+
+.repo-header-controls .commit-count {
+  color: var(--fg-muted);
+  font-size: 13px;
+  white-space: nowrap;
 }
 
 .repo-title {
@@ -1054,6 +1061,10 @@ button.copy-button:hover {
   align-items: center;
   gap: 8px 16px;
   border-bottom: 1px solid var(--border);
+  margin-bottom: 0;
+}
+
+.repo-subnav-row {
   margin-bottom: 16px;
 }
 
@@ -1456,6 +1467,14 @@ button.copy-button:hover {
   display: inline-flex;
   align-items: center;
   gap: 10px;
+  white-space: nowrap;
+}
+
+.file-list-header .commit-time {
+  margin-left: auto;
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-align: right;
   white-space: nowrap;
 }
 
@@ -2882,7 +2901,7 @@ textarea.form-control {
     flex: 1 1 100%;
   }
 
-  .directory-box .file-list-header .commit-count {
+  .directory-box .file-list-header .commit-time {
     margin-left: auto;
   }
 
