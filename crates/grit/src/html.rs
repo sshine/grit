@@ -9,6 +9,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use crate::ci::store::{
+    JobRecord, LogLine, RunDetail, RunFilters, RunRecord, StepRecord, get_run_detail_with_logs,
+    list_runs,
+};
 use crate::config_files::{
     self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE,
     RepoSidebarComponent, RootConfigFile, SiteSettings,
@@ -1018,6 +1022,21 @@ pub struct CommitsPageQuery {
     #[serde(rename = "ref")]
     rev: Option<String>,
     page: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ActionsQuery {
+    pub status: Option<String>,
+    pub event: Option<String>,
+    pub branch: Option<String>,
+    pub workflow: Option<String>,
+    pub actor: Option<String>,
+    pub q: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct RunPageQuery {
+    pub job: Option<i64>,
 }
 
 pub async fn commits_page(
@@ -5914,6 +5933,7 @@ fn repo_header_html(
     }
     let code_active = if active == "code" { " active" } else { "" };
     let commits_active = if active == "commits" { " active" } else { "" };
+    let actions_active = if active == "actions" { " active" } else { "" };
     let releases_active = if active == "releases" { " active" } else { "" };
     let branches_active = if active == "branches" { " active" } else { "" };
     let tags_active = if active == "tags" { " active" } else { "" };
@@ -5937,10 +5957,12 @@ fn repo_header_html(
             escape(&reference.name)
         ));
     }
+    let actions_url = actions_page_url(org, repo);
     let mut tabs = format!(
         "<nav class=\"repo-tabs\" aria-label=\"Repository\">\
          <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} Actions</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
@@ -5950,6 +5972,9 @@ fn repo_header_html(
         commits_active,
         escape(&commits_url),
         icon("code"),
+        actions_active,
+        escape(&actions_url),
+        icon("actions"),
         releases_active,
         escape(&releases_url),
         icon("tag"),
@@ -6974,6 +6999,9 @@ fn icon(name: &str) -> &'static str {
         "settings" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 512 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M495.9 166.6c3.2 8.7 .5 18.4-6.4 24.6l-43.3 39.4c1.1 8.3 1.7 16.8 1.7 25.4s-.6 17.1-1.7 25.4l43.3 39.4c6.9 6.2 9.6 15.9 6.4 24.6c-4.4 11.9-9.7 23.3-15.8 34.3l-4.7 8.1c-6.6 11-14 21.4-22.1 31.2c-5.9 7.2-15.7 9.6-24.5 6.8l-55.7-17.7c-13.4 10.3-28.2 18.9-44 25.4l-12.5 57.1c-2 9.1-9 16.3-18.2 17.8c-13.8 2.3-28 3.5-42.5 3.5s-28.7-1.2-42.5-3.5c-9.2-1.5-16.2-8.7-18.2-17.8l-12.5-57.1c-15.8-6.5-30.6-15.1-44-25.4L83.1 425.9c-8.8 2.8-18.6 .3-24.5-6.8c-8.1-9.8-15.5-20.2-22.1-31.2l-4.7-8.1c-6.1-11-11.4-22.4-15.8-34.3c-3.2-8.7-.5-18.4 6.4-24.6l43.3-39.4C64.6 273.1 64 264.6 64 256s.6-17.1 1.7-25.4L22.4 191.2c-6.9-6.2-9.6-15.9-6.4-24.6c4.4-11.9 9.7-23.3 15.8-34.3l4.7-8.1c6.6-11 14-21.4 22.1-31.2c5.9-7.2 15.7-9.6 24.5-6.8l55.7 17.7c13.4-10.3 28.2-18.9 44-25.4l12.5-57.1c2-9.1 9-16.3 18.2-17.8C227.3 1.2 241.5 0 256 0s28.7 1.2 42.5 3.5c9.2 1.5 16.2 8.7 18.2 17.8l12.5 57.1c15.8 6.5 30.6 15.1 44 25.4l55.7-17.7c8.8-2.8 18.6-.3 24.5 6.8c8.1 9.8 15.5 20.2 22.1 31.2l4.7 8.1c6.1 11 11.4 22.4 15.8 34.3zM256 336a80 80 0 1 0 0-160 80 80 0 1 0 0 160z\"/></svg>"
         }
+        "actions" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><circle cx=\"8\" cy=\"8\" r=\"6.25\"/><path fill=\"currentColor\" stroke=\"none\" d=\"M6.5 5.25 11 8l-4.5 2.75v-5.5Z\"/></svg>"
+        }
         _ => "",
     }
 }
@@ -7003,6 +7031,1028 @@ fn escape_url(input: &str) -> String {
         }
     }
     output
+}
+
+const CI_RUN_STATUSES: [&str; 7] = [
+    "queued",
+    "running",
+    "success",
+    "failure",
+    "cancelled",
+    "skipped",
+    "timed_out",
+];
+
+const CI_EVENT_OPTIONS: [&str; 4] = ["push", "workflow_dispatch", "pull_request", "schedule"];
+
+const CI_RERUN_SCRIPT: &str = r#"<script>
+(function () {
+  var box = document.getElementById("ci-action-error");
+  document.querySelectorAll("[data-ci-post]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var url = button.getAttribute("data-ci-post");
+      if (!url) {
+        return;
+      }
+      button.disabled = true;
+      fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" },
+      })
+        .then(function (response) {
+          if (response.ok) {
+            location.reload();
+            return null;
+          }
+          return response.text().then(function (text) {
+            var message = text.trim();
+            if (message) {
+              try {
+                var data = JSON.parse(message);
+                message = data.error || data.message || message;
+              } catch (error) {}
+            } else {
+              message = "Request failed (" + response.status + ")";
+            }
+            throw new Error(message);
+          });
+        })
+        .catch(function (error) {
+          var message = error && error.message ? error.message : "Request failed";
+          if (box) {
+            box.textContent = message;
+            box.hidden = false;
+          } else {
+            window.alert(message);
+          }
+          button.disabled = false;
+        });
+    });
+  });
+})();
+</script>"#;
+
+const CI_LOG_FILTER_SCRIPT: &str = r#"<script>
+(function () {
+  var input = document.querySelector("[data-ci-log-filter]");
+  if (!input) {
+    return;
+  }
+  function applyFilter() {
+    var needle = input.value.trim().toLowerCase();
+    document.querySelectorAll(".ci-log-line").forEach(function (line) {
+      var text = (line.textContent || "").toLowerCase();
+      line.hidden = Boolean(needle) && text.indexOf(needle) === -1;
+    });
+  }
+  input.addEventListener("input", applyFilter);
+  input.addEventListener("keyup", applyFilter);
+})();
+</script>"#;
+
+pub async fn actions_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+    Query(query): Query<ActionsQuery>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    if let Err(error) = evaluate_access(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    ) {
+        let error = map_access_error(error, identity.anonymous);
+        return render_access_error(&state, error, &identity);
+    }
+    let target = RevisionTarget::Ref(repo.default_branch.clone());
+    let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
+        .await
+        .unwrap_or_default();
+    let filters = RunFilters {
+        status: ci_non_empty(query.status.as_deref()),
+        event: ci_non_empty(query.event.as_deref()),
+        branch: ci_non_empty(query.branch.as_deref()),
+        workflow: ci_non_empty(query.workflow.as_deref()),
+        actor: ci_non_empty(query.actor.as_deref()),
+        limit: Some(50),
+    };
+    let mut runs = match list_runs(&state.store, repo.id, &filters) {
+        Ok(runs) => runs,
+        Err(error) => return internal_page_response(&state, &identity, &error.to_string()),
+    };
+    let search = query.q.as_deref().map(str::trim).unwrap_or_default();
+    if !search.is_empty() {
+        let needle = search.to_lowercase();
+        runs.retain(|run| {
+            let haystack = format!(
+                "{} {} {} {} {} {} {} {} {}",
+                run.title,
+                run.workflow_name,
+                run.workflow_path,
+                run.ref_short,
+                run.ref_name,
+                run.event,
+                run.status,
+                ci_actor_name(run),
+                run.commit_sha,
+            )
+            .to_lowercase();
+            haystack.contains(&needle)
+        });
+    }
+    let now = unix_now_seconds();
+    let any_active = runs.iter().any(|run| ci_status_is_active(&run.status));
+    let mut rows = String::new();
+    for run in &runs {
+        rows.push_str(&ci_run_row_html(&org, &repo, run, now));
+    }
+    let filtered = [
+        &query.status,
+        &query.event,
+        &query.branch,
+        &query.workflow,
+        &query.actor,
+    ]
+    .into_iter()
+    .chain(std::iter::once(&query.q))
+    .flatten()
+    .any(|value| !value.trim().is_empty());
+    let list_html = if runs.is_empty() {
+        ci_empty_runs_html(filtered)
+    } else {
+        format!("<div class=\"file-box ci-run-list\">{rows}</div>")
+    };
+    let count_label = if runs.len() == 1 {
+        "1 workflow run".to_string()
+    } else {
+        format!("{} workflow runs", runs.len())
+    };
+    let filter_form = ci_filter_form_html(&org, &repo, &query);
+    let refresh_notice = if any_active {
+        "<div class=\"flash ci-auto-refresh\" role=\"status\">Auto-refreshing every 30 seconds while workflow runs are in progress.</div>\
+         <script>setTimeout(()=>location.reload(),30000)</script>"
+            .to_string()
+    } else {
+        String::new()
+    };
+    let main = format!(
+        "<div class=\"ci-page\">\
+         <div class=\"ci-page-head\"><div><h1 class=\"ci-page-title\">All workflows</h1>\
+         <p class=\"ci-page-subtitle\">{}</p></div></div>\
+         {}{}{}\
+         </div>",
+        escape(&count_label),
+        filter_form,
+        refresh_notice,
+        list_html
+    );
+    let body = format!(
+        "{}{}",
+        repo_header_html(
+            &state,
+            &identity,
+            &org,
+            &repo,
+            &target,
+            &visible_refs,
+            "actions",
+            "",
+        ),
+        main
+    );
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &state,
+            &format!("All workflows · {}/{}", org.name, repo.name),
+            &identity,
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: Some("Actions"),
+            }),
+            &body,
+        ),
+    )
+}
+
+pub async fn workflow_run_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name, run_id)): Path<(String, String, i64)>,
+    Query(query): Query<RunPageQuery>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let Some(org) = state.store.find_org(&org_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    let Some(repo) = state.store.find_repo(&org.name, &repo_name).ok().flatten() else {
+        return not_found_response(&state, &identity);
+    };
+    if let Err(error) = evaluate_access(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    ) {
+        let error = map_access_error(error, identity.anonymous);
+        return render_access_error(&state, error, &identity);
+    }
+    let detail = match get_run_detail_with_logs(&state.store, repo.id, run_id) {
+        Ok(Some(detail)) => detail,
+        Ok(None) => return not_found_response(&state, &identity),
+        Err(error) => return internal_page_response(&state, &identity, &error.to_string()),
+    };
+    if detail.jobs.is_empty() {
+        return not_found_response(&state, &identity);
+    }
+    let run = &detail.run;
+    let target = RevisionTarget::Ref(repo.default_branch.clone());
+    let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
+        .await
+        .unwrap_or_default();
+    let now = unix_now_seconds();
+    let selected_index = query
+        .job
+        .and_then(|job_id| detail.jobs.iter().position(|entry| entry.job.id == job_id))
+        .unwrap_or(0);
+    let selected = &detail.jobs[selected_index];
+    let can_exec = policy_allows(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::RunnerExec,
+        None,
+    )
+    .unwrap_or(false);
+    let actions_url = actions_page_url(&org, &repo);
+    let mut action_buttons = String::new();
+    if can_exec {
+        let rerun_url = format!(
+            "/api/v1/orgs/{}/repos/{}/runs/{}/rerun",
+            escape_url(&org.name),
+            escape_url(&repo.name),
+            run.id
+        );
+        action_buttons.push_str(&format!(
+            "<button type=\"button\" class=\"btn btn-sm\" data-ci-post=\"{}\">Re-run all jobs</button>",
+            escape(&rerun_url)
+        ));
+        if matches!(run.status.as_str(), "queued" | "running") {
+            let cancel_url = format!(
+                "/api/v1/orgs/{}/repos/{}/runs/{}/cancel",
+                escape_url(&org.name),
+                escape_url(&repo.name),
+                run.id
+            );
+            action_buttons.push_str(&format!(
+                "<button type=\"button\" class=\"btn btn-sm btn-danger\" data-ci-post=\"{}\">Cancel workflow</button>",
+                escape(&cancel_url)
+            ));
+        }
+    }
+    let action_script = if action_buttons.is_empty() {
+        String::new()
+    } else {
+        CI_RERUN_SCRIPT.to_string()
+    };
+    let error_box = if can_exec {
+        "<div id=\"ci-action-error\" class=\"form-error ci-action-error\" role=\"alert\" hidden></div>"
+    } else {
+        ""
+    };
+    let run_title = format!("{} #{}", run_display_title(run), run.run_number);
+    let actor = ci_actor_name(run);
+    let actor_phrase = ci_actor_phrase(&run.event);
+    let run_submeta = format!(
+        "<div class=\"ci-run-submeta\">\
+         <span><strong>{}</strong></span>\
+         <span class=\"badge\">{}</span>\
+         <span class=\"ci-ref-pill\"><code>{}</code></span>\
+         <span>{} <strong>{}</strong></span>\
+         <span>{}</span>\
+         </div>",
+        escape(ci_workflow_label(run)),
+        escape(&ci_event_label(&run.event)),
+        escape(&run.ref_short),
+        actor_phrase,
+        escape(actor),
+        relative_time_html(Some(run.created_at)),
+    );
+    let page_head = format!(
+        "<div class=\"ci-run-page-head\">\
+         <a class=\"ci-back-link\" href=\"{}\">&larr; All workflows</a>\
+         <div class=\"ci-run-heading\">\
+         <h1 class=\"ci-run-heading-title\">{}<span>{}</span></h1>\
+         <div class=\"ci-run-actions\">{}</div>\
+         </div>\
+         {}{}\
+         </div>",
+        escape(&actions_url),
+        ci_status_icon(&run.status),
+        escape(&run_title),
+        action_buttons,
+        run_submeta,
+        error_box,
+    );
+    let any_running = run.status == "running"
+        || detail
+            .jobs
+            .iter()
+            .any(|entry| entry.job.status == "running");
+    let any_queued =
+        run.status == "queued" || detail.jobs.iter().any(|entry| entry.job.status == "queued");
+    let refresh_html = if any_running {
+        "<div class=\"flash ci-auto-refresh\" role=\"status\">Auto-refreshing while this workflow run is active.</div>\
+         <script>setTimeout(function(){location.reload();},5000);</script>"
+            .to_string()
+    } else if any_queued {
+        "<div class=\"flash ci-auto-refresh\" role=\"status\">Auto-refreshing while this workflow run is waiting for a runner.</div>\
+         <script>setTimeout(function(){location.reload();},15000);</script>"
+            .to_string()
+    } else {
+        String::new()
+    };
+    let sidebar = ci_run_sidebar_html(
+        &org,
+        &repo,
+        &detail,
+        selected.job.id,
+        query.job.is_none(),
+        now,
+    );
+    let main = ci_job_panel_html(&selected.job, &selected.steps, &selected.logs, now);
+    let header = repo_header_html(
+        &state,
+        &identity,
+        &org,
+        &repo,
+        &target,
+        &visible_refs,
+        "actions",
+        "",
+    );
+    let body = format!(
+        "{header}<div class=\"ci-run-page\">{page_head}{refresh_html}<div class=\"ci-run-layout\">{sidebar}{main}</div></div>{CI_LOG_FILTER_SCRIPT}{action_script}"
+    );
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &state,
+            &format!("{} · {}/{}", run_title, org.name, repo.name),
+            &identity,
+            Some(PageContext::Repo {
+                org: &org.name,
+                repo: &repo.name,
+                suffix: Some("Actions"),
+            }),
+            &body,
+        ),
+    )
+}
+
+fn actions_page_url(org: &OrgRecord, repo: &RepoRecord) -> String {
+    format!(
+        "/r/{}/{}/actions",
+        escape_url(&org.name),
+        escape_url(&repo.name)
+    )
+}
+
+fn workflow_run_url(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    run_id: i64,
+    job_id: Option<i64>,
+) -> String {
+    let mut url = format!(
+        "/r/{}/{}/actions/runs/{}",
+        escape_url(&org.name),
+        escape_url(&repo.name),
+        run_id
+    );
+    if let Some(job_id) = job_id {
+        url.push_str(&format!("?job={job_id}"));
+    }
+    url
+}
+
+fn ci_commit_url(org: &OrgRecord, repo: &RepoRecord, commit_sha: &str) -> String {
+    format!(
+        "/r/{}/{}/commit/{}",
+        escape_url(&org.name),
+        escape_url(&repo.name),
+        escape_url(commit_sha)
+    )
+}
+
+fn ci_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn unix_now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn ci_status_is_active(status: &str) -> bool {
+    matches!(status, "queued" | "running" | "pending")
+}
+
+fn ci_status_label(status: &str) -> &'static str {
+    match status {
+        "queued" => "Queued",
+        "running" => "Running",
+        "success" => "Success",
+        "failure" => "Failure",
+        "cancelled" => "Cancelled",
+        "skipped" => "Skipped",
+        "timed_out" => "Timed out",
+        "pending" => "Pending",
+        _ => "Unknown",
+    }
+}
+
+fn ci_status_class(status: &str) -> &'static str {
+    match status {
+        "queued" => "queued",
+        "running" => "running",
+        "success" => "success",
+        "failure" => "failure",
+        "cancelled" => "cancelled",
+        "skipped" => "skipped",
+        "timed_out" => "timed_out",
+        "pending" => "pending",
+        _ => "pending",
+    }
+}
+
+fn ci_status_icon(status: &str) -> String {
+    let label = ci_status_label(status);
+    let class = ci_status_class(status);
+    let svg = match class {
+        "success" => {
+            r#"<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="m5.1 8.2 2 2 3.8-3.8"/></svg>"#
+        }
+        "failure" => {
+            r#"<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="m5.8 5.8 4.4 4.4M10.2 5.8l-4.4 4.4"/></svg>"#
+        }
+        "timed_out" => {
+            r#"<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.5v3.8l2.5 1.5"/></svg>"#
+        }
+        "running" => {
+            r#"<svg class="ci-spinner" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="8" cy="8" r="5.5" opacity="0.25"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5"/></svg>"#
+        }
+        "queued" => {
+            r#"<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.5v3.8l2.5 1.5"/></svg>"#
+        }
+        "cancelled" => {
+            r#"<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="m4.2 4.2 7.6 7.6"/></svg>"#
+        }
+        "skipped" => {
+            r#"<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M4.8 8h6.4"/></svg>"#
+        }
+        _ => {
+            r#"<svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="8" r="2" fill="currentColor" stroke="none"/></svg>"#
+        }
+    };
+    format!(
+        "<span class=\"ci-status ci-status-{class}\" title=\"{}\" aria-label=\"{}\">{svg}</span>",
+        escape(label),
+        escape(label)
+    )
+}
+
+fn ci_event_label(event: &str) -> String {
+    match event {
+        "push" => "Push".to_string(),
+        "workflow_dispatch" => "Workflow dispatch".to_string(),
+        "pull_request" => "Pull request".to_string(),
+        "schedule" => "Schedule".to_string(),
+        "" => "Unknown".to_string(),
+        other => {
+            let mut characters = other.replace('_', " ").chars().collect::<Vec<_>>();
+            if let Some(first) = characters.first_mut() {
+                first.make_ascii_uppercase();
+            }
+            characters.into_iter().collect()
+        }
+    }
+}
+
+fn ci_workflow_label(run: &RunRecord) -> &str {
+    let name = run.workflow_name.trim();
+    if name.is_empty() {
+        run.workflow_path.trim()
+    } else {
+        name
+    }
+}
+
+fn run_display_title(run: &RunRecord) -> String {
+    let title = run.title.trim();
+    if title.is_empty() {
+        ci_workflow_label(run).to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn ci_actor_name(run: &RunRecord) -> &str {
+    let name = run.actor_name.trim();
+    if name.is_empty() {
+        let subject = run.actor_subject.trim();
+        if subject.is_empty() {
+            "unknown"
+        } else {
+            subject
+        }
+    } else {
+        name
+    }
+}
+
+fn ci_actor_phrase(event: &str) -> &'static str {
+    if event == "push" {
+        "pushed by"
+    } else {
+        "triggered by"
+    }
+}
+
+fn ci_short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn format_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        let minutes = seconds / 60;
+        let remainder = seconds % 60;
+        if remainder == 0 {
+            format!("{minutes}m")
+        } else {
+            format!("{minutes}m {remainder}s")
+        }
+    } else if seconds < 86_400 {
+        let hours = seconds / 3_600;
+        let minutes = (seconds % 3_600) / 60;
+        if minutes == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {minutes}m")
+        }
+    } else {
+        let days = seconds / 86_400;
+        let hours = (seconds % 86_400) / 3_600;
+        if hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d {hours}h")
+        }
+    }
+}
+
+fn elapsed_seconds(start: Option<i64>, end: Option<i64>, now: i64, active: bool) -> Option<i64> {
+    let start = start?;
+    let end = match end {
+        Some(end) => end,
+        None if active => now,
+        None => return None,
+    };
+    Some(end.saturating_sub(start).max(0))
+}
+
+fn run_duration_seconds(run: &RunRecord, now: i64) -> Option<i64> {
+    let active = ci_status_is_active(&run.status);
+    let start = run.started_at.or(Some(run.created_at));
+    elapsed_seconds(start, run.finished_at, now, active)
+}
+
+fn job_duration_seconds(job: &JobRecord, now: i64) -> Option<i64> {
+    let active = ci_status_is_active(&job.status);
+    let start = job.started_at.or(Some(job.queued_at));
+    elapsed_seconds(start, job.finished_at, now, active)
+}
+
+fn step_duration_seconds(step: &StepRecord, now: i64) -> Option<i64> {
+    let active = step.status == "running";
+    elapsed_seconds(step.started_at, step.finished_at, now, active)
+}
+
+fn ci_timestamp_html(timestamp: Option<i64>) -> String {
+    match timestamp {
+        Some(timestamp) => relative_time_html(Some(timestamp)),
+        None => "—".to_string(),
+    }
+}
+
+fn ci_select_html(
+    name: &str,
+    aria_label: &str,
+    selected: Option<&str>,
+    all_label: &str,
+    options: &[(&str, String)],
+) -> String {
+    let selected = selected.unwrap_or("");
+    let mut html = format!(
+        "<select name=\"{}\" aria-label=\"{}\"><option value=\"\"{}>{}</option>",
+        escape(name),
+        escape(aria_label),
+        if selected.is_empty() { " selected" } else { "" },
+        escape(all_label)
+    );
+    let mut selected_seen = false;
+    for (value, label) in options {
+        let is_selected = *value == selected;
+        if is_selected {
+            selected_seen = true;
+        }
+        html.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            escape(value),
+            if is_selected { " selected" } else { "" },
+            escape(label)
+        ));
+    }
+    if !selected.is_empty() && !selected_seen {
+        html.push_str(&format!(
+            "<option value=\"{}\" selected>{}</option>",
+            escape(selected),
+            escape(selected)
+        ));
+    }
+    html.push_str("</select>");
+    html
+}
+
+fn ci_filter_form_html(org: &OrgRecord, repo: &RepoRecord, query: &ActionsQuery) -> String {
+    let action_url = actions_page_url(org, repo);
+    let status_options = CI_RUN_STATUSES
+        .iter()
+        .map(|status| (*status, ci_status_label(status).to_string()))
+        .collect::<Vec<_>>();
+    let event_options = CI_EVENT_OPTIONS
+        .iter()
+        .map(|event| (*event, ci_event_label(event)))
+        .collect::<Vec<_>>();
+    let has_filters = [
+        query.status.as_deref(),
+        query.event.as_deref(),
+        query.branch.as_deref(),
+        query.workflow.as_deref(),
+        query.actor.as_deref(),
+        query.q.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| !value.trim().is_empty());
+    let clear = if has_filters {
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">Clear</a>",
+            escape(&action_url)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<form class=\"ci-filters\" method=\"get\" action=\"{}\">\
+         <input class=\"ci-filter-search\" type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search workflow runs\" aria-label=\"Search workflow runs\">\
+         {}{}\
+         <input class=\"ci-filter-input\" type=\"text\" name=\"branch\" value=\"{}\" placeholder=\"Branch or tag\" aria-label=\"Branch or tag\">\
+         <input class=\"ci-filter-input\" type=\"text\" name=\"workflow\" value=\"{}\" placeholder=\"Workflow\" aria-label=\"Workflow\">\
+         <input class=\"ci-filter-input\" type=\"text\" name=\"actor\" value=\"{}\" placeholder=\"Actor\" aria-label=\"Actor\">\
+         <button type=\"submit\" class=\"btn btn-sm\">Filter</button>{}\
+         </form>",
+        escape(&action_url),
+        escape(query.q.as_deref().unwrap_or("")),
+        ci_select_html(
+            "status",
+            "Status",
+            query.status.as_deref(),
+            "All statuses",
+            &status_options
+        ),
+        ci_select_html(
+            "event",
+            "Event",
+            query.event.as_deref(),
+            "All events",
+            &event_options
+        ),
+        escape(query.branch.as_deref().unwrap_or("")),
+        escape(query.workflow.as_deref().unwrap_or("")),
+        escape(query.actor.as_deref().unwrap_or("")),
+        clear
+    )
+}
+
+fn ci_empty_runs_html(filtered: bool) -> String {
+    let message = if filtered {
+        "No workflow runs match these filters."
+    } else {
+        "No workflow runs yet."
+    };
+    format!(
+        "<div class=\"empty-state ci-empty\"><p>{message}</p>\
+         <p>Add workflow definitions under <code>.grit/workflows/*.yml</code> to run workflows on push or manually.</p></div>"
+    )
+}
+
+fn ci_run_row_html(org: &OrgRecord, repo: &RepoRecord, run: &RunRecord, now: i64) -> String {
+    let run_url = workflow_run_url(org, repo, run.id, None);
+    let commit_url = ci_commit_url(org, repo, &run.commit_sha);
+    let commit_short = ci_short_sha(&run.commit_sha);
+    let title = run_display_title(run);
+    let actor = ci_actor_name(run);
+    let actor_phrase = ci_actor_phrase(&run.event);
+    let duration = run_duration_seconds(run, now)
+        .map(format_duration)
+        .unwrap_or_else(|| "—".to_string());
+    let ref_class = if run.ref_name.starts_with("refs/tags/") {
+        "ci-ref-pill ci-ref-tag"
+    } else {
+        "ci-ref-pill"
+    };
+    let progress = format!("{}/{} jobs", run.passed_jobs, run.job_count);
+    format!(
+        "<article class=\"ci-run-row\">\
+         <div class=\"ci-run-status\">{}</div>\
+         <div class=\"ci-run-main\">\
+         <a class=\"ci-run-title\" href=\"{}\">{}</a>\
+         <div class=\"ci-run-meta\">\
+         <span class=\"ci-run-workflow\">{}</span>\
+         <span>#{}</span>\
+         <a class=\"ci-run-sha\" href=\"{}\"><code>{}</code></a>\
+         <span>{} <strong>{}</strong></span>\
+         <span class=\"badge\">{}</span>\
+         </div></div>\
+         <div class=\"ci-run-side\">\
+         <span class=\"{}\"><code>{}</code></span>\
+         <span class=\"ci-run-time\">{}</span>\
+         <span class=\"ci-run-duration\">{}</span>\
+         <span class=\"ci-run-progress\">{}</span>\
+         </div>\
+         </article>",
+        ci_status_icon(&run.status),
+        escape(&run_url),
+        escape(&title),
+        escape(ci_workflow_label(run)),
+        run.run_number,
+        escape(&commit_url),
+        escape(commit_short),
+        actor_phrase,
+        escape(actor),
+        escape(&ci_event_label(&run.event)),
+        ref_class,
+        escape(&run.ref_short),
+        relative_time_html(Some(run.created_at)),
+        escape(&duration),
+        escape(&progress),
+    )
+}
+
+fn ci_run_sidebar_html(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    detail: &RunDetail,
+    selected_job_id: i64,
+    summary_active: bool,
+    now: i64,
+) -> String {
+    let run = &detail.run;
+    let base_url = workflow_run_url(org, repo, run.id, None);
+    let summary_class = if summary_active {
+        "ci-sidebar-link active"
+    } else {
+        "ci-sidebar-link"
+    };
+    let mut jobs_html = String::new();
+    for entry in &detail.jobs {
+        let job = &entry.job;
+        let url = workflow_run_url(org, repo, run.id, Some(job.id));
+        let active = job.id == selected_job_id;
+        let duration = job_duration_seconds(job, now)
+            .map(format_duration)
+            .unwrap_or_else(|| "—".to_string());
+        jobs_html.push_str(&format!(
+            "<li><a class=\"ci-job-link{}\" href=\"{}\"{}>{}{}<span class=\"ci-job-elapsed\">{}</span></a></li>",
+            if active { " active" } else { "" },
+            escape(&url),
+            if active { " aria-current=\"page\"" } else { "" },
+            ci_status_icon(&job.status),
+            escape(&job.name),
+            escape(&duration),
+        ));
+    }
+    let commit_url = ci_commit_url(org, repo, &run.commit_sha);
+    let actor = ci_actor_name(run);
+    let started = ci_timestamp_html(run.started_at);
+    let finished = ci_timestamp_html(run.finished_at);
+    format!(
+        "<aside class=\"ci-run-sidebar\">\
+         <nav class=\"ci-sidebar-nav\" aria-label=\"Workflow run\">\
+         <a class=\"{}\" href=\"{}\">Summary</a>\
+         </nav>\
+         <div class=\"ci-sidebar-section\"><h2>All jobs</h2><ul class=\"ci-job-list\">{}</ul></div>\
+         <div class=\"ci-sidebar-section ci-run-details\"><h2>Run details</h2>\
+         <dl class=\"ci-run-facts\">\
+         <dt>Event</dt><dd>{}</dd>\
+         <dt>Ref</dt><dd><code>{}</code></dd>\
+         <dt>Commit</dt><dd><a href=\"{}\"><code>{}</code></a></dd>\
+         <dt>Actor</dt><dd>{}</dd>\
+         <dt>Workflow</dt><dd><code>{}</code></dd>\
+         <dt>Trace ID</dt><dd><code>{}</code></dd>\
+         <dt>Started</dt><dd>{}</dd>\
+         <dt>Finished</dt><dd>{}</dd>\
+         </dl></div>\
+         </aside>",
+        summary_class,
+        escape(&base_url),
+        jobs_html,
+        escape(&ci_event_label(&run.event)),
+        escape(&run.ref_short),
+        escape(&commit_url),
+        escape(ci_short_sha(&run.commit_sha)),
+        escape(actor),
+        escape(&run.workflow_path),
+        escape(&run.trace_id),
+        started,
+        finished,
+    )
+}
+
+fn render_ci_logs(logs: &[&LogLine]) -> String {
+    let mut html = String::from("<pre class=\"ci-log\">");
+    for line in logs {
+        let stream_class = if line.stream == "stderr" {
+            " ci-log-line-stderr"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            "<span class=\"ci-log-line{}\">{}</span>",
+            stream_class,
+            escape(&line.line)
+        ));
+    }
+    html.push_str("</pre>");
+    html
+}
+
+fn ci_job_log_details_html(title: &str, logs: &[&LogLine], open: bool) -> String {
+    format!(
+        "<details class=\"ci-step ci-job-log\"{}>\
+         <summary class=\"ci-step-summary\"><span class=\"ci-step-name\">{}</span></summary>\
+         <div class=\"ci-step-body\">{}</div>\
+         </details>",
+        if open { " open" } else { "" },
+        escape(title),
+        render_ci_logs(logs)
+    )
+}
+
+fn ci_steps_html(steps: &[StepRecord], logs: &[LogLine], now: i64) -> String {
+    let mut logs_by_step: BTreeMap<Option<usize>, Vec<&LogLine>> = BTreeMap::new();
+    for line in logs {
+        logs_by_step.entry(line.step_index).or_default().push(line);
+    }
+    let mut html = String::new();
+    if let Some(job_logs) = logs_by_step.get(&None).filter(|lines| !lines.is_empty()) {
+        html.push_str(&ci_job_log_details_html("Job log", job_logs, true));
+    }
+    for step in steps {
+        let step_logs = logs_by_step
+            .get(&Some(step.index))
+            .map(Vec::as_slice)
+            .filter(|lines| !lines.is_empty());
+        let duration = step_duration_seconds(step, now)
+            .map(format_duration)
+            .unwrap_or_else(|| "—".to_string());
+        let body = match step_logs {
+            Some(lines) => render_ci_logs(lines),
+            None => "<div class=\"ci-no-logs\">No logs recorded for this step.</div>".to_string(),
+        };
+        html.push_str(&format!(
+            "<details class=\"ci-step\"{}>\
+             <summary class=\"ci-step-summary\">{}<span class=\"ci-step-name\">{}</span>\
+             <span class=\"ci-step-duration\">{}</span></summary>\
+             <div class=\"ci-step-body\">{}</div>\
+             </details>",
+            if step_logs.is_some() { " open" } else { "" },
+            ci_status_icon(&step.status),
+            escape(&step.name),
+            escape(&duration),
+            body,
+        ));
+    }
+    for (step_index, step_logs) in &logs_by_step {
+        let Some(index) = step_index else {
+            continue;
+        };
+        if step_logs.is_empty() || steps.iter().any(|step| step.index == *index) {
+            continue;
+        }
+        html.push_str(&ci_job_log_details_html(
+            &format!("Step {index} log"),
+            step_logs,
+            true,
+        ));
+    }
+    if html.is_empty() {
+        html = "<div class=\"empty-state\">This job has no steps.</div>".to_string();
+    }
+    html
+}
+
+fn ci_job_panel_html(job: &JobRecord, steps: &[StepRecord], logs: &[LogLine], now: i64) -> String {
+    let duration = job_duration_seconds(job, now)
+        .map(format_duration)
+        .unwrap_or_else(|| "—".to_string());
+    let started = ci_timestamp_html(job.started_at);
+    let queued = if job.status == "queued" {
+        let labels = if job.runs_on.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " It requires runner labels <code>{}</code>.",
+                escape(&job.runs_on.join(", "))
+            )
+        };
+        format!(
+            "<div class=\"ci-queued-notice\"><strong>Waiting for a runner.</strong> \
+             This job is queued and will start when a matching runner is available.{labels}</div>"
+        )
+    } else {
+        String::new()
+    };
+    let steps_html = ci_steps_html(steps, logs, now);
+    format!(
+        "<section class=\"ci-job-panel\">\
+         <div class=\"ci-job-header\">\
+         <div class=\"ci-job-title\">{}<h2>{}</h2></div>\
+         <div class=\"ci-job-meta\"><span class=\"ci-job-status\">{}</span>\
+         <span>Duration: {}</span><span>Started {}</span></div>\
+         </div>\
+         {}\
+         <div class=\"ci-log-toolbar\"><input class=\"ci-log-filter\" type=\"search\" data-ci-log-filter placeholder=\"Search logs\" aria-label=\"Search logs\"></div>\
+         <div class=\"ci-steps\">{}</div>\
+         </section>",
+        ci_status_icon(&job.status),
+        escape(&job.name),
+        escape(ci_status_label(&job.status)),
+        escape(&duration),
+        started,
+        queued,
+        steps_html,
+    )
 }
 
 #[cfg(test)]

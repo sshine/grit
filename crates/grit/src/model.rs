@@ -32,10 +32,14 @@ pub enum Action {
     ReleaseWrite,
     #[serde(rename = "rule:manage")]
     RuleManage,
+    #[serde(rename = "runner:exec")]
+    RunnerExec,
+    #[serde(rename = "runner:manage")]
+    RunnerManage,
 }
 
 impl Action {
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 13] = [
         Action::OrgRead,
         Action::OrgManage,
         Action::RepoCreate,
@@ -47,6 +51,8 @@ impl Action {
         Action::ReleaseRead,
         Action::ReleaseWrite,
         Action::RuleManage,
+        Action::RunnerExec,
+        Action::RunnerManage,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -62,6 +68,8 @@ impl Action {
             Action::ReleaseRead => "release:read",
             Action::ReleaseWrite => "release:write",
             Action::RuleManage => "rule:manage",
+            Action::RunnerExec => "runner:exec",
+            Action::RunnerManage => "runner:manage",
         }
     }
 
@@ -79,6 +87,8 @@ impl Action {
             Action::ReleaseRead => "Can view releases and release assets",
             Action::ReleaseWrite => "Can create, edit and delete releases and assets",
             Action::RuleManage => "Can manage repository rules",
+            Action::RunnerExec => "Can dispatch, rerun and cancel workflow runs",
+            Action::RunnerManage => "Can manage runner definitions and runner settings",
         }
     }
 
@@ -117,6 +127,8 @@ impl FromStr for Action {
             "release:read" => Ok(Action::ReleaseRead),
             "release:write" => Ok(Action::ReleaseWrite),
             "rule:manage" => Ok(Action::RuleManage),
+            "runner:exec" => Ok(Action::RunnerExec),
+            "runner:manage" => Ok(Action::RunnerManage),
             other => Err(format!("unknown action `{other}`")),
         }
     }
@@ -132,6 +144,7 @@ pub fn role_actions(role: &str) -> Option<&'static [Action]> {
             Action::ContentsWrite,
             Action::ReleaseRead,
             Action::ReleaseWrite,
+            Action::RunnerExec,
         ]),
         "maintainer" => Some(&[
             Action::ContentsRead,
@@ -142,6 +155,7 @@ pub fn role_actions(role: &str) -> Option<&'static [Action]> {
             Action::ReleaseRead,
             Action::ReleaseWrite,
             Action::RuleManage,
+            Action::RunnerExec,
         ]),
         "owner" => Some(&Action::ALL),
         _ => None,

@@ -17,8 +17,9 @@ use toml::de::{DeTable, DeValue};
 use crate::config_files::{
     BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE, OrgFile,
     OrgsFile, ROOT_CONFIG_FILE, ROOT_ORG, ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE,
-    ROOT_REPO_DEFAULTS_FILE, RepoDefaultsFile, RepoFile, RepoSidebarComponent, normalize_branch,
-    repo_file_path, validate_org_name, validate_repo_description, validate_repo_name,
+    ROOT_REPO_DEFAULTS_FILE, RepoDefaultsFile, RepoFile, RepoSidebarComponent, RootConfigFile,
+    RunnerDefinition, normalize_branch, repo_file_path, runner_definition_errors,
+    validate_org_name, validate_repo_description, validate_repo_name,
 };
 use crate::model::{Action, SubjectRef, VisibilityPreset};
 use crate::rules::{
@@ -477,6 +478,7 @@ fn root_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnosti
 
     let syntax_ok = syntax_stage(files, diagnostics);
     let mut metas = BTreeMap::new();
+    let mut root_config: Option<RootConfigFile> = None;
     let mut org_template: Option<OrgFile> = None;
     let mut repo_defaults: Option<RepoDefaultsFile> = None;
     let mut orgs: Option<OrgsFile> = None;
@@ -508,6 +510,9 @@ fn root_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnosti
             continue;
         }
         match path.as_str() {
+            ROOT_CONFIG_FILE => {
+                root_config = parse_typed_schema::<RootConfigFile>(path, source, diagnostics);
+            }
             ROOT_ORG_TEMPLATE_FILE => {
                 org_template = parse_typed_schema::<OrgFile>(path, source, diagnostics);
             }
@@ -535,6 +540,20 @@ fn root_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnosti
             diagnostics,
         };
         validate_repo_sidebar(&mut check, display);
+    }
+
+    if let Some(root_config) = &root_config {
+        let source = files
+            .get(ROOT_CONFIG_FILE)
+            .map(String::as_str)
+            .unwrap_or("");
+        let meta = metas.get(ROOT_CONFIG_FILE).cloned().unwrap_or_default();
+        let mut check = SemanticCheck {
+            file: ROOT_CONFIG_FILE,
+            source,
+            diagnostics,
+        };
+        validate_runners(&mut check, &root_config.runner, &meta.runners);
     }
 
     if let Some(org_template) = &org_template {
@@ -1211,7 +1230,7 @@ fn schema_check_root_config(
     };
     check.unknown_fields(
         table,
-        &["schema_version", "gitops", "display", "site"],
+        &["schema_version", "gitops", "display", "site", "runner"],
         None,
     );
     if let Some(entry) = table.get("schema_version") {
@@ -1277,6 +1296,107 @@ fn schema_check_root_config(
         let _ = string_field(&mut check, site, "title", false, "site", None);
         let _ = string_field(&mut check, site, "subtitle", false, "site", None);
         let _ = string_field(&mut check, site, "description", false, "site", None);
+    }
+    schema_check_runners(&mut check, table);
+}
+
+fn schema_check_runners(check: &mut SchemaCheck<'_>, table: &DeTable<'_>) {
+    let Some(entry) = table.get("runner") else {
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        check.push(
+            "config::wrong-type",
+            format!(
+                "`runner` must be an array of tables, found {}",
+                entry.get_ref().type_str()
+            ),
+            Some(entry.span()),
+            Some("declare runner definitions with `[[runner]]`".to_string()),
+        );
+        return;
+    };
+    for (index, item) in array.iter().enumerate() {
+        let parent = format!("runner[{index}]");
+        let Some(runner_table) = item.get_ref().as_table() else {
+            check.push(
+                "config::wrong-type",
+                format!(
+                    "`{parent}` must be a table, found {}",
+                    item.get_ref().type_str()
+                ),
+                Some(item.span()),
+                Some("declare each runner definition as a `[[runner]]` table".to_string()),
+            );
+            continue;
+        };
+        check.unknown_fields(
+            runner_table,
+            &[
+                "name",
+                "labels",
+                "image",
+                "pull_policy",
+                "privileged",
+                "cpu_request",
+                "memory_request",
+                "cpu_limit",
+                "memory_limit",
+                "capacity",
+                "timeout_seconds",
+                "env",
+            ],
+            Some(&parent),
+        );
+        let anchor = Some(item.span());
+        let _ = string_field(check, runner_table, "name", true, &parent, anchor.clone());
+        let _ = string_array_field(check, runner_table, "labels", true, &parent);
+        let _ = string_field(check, runner_table, "image", true, &parent, anchor);
+        let _ = string_field(check, runner_table, "pull_policy", false, &parent, None);
+        let _ = bool_field(check, runner_table, "privileged", false, &parent, None);
+        for field in ["cpu_request", "memory_request", "cpu_limit", "memory_limit"] {
+            let _ = string_field(check, runner_table, field, false, &parent, None);
+        }
+        let _ = integer_field(check, runner_table, "capacity", false, &parent, None);
+        let _ = integer_field(check, runner_table, "timeout_seconds", false, &parent, None);
+        schema_check_runner_env(check, runner_table, &parent);
+    }
+}
+
+fn schema_check_runner_env(check: &mut SchemaCheck<'_>, runner_table: &DeTable<'_>, parent: &str) {
+    let Some(entry) = runner_table.get("env") else {
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        check.push(
+            "config::wrong-type",
+            format!(
+                "`{parent}.env` must be an array of tables, found {}",
+                entry.get_ref().type_str()
+            ),
+            Some(entry.span()),
+            Some("declare environment variables with `[[runner.env]]`".to_string()),
+        );
+        return;
+    };
+    for (index, item) in array.iter().enumerate() {
+        let env_parent = format!("{parent}.env[{index}]");
+        let Some(env_table) = item.get_ref().as_table() else {
+            check.push(
+                "config::wrong-type",
+                format!(
+                    "`{env_parent}` must be a table, found {}",
+                    item.get_ref().type_str()
+                ),
+                Some(item.span()),
+                Some("declare each environment variable as a `[[runner.env]]` table".to_string()),
+            );
+            continue;
+        };
+        check.unknown_fields(env_table, &["name", "value"], Some(&env_parent));
+        let anchor = Some(item.span());
+        let _ = string_field(check, env_table, "name", true, &env_parent, anchor.clone());
+        let _ = string_field(check, env_table, "value", true, &env_parent, anchor);
     }
 }
 
@@ -1668,6 +1788,45 @@ fn string_field<'t, 'i>(
     }
 }
 
+fn integer_field(
+    check: &mut SchemaCheck<'_>,
+    table: &DeTable<'_>,
+    key: &str,
+    required: bool,
+    parent: &str,
+    anchor: Option<Range<usize>>,
+) -> Option<i64> {
+    match table.get(key) {
+        Some(entry) => match entry.get_ref().as_integer() {
+            Some(integer) => i64::from_str_radix(integer.as_str(), integer.radix()).ok(),
+            None => {
+                check.push(
+                    "config::wrong-type",
+                    format!(
+                        "`{}` must be an integer, found {}",
+                        field_path(parent, key),
+                        entry.get_ref().type_str()
+                    ),
+                    Some(entry.span()),
+                    Some(format!("use an integer value for `{key}`")),
+                );
+                None
+            }
+        },
+        None => {
+            if required {
+                check.missing_field(
+                    key,
+                    parent,
+                    anchor,
+                    format!("add `{key} = 1` to `[{parent}]`"),
+                );
+            }
+            None
+        }
+    }
+}
+
 fn bool_field(
     check: &mut SchemaCheck<'_>,
     table: &DeTable<'_>,
@@ -1797,6 +1956,7 @@ struct FileMeta {
     bindings: Vec<BindingMeta>,
     orgs_items: Vec<Range<usize>>,
     rules: Vec<RuleMeta>,
+    runners: Vec<Range<usize>>,
 }
 
 fn collect_table_meta(table: &DeTable<'_>, prefix: &str, meta: &mut FileMeta) {
@@ -1833,6 +1993,8 @@ fn collect_table_meta(table: &DeTable<'_>, prefix: &str, meta: &mut FileMeta) {
                     }
                 } else if key_name == "orgs" {
                     meta.orgs_items.extend(array.iter().map(|item| item.span()));
+                } else if key_name == "runner" {
+                    meta.runners.extend(array.iter().map(|item| item.span()));
                 } else if key_name == "rule" {
                     for item in array.iter() {
                         let mut rule = RuleMeta {
@@ -2626,6 +2788,21 @@ fn validate_storage_key(storage_key: &str) -> Result<(), String> {
 
 fn is_valid_storage_key(storage_key: &str) -> bool {
     validate_storage_key(storage_key).is_ok()
+}
+
+fn validate_runners(
+    check: &mut SemanticCheck<'_>,
+    runners: &[RunnerDefinition],
+    runner_items: &[Range<usize>],
+) {
+    for (index, message) in runner_definition_errors(runners) {
+        check.push(
+            "config::invalid-runner",
+            message,
+            runner_items.get(index).cloned(),
+            Some("fix the runner definition in `[[runner]]`".to_string()),
+        );
+    }
 }
 
 fn validate_repo_sidebar(check: &mut SemanticCheck<'_>, display: &DeTable<'_>) {

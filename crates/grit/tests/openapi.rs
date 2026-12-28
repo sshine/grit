@@ -204,7 +204,9 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
             "ref:delete",
             "release:read",
             "release:write",
-            "rule:manage"
+            "rule:manage",
+            "runner:exec",
+            "runner:manage"
         ])
     );
     let visibility_values = doc["components"]["schemas"]["VisibilityPreset"]["oneOf"]

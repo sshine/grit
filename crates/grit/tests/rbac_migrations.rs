@@ -112,9 +112,13 @@ async fn startup_role_migration_upgrades_old_preset_bundles_and_bumps_schema_ver
     assert!(alice.contains(&"release:read".to_string()));
     assert!(alice.contains(&"release:write".to_string()));
     assert!(alice.contains(&"rule:manage".to_string()));
+    assert!(alice.contains(&"runner:exec".to_string()));
+    assert!(alice.contains(&"runner:manage".to_string()));
     let bob = org_actions("user:bob")?;
     assert!(bob.contains(&"release:read".to_string()));
     assert!(bob.contains(&"release:write".to_string()));
+    assert!(bob.contains(&"runner:exec".to_string()));
+    assert!(!bob.contains(&"runner:manage".to_string()));
     assert!(alice.contains(&"org:manage".to_string()));
 
     let (_, root_files) = harness.state.gitops.load_files(&root_repo).await?;

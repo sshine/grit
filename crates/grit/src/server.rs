@@ -22,6 +22,10 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::auth::{AuthError, TokenVerifier};
+use crate::ci::protocol::{
+    CancelSignal, ClaimRequest, ClaimResponse, JobReport, LogStream, ReportEvent,
+};
+use crate::ci::{store as ci_store, trigger as ci_trigger};
 use crate::config_files::{
     self, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, ROOT_ORG, RepoFile, RepoSection, RootConfigFile,
 };
@@ -237,6 +241,33 @@ impl AppState {
                 "/api/v1/orgs/{org}/repos/{repo}/releases/{id}/assets/{asset_id}/download",
                 get_with(download_release_asset, doc_download_release_asset),
             )
+            .route("/api/v1/runner/claim", axum::routing::post(runner_claim))
+            .route("/api/v1/runner/report", axum::routing::post(runner_report))
+            .route("/api/v1/runner/status", axum::routing::get(runner_status))
+            .route(
+                "/api/v1/runner/register",
+                axum::routing::post(runner_register),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/runs",
+                axum::routing::get(list_ci_runs).post(create_ci_run),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/runs/{run_id}",
+                axum::routing::get(get_ci_run),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/runs/{run_id}/cancel",
+                axum::routing::post(cancel_ci_run),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/runs/{run_id}/rerun",
+                axum::routing::post(rerun_ci_run),
+            )
+            .route(
+                "/api/v1/orgs/{org}/repos/{repo}/runs/{run_id}/jobs/{job_id}/logs",
+                axum::routing::get(ci_job_logs),
+            )
             .route(HOOK_PATH, axum::routing::post(enroute_hook))
             .route(
                 "/internal/defaults",
@@ -309,6 +340,14 @@ impl AppState {
             .route(
                 "/r/{org}/{repo}",
                 axum::routing::get(crate::html::repo_page),
+            )
+            .route(
+                "/r/{org}/{repo}/actions",
+                axum::routing::get(crate::html::actions_page),
+            )
+            .route(
+                "/r/{org}/{repo}/actions/runs/{run_id}",
+                axum::routing::get(crate::html::workflow_run_page),
             )
             .route(
                 "/new",
@@ -5633,6 +5672,35 @@ async fn handle_post_receive(
         return hook::PostReceiveResponse { messages };
     };
     if repo.name != CONFIG_REPO {
+        let identity = context_identity(&request.context).unwrap_or_else(|error| {
+            tracing::warn!(%error, "post_receive context has no identity; not triggering workflows");
+            Identity::anonymous()
+        });
+        for command in &request.commands {
+            let Some(new_id) = command.new_object_id.as_ref() else {
+                continue;
+            };
+            if !(command.refname.starts_with("refs/heads/")
+                || command.refname.starts_with("refs/tags/"))
+            {
+                continue;
+            }
+            match ci_trigger::trigger_push(state, &repo, &identity, &command.refname, &new_id.hex)
+                .await
+            {
+                Ok(runs) => {
+                    for run in runs {
+                        messages.push(format!(
+                            "grit: started {} run #{} on {}",
+                            run.workflow_name, run.run_number, command.refname
+                        ));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, refname = %command.refname, "failed to trigger CI workflows");
+                }
+            }
+        }
         return hook::PostReceiveResponse { messages };
     }
     for command in &request.commands {
@@ -5651,4 +5719,371 @@ async fn handle_post_receive(
         }
     }
     hook::PostReceiveResponse { messages }
+}
+
+#[derive(Deserialize)]
+struct CiRunsQuery {
+    status: Option<String>,
+    event: Option<String>,
+    branch: Option<String>,
+    workflow: Option<String>,
+    actor: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_ci_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+    Query(query): Query<CiRunsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    )?;
+    let filters = ci_store::RunFilters {
+        status: query.status,
+        event: query.event,
+        branch: query.branch,
+        workflow: query.workflow,
+        actor: query.actor,
+        limit: Some(query.limit.unwrap_or(50).clamp(1, 200)),
+    };
+    let runs = ci_store::list_runs(&state.store, repo.id, &filters)?;
+    Ok(Json(serde_json::json!({ "runs": runs })))
+}
+
+#[derive(Deserialize)]
+struct CiDispatchBody {
+    #[serde(default)]
+    workflow: Option<String>,
+    #[serde(default, rename = "ref")]
+    git_ref: Option<String>,
+}
+
+async fn create_ci_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name)): Path<(String, String)>,
+    Json(body): Json<CiDispatchBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::RunnerExec,
+        None,
+    )?;
+    let runs = ci_trigger::trigger_manual(
+        &state,
+        &repo,
+        &identity,
+        body.workflow.as_deref(),
+        body.git_ref.as_deref(),
+    )
+    .await
+    .map_err(ApiError::bad_request)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "runs": runs, "run": runs.first() })),
+    ))
+}
+
+async fn get_ci_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name, run_id)): Path<(String, String, i64)>,
+) -> Result<Json<ci_store::RunDetail>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    )?;
+    let Some(detail) = ci_store::get_run_detail(&state.store, repo.id, run_id)? else {
+        return Err(ApiError::not_found(format!(
+            "workflow run {run_id} not found"
+        )));
+    };
+    Ok(Json(detail))
+}
+
+async fn cancel_ci_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name, run_id)): Path<(String, String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::RunnerExec,
+        None,
+    )?;
+    let Some(_run) = ci_store::get_run(&state.store, repo.id, run_id)? else {
+        return Err(ApiError::not_found(format!(
+            "workflow run {run_id} not found"
+        )));
+    };
+    let cancelled = ci_store::cancel_run(&state.store, repo.id, run_id, ci_store::unix_now())?;
+    if !cancelled {
+        return Err(ApiError::conflict("workflow run is already finished"));
+    }
+    let run = ci_store::get_run(&state.store, repo.id, run_id)?;
+    Ok(Json(serde_json::json!({ "cancelled": true, "run": run })))
+}
+
+async fn rerun_ci_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name, run_id)): Path<(String, String, i64)>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::RunnerExec,
+        None,
+    )?;
+    if ci_store::get_run(&state.store, repo.id, run_id)?.is_none() {
+        return Err(ApiError::not_found(format!(
+            "workflow run {run_id} not found"
+        )));
+    }
+    let run = ci_trigger::rerun_run(&state, &repo, &identity, run_id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "run": run }))))
+}
+
+async fn ci_job_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_name, repo_name, run_id, job_id)): Path<(String, String, i64, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = authenticate_optional(&state, &headers).await?;
+    let org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &org,
+        Some(&repo),
+        Action::ContentsRead,
+        None,
+    )?;
+    let Some(run) = ci_store::get_run(&state.store, repo.id, run_id)? else {
+        return Err(ApiError::not_found(format!(
+            "workflow run {run_id} not found"
+        )));
+    };
+    let Some(job) = ci_store::get_job(&state.store, job_id)? else {
+        return Err(ApiError::not_found(format!("job {job_id} not found")));
+    };
+    if job.run_id != run.id {
+        return Err(ApiError::not_found(format!(
+            "job {job_id} is not part of workflow run {run_id}"
+        )));
+    }
+    let logs = ci_store::list_job_logs(&state.store, job_id)?;
+    Ok(Json(serde_json::json!({ "logs": logs })))
+}
+
+struct JobTokenAuth {
+    identity: Identity,
+    job_id: i64,
+    token: String,
+}
+
+async fn authenticate_job_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<JobTokenAuth, ApiError> {
+    let token = match extract_token(headers) {
+        Ok(Some(token)) => token,
+        Ok(None) => return Err(ApiError::unauthorized("missing job token")),
+        Err(message) => return Err(ApiError::unauthorized(message)),
+    };
+    let identity = verify_identity(state, &token)
+        .await
+        .map_err(|error| ApiError::unauthorized(auth_error_message(&error)))?;
+    if crate::whittle::capabilities_from_scopes(&identity.scopes).is_none() {
+        return Err(ApiError::forbidden(
+            "this endpoint requires a Whittle capability token",
+        ));
+    }
+    let job_id = identity
+        .subject
+        .strip_prefix("job:")
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| ApiError::forbidden("job token subject must be `job:<id>`"))?;
+    if let Some(stored_jti) = ci_store::job_token_jti(&state.store, job_id)?
+        && identity.jti.as_deref() != Some(stored_jti.as_str())
+    {
+        return Err(ApiError::unauthorized(
+            "job token is not the token issued for this job",
+        ));
+    }
+    Ok(JobTokenAuth {
+        identity,
+        job_id,
+        token,
+    })
+}
+
+async fn runner_claim(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ClaimRequest>,
+) -> Result<Json<ClaimResponse>, ApiError> {
+    let auth = authenticate_job_token(&state, &headers).await?;
+    let Some(job) = ci_store::get_job(&state.store, auth.job_id)? else {
+        return Err(ApiError::not_found(format!(
+            "job {} not found",
+            auth.job_id
+        )));
+    };
+    if matches!(
+        job.status.as_str(),
+        "success" | "failure" | "cancelled" | "skipped" | "timed_out"
+    ) {
+        return Err(ApiError::conflict("job is no longer claimable"));
+    }
+    if job.status == "queued" {
+        ci_store::mark_job_running(
+            &state.store,
+            auth.job_id,
+            &request.runner_id,
+            auth.identity.jti.as_deref().unwrap_or(""),
+            job.k8s_job_name.as_deref().unwrap_or(""),
+            ci_store::unix_now(),
+        )?;
+    }
+    let assignment = ci_store::assignment_for_job(
+        &state.store,
+        auth.job_id,
+        &state.public_url,
+        &auth.token,
+        auth.identity.expires_at,
+    )?;
+    Ok(Json(ClaimResponse { job: assignment }))
+}
+
+async fn runner_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(report): Json<JobReport>,
+) -> Result<Json<Value>, ApiError> {
+    let auth = authenticate_job_token(&state, &headers).await?;
+    if report.job_id != auth.job_id {
+        return Err(ApiError::forbidden(
+            "job token may only report for its own job",
+        ));
+    }
+    match report.event {
+        ReportEvent::JobStarted { started_at } => {
+            let job = ci_store::get_job(&state.store, auth.job_id)?;
+            if let Some(job) = job
+                && job.status == "queued"
+            {
+                ci_store::mark_job_running(
+                    &state.store,
+                    auth.job_id,
+                    &report.runner_id,
+                    auth.identity.jti.as_deref().unwrap_or(""),
+                    job.k8s_job_name.as_deref().unwrap_or(""),
+                    started_at as i64,
+                )?;
+            }
+        }
+        ReportEvent::StepStarted { index, started_at } => {
+            ci_store::mark_step_started(&state.store, auth.job_id, index, started_at as i64)?;
+        }
+        ReportEvent::Log {
+            index,
+            stream,
+            line,
+            ts,
+        } => {
+            let stream = match stream {
+                LogStream::Stdout => "stdout",
+                LogStream::Stderr => "stderr",
+            };
+            ci_store::append_log(&state.store, auth.job_id, index, stream, &line, ts as i64)?;
+        }
+        ReportEvent::StepFinished {
+            index,
+            status,
+            exit_code,
+            finished_at,
+        } => {
+            ci_store::mark_step_finished(
+                &state.store,
+                auth.job_id,
+                index,
+                status,
+                exit_code,
+                finished_at as i64,
+            )?;
+        }
+        ReportEvent::JobFinished {
+            status,
+            exit_code,
+            finished_at,
+        } => {
+            ci_store::finish_job(
+                &state.store,
+                auth.job_id,
+                status,
+                exit_code,
+                finished_at as i64,
+            )?;
+        }
+        ReportEvent::Heartbeat { .. } => {}
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn runner_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<CancelSignal>, ApiError> {
+    let auth = authenticate_job_token(&state, &headers).await?;
+    let cancel = ci_store::get_job(&state.store, auth.job_id)?
+        .map(|job| job.cancel_requested)
+        .unwrap_or(false);
+    Ok(Json(CancelSignal { cancel }))
+}
+
+async fn runner_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(_registration): Json<crate::ci::protocol::RunnerRegistration>,
+) -> Result<Json<Value>, ApiError> {
+    let _identity = authenticate_required(&state, &headers).await?;
+    Ok(Json(serde_json::json!({ "registered": true })))
 }

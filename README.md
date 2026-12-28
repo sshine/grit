@@ -7,6 +7,7 @@ Grit is a minimalist git forge with some enterprise features:
 - Fine-grained RBAC with short-lived, scoped JWTs: Control exactly what privileges a contributor gets.
 - GitOps-enforced: Change forge configuration via web, API, or git; it all propagates to a `_config` repo.
 - Configurable rules for branches, like force-push protection, branch-name rules, and so on.
+- CI workflows: GitHub/Forgejo-compatible YAML, Kubernetes `batch/v1` Jobs, and short-lived Whittle job tokens with attenuated delegation.
 - Auditable: track all forge config changes, and attach every action with an identity
 
 Grit's goal is to serve agentic software development, meaning:
@@ -48,7 +49,7 @@ flowchart LR
 - **Grit** keeps the registry of organisations and repositories, RBAC bindings, policy evaluation, audit events in SQLite, release metadata in SQLite with release asset files in an `assets/` directory beside the database, the `/api/v1` JSON API, the HTML read view (the repository overview renders the root `README.md` and a languages distribution sidebar counted with `clocr`), and a private gRPC client to Enroute.
 - **Scopes and bindings** combine by intersection. Token scopes cap what a call may do; policy bindings grant actions to subjects; ref patterns narrow both. Visibility presets expand into ordinary bindings rather than a separate visibility check.
 
-Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md](docs/rbac.md), [docs/config-repos.md](docs/config-repos.md) and [docs/domain-model.md](docs/domain-model.md). Deferred rule requirements are tracked in [docs/wishlist.md](docs/wishlist.md).
+Detailed references: [docs/architecture.md](docs/architecture.md), [docs/rbac.md](docs/rbac.md), [docs/config-repos.md](docs/config-repos.md), [docs/ci.md](docs/ci.md), [docs/whittle.md](docs/whittle.md) and [docs/domain-model.md](docs/domain-model.md). Deferred requirements are tracked in [docs/wishlist.md](docs/wishlist.md).
 
 ## Configuration repositories
 
@@ -97,12 +98,30 @@ against asset uploads/deletions, tag changes, deletion and moving back to draft,
 updates or deletions of the matching tag ref. Title, notes and prerelease state remain editable,
 and draft releases remain mutable.
 
+## CI and Whittle
+
+Grit CI runs workflows from `.grit/workflows/*.yml` as Kubernetes `batch/v1`
+Jobs, translating `.forgejo/workflows/` then `.github/workflows/` when no
+canonical workflow exists. A separate `grit-ci` daemon creates Jobs from the
+`[[runner]]` definitions in `_root/_config/config.toml`; `grit-runner` executes
+steps inside the Job. Job tokens are short-lived Whittle capability JWTs derived
+from workflow `permissions` and intersected with the triggering actor, with no
+PATs. Jobs receive read-only access to their trigger ref and default branch by
+default and can request same-repo actions or explicit cross-repository
+capabilities.
+
+Whittle is a standalone capability token service in `crates/whittle` with its
+own Helm chart (`charts/whittle`). Grit dynamically registers its capability
+schema with Whittle, accepts Whittle tokens as a resource server, and can
+attenuate tokens through Whittle's RFC 8693 token-exchange endpoint. See
+[docs/ci.md](docs/ci.md) and [docs/whittle.md](docs/whittle.md).
+
 ## Out of scope and later iterations
 
 - Pull requests and merge requests are **not** a feature.
 - A merge queue is a later feature where anyone with the right RBAC can enqueue a branch.
 - Issues, reviews and wikis are out of scope.
-- Packages and a container registry, search, webhooks, CI integration, the merge queue and a richer web UI belong to subsequent iterations.
+- CI secrets, artifacts, caches, status-check integration into rules, packages and a container registry, search, webhooks, the merge queue and a richer web UI belong to subsequent iterations.
 
 Deferred rule requirements and their Enroute constraints are in [docs/wishlist.md](docs/wishlist.md).
 
@@ -119,14 +138,14 @@ See [docs/architecture.md](docs/architecture.md) for request flows and Enroute d
 
 ## RBAC summary
 
-Actions are the only permissions: `org:read`, `org:manage`, `repo:create`, `repo:manage`, `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write` and `rule:manage`. Role presets are bundles of those actions and carry no rank or bypass. There is no admin role.
+Actions are the only permissions: `org:read`, `org:manage`, `repo:create`, `repo:manage`, `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `release:read`, `release:write`, `rule:manage`, `runner:exec` and `runner:manage`. Role presets are bundles of those actions and carry no rank or bypass. There is no admin role.
 
 | Preset | Actions |
 |---|---|
 | `reader` | `contents:read`, `release:read` |
-| `writer` | `contents:read`, `contents:write`, `release:read`, `release:write` |
-| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write`, `rule:manage` |
-| `owner` | all eleven actions |
+| `writer` | `contents:read`, `contents:write`, `release:read`, `release:write`, `runner:exec` |
+| `maintainer` | `contents:read`, `contents:write`, `ref:force`, `ref:delete`, `repo:manage`, `release:read`, `release:write`, `rule:manage`, `runner:exec` |
+| `owner` | all thirteen actions |
 
 ### Permission overview
 
@@ -458,7 +477,7 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 - There is no external Terraform/OpenTofu provider yet; the GitOps configuration repositories and TOML schema are the built-in interface.
 - There are no issues, pull requests, reviews or wikis. Releases support the lean GitHub-style core without discussions, reactions, immutable release attestations or generated source archives.
 - Release assets are streamed to disk beside SQLite and default to a 256 MiB per-asset upload limit; there is no resumable upload or object storage backend yet.
-- There is no package or container registry, search, webhooks, CI integration, merge queue or rich web UI yet.
+- There is no package or container registry, search, webhooks, merge queue or rich web UI yet; CI secrets, artifacts and caches are deferred.
 - `visible_refs` hides ref names, not objects. A caller who already knows a hidden object id can still fetch it; use a separate repository when secrecy must cover object ids.
 - SQLite supports a single Grit instance, and the Helm chart defaults to a single Enroute node.
 - Audit events are written to SQLite; there is no audit UI or export.

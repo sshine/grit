@@ -961,6 +961,12 @@ impl_wizard_projection! {
         gitops => Section::<GitopsSettings>::new("GitOps"),
         display => Section::<DisplaySettings>::new("Display"),
         site => Section::<SiteSettings>::new("Site"),
+        runner => CodeOnly::new(
+            "Runner definitions",
+            "Runner definitions for workflows, stored as [[runner]] entries in config.toml.",
+            "config.toml",
+            "runner",
+        ),
     }
 }
 
@@ -1085,7 +1091,7 @@ mod tests {
         );
         assert_eq!(
             RootConfigFile::TOML_FIELDS,
-            ["schema_version", "gitops", "display", "site"]
+            ["schema_version", "gitops", "display", "site", "runner"]
         );
         assert_eq!(OrgSettings::TOML_FIELDS, ["description"]);
         assert_eq!(RepoDefaults::TOML_FILE, "defaults.toml");
@@ -1125,6 +1131,9 @@ mod tests {
         assert!(html.contains("<h2>GitOps</h2>"));
         assert!(html.contains("<h2>Display</h2>"));
         assert!(html.contains("<h2>Site</h2>"));
+        assert!(html.contains(r#"data-field="runner""#));
+        assert!(html.contains("Code-only setting — edit as code"));
+        assert!(html.contains("runner"));
         assert!(html.contains(r#"name="gitops.allow_mutations""#));
         assert!(html.contains(r#"name="site.title""#));
         assert!(html.contains(r#"name="site.subtitle""#));

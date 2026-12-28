@@ -16,6 +16,10 @@ relationships and any term to avoid) in the same change; update
 `docs/rbac.md` for authorization changes and `docs/wishlist.md` for deferred
 features.
 
+When adding or changing a role preset or action, append
+`RolePresetMigration` entries and bump `CURRENT_SCHEMA_VERSION`; update
+`docs/rbac.md` and migrations tests.
+
 ## Deploying
 
 When asked to deploy, deploy the container image, not individual crates. Bump the

@@ -907,6 +907,11 @@ impl GitOps {
             .set_setting_string("site_subtitle", &bundle.config.site.subtitle)?;
         self.store
             .set_setting_string("site_description", &bundle.config.site.description)?;
+        let runner_definitions = serde_json::to_string(&bundle.config.runner).map_err(|error| {
+            GitOpsError::Config(format!("serialize runner definitions: {error}"))
+        })?;
+        self.store
+            .set_setting_string("runner_definitions", &runner_definitions)?;
         for org in &bundle.orgs {
             self.store.ensure_org(org)?;
         }
@@ -1666,6 +1671,10 @@ impl GitOps {
         if !repo_sidebar_explicit {
             defaults.display.repo_sidebar = current.config.display.repo_sidebar.clone();
         }
+        let runner_explicit = defaults_value.get("runner").is_some();
+        if !runner_explicit {
+            defaults.runner = current.config.runner.clone();
+        }
         let mut updated = BTreeMap::from([
             (
                 ROOT_CONFIG_FILE.to_string(),
@@ -1674,6 +1683,7 @@ impl GitOps {
                     gitops: defaults.gitops,
                     display: defaults.display,
                     site: current.config.site,
+                    runner: defaults.runner,
                 })
                 .map_err(GitOpsError::Config)?,
             ),

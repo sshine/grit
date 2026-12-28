@@ -52,6 +52,7 @@ flake-check:
 [group('deploy')]
 helm-lint:
     helm lint charts/grit
+    helm lint charts/whittle
 
 # Build the CLI for x86_64-linux and aarch64-linux, the Helm chart and the
 # container image archive, tag the commit, and publish a Grit release.

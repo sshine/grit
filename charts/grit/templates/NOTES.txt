@@ -47,3 +47,24 @@ Grit is deployed as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
 Enroute currently runs as a single node with role=both and a local bucket on
 its PVC. For production, point enroute.bucketUri at an object store and provide
 credentials through enroute.extraEnv or enroute.extraEnvFrom.
+{{- if .Values.whittle.url }}
+
+Whittle integration is enabled: Grit and grit-ci use {{ .Values.whittle.url }} as
+the internal base URL (issuer {{ default .Values.whittle.url .Values.whittle.issuer }})
+with client ID {{ .Values.whittle.clientId }}, audience {{ .Values.whittle.audience }},
+and client secret from Secret {{ include "grit.whittleSecretName" . }} key
+{{ .Values.whittle.clientSecretKey }}.
+{{- end }}
+{{- if .Values.ci.enabled }}
+
+Grit CI is enabled: the grit-ci sidecar shares the SQLite data volume and creates
+batch/v1 Jobs in {{ default .Release.Namespace .Values.ci.namespace }} using runner
+image {{ include "grit.runnerImage" . }}.
+{{- if .Values.ci.rbac.create }}
+ServiceAccount {{ include "grit.ciServiceAccountName" . }} is bound to a Role
+allowing only batch/jobs create, delete, get, list and watch in {{ .Release.Namespace }}.
+{{- end }}
+{{- if not .Values.whittle.url }}
+Note: grit-ci requires whittle.url at runtime.
+{{- end }}
+{{- end }}

@@ -51,6 +51,19 @@ impl ServerConfig {
             .map_err(|error| format!("parse Helm defaults {}: {error}", path.display()))
     }
 
+    pub async fn register_whittle_schema(&self) -> Result<(), String> {
+        let Some(config) = crate::whittle::WhittleConfig::from_env() else {
+            return Ok(());
+        };
+        let client = crate::whittle::WhittleClient::new(config)
+            .map_err(|error| format!("configure Whittle client: {error}"))?;
+        client
+            .register_schema(&crate::whittle::grit_capability_schema())
+            .await
+            .map_err(|error| format!("register Grit capability schema with Whittle: {error}"))?;
+        Ok(())
+    }
+
     pub fn build_state(&self) -> Result<AppState, String> {
         let store = Arc::new(
             Store::open(&self.database).map_err(|error| format!("open database: {error}"))?,
@@ -71,6 +84,19 @@ impl ServerConfig {
             self.oidc_roles_claim.clone(),
             self.oidc_groups_claim.clone(),
         ));
+        let verifier: Arc<dyn crate::auth::TokenVerifier> =
+            if let Some(whittle_config) = crate::whittle::WhittleConfig::from_env() {
+                let whittle = Arc::new(
+                    crate::whittle::WhittleVerifier::new(whittle_config)
+                        .map_err(|error| format!("configure Whittle verifier: {error}"))?,
+                );
+                Arc::new(crate::whittle::LayeredVerifier::new(
+                    verifier,
+                    Some(whittle),
+                ))
+            } else {
+                verifier
+            };
         let backend = Arc::new(
             EnrouteBackend::connect_lazy(&self.enroute_url)
                 .map_err(|error| format!("configure Enroute client: {error}"))?,

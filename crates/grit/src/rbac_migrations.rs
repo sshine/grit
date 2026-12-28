@@ -99,6 +99,40 @@ const RULES_OWNER: &[Action] = &[
     Action::RuleManage,
 ];
 
+const RUNNER_WRITER: &[Action] = &[
+    Action::ContentsRead,
+    Action::ContentsWrite,
+    Action::ReleaseRead,
+    Action::ReleaseWrite,
+    Action::RunnerExec,
+];
+const RUNNER_MAINTAINER: &[Action] = &[
+    Action::ContentsRead,
+    Action::ContentsWrite,
+    Action::RefForce,
+    Action::RefDelete,
+    Action::RepoManage,
+    Action::ReleaseRead,
+    Action::ReleaseWrite,
+    Action::RuleManage,
+    Action::RunnerExec,
+];
+const RUNNER_OWNER: &[Action] = &[
+    Action::OrgRead,
+    Action::OrgManage,
+    Action::RepoCreate,
+    Action::RepoManage,
+    Action::ContentsRead,
+    Action::ContentsWrite,
+    Action::RefForce,
+    Action::RefDelete,
+    Action::ReleaseRead,
+    Action::ReleaseWrite,
+    Action::RuleManage,
+    Action::RunnerExec,
+    Action::RunnerManage,
+];
+
 /// Ordered role-preset migrations. Append new entries; never edit old ones.
 pub const ROLE_PRESET_MIGRATIONS: &[RolePresetMigration] = &[
     RolePresetMigration {
@@ -136,6 +170,24 @@ pub const ROLE_PRESET_MIGRATIONS: &[RolePresetMigration] = &[
         role: "owner",
         from: NEW_OWNER,
         to: RULES_OWNER,
+    },
+    RolePresetMigration {
+        id: "2026-12-runner-actions-writer",
+        role: "writer",
+        from: NEW_WRITER,
+        to: RUNNER_WRITER,
+    },
+    RolePresetMigration {
+        id: "2026-12-runner-actions-maintainer",
+        role: "maintainer",
+        from: RULES_MAINTAINER,
+        to: RUNNER_MAINTAINER,
+    },
+    RolePresetMigration {
+        id: "2026-12-runner-actions-owner",
+        role: "owner",
+        from: RULES_OWNER,
+        to: RUNNER_OWNER,
     },
 ];
 
@@ -314,9 +366,9 @@ mod tests {
             actual.dedup();
             actual == set(actions)
         };
-        assert!(has_bundle("user:owner", RULES_OWNER));
-        assert!(has_bundle("user:maintainer", RULES_MAINTAINER));
-        assert!(has_bundle("user:writer", NEW_WRITER));
+        assert!(has_bundle("user:owner", RUNNER_OWNER));
+        assert!(has_bundle("user:maintainer", RUNNER_MAINTAINER));
+        assert!(has_bundle("user:writer", RUNNER_WRITER));
         assert!(has_bundle("user:reader", NEW_READER));
         assert!(has_bundle(
             "user:manual",
@@ -334,7 +386,7 @@ mod tests {
             .map(|binding| binding.action.clone())
             .collect::<Vec<_>>();
         assert_eq!(actual, {
-            let mut expected = sorted_actions(NEW_WRITER);
+            let mut expected = sorted_actions(RUNNER_WRITER);
             expected.sort();
             expected
         });
@@ -348,7 +400,7 @@ mod tests {
             .map(|binding| binding.action.clone())
             .collect::<Vec<_>>();
         assert_eq!(actual, {
-            let mut expected = sorted_actions(RULES_OWNER);
+            let mut expected = sorted_actions(RUNNER_OWNER);
             expected.sort();
             expected
         });

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/grit", "crates/whittle"]
+members = ["crates/grit", "crates/grit-runner", "crates/whittle"]
 resolver = "2"
 
 [workspace.package]
@@ -29,12 +29,13 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 schemars = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 sfv = "0.16"
 sha2 = "0.11"
 similar = { version = "2.7", default-features = false, features = ["text"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "fs", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "1.2"
 tonic = "0.14"

@@ -4,6 +4,7 @@ Grit is split into three parties:
 
 - **ZITADEL** issues OIDC access tokens for humans, services and agents. Grit validates those tokens and never issues credentials.
 - **Enroute** stores Git objects and refs and terminates Git smart HTTP connections over HTTPS. Grit talks to Enroute's gRPC API on a private network; Git clients only talk to Enroute's Git listener.
+- **Whittle** (a separate crate and Helm chart, not a ZITADEL replacement) issues short-lived, attenuable capability JWTs for workflows and agents. Grit registers its capability schema with Whittle, like `grit:repo:<org>/<repo>:<action>?ref=<pattern>`, and accepts Whittle tokens as a resource server. ZITADEL still authenticates humans; Whittle tokens carry job/sub-agent authority and can be delegated to a strict subset via RFC 8693 token exchange.
 - **Grit** owns the registry of organisations and repositories, RBAC bindings, policy evaluation, audit records, the HTTP JSON API, the HTML read view and the hook endpoint.
 
 The Enroute protocol definitions are vendored under `proto/enroute/` with `proto/ENROUTE-LICENSE`, and `crates/grit/build.rs` compiles them for the tonic client and hook messages.
@@ -20,7 +21,18 @@ SQLite tables in Grit:
 - `releases` — release id, repository id, tag name, title, body, draft/prerelease flags, resolved target commit, author subject/name and timestamps.
 - `release_assets` — release id, name, label, content type, size, SHA-256, internal storage file name, download count and timestamps. Asset bytes live in an `assets/` directory beside the SQLite database (`GRIT_DATABASE` parent) and are streamed on upload/download; deleting a repository, release or asset removes its files.
 - `audit_events` — issuer, subject, client id, scopes, `jti`, delegator, resource, action, refname, decision and reason.
+- `workflow_runs`, `workflow_jobs`, `workflow_steps` and `workflow_logs` — CI workflow runs, their jobs/steps and streamed log lines. Job rows retain the job-token `jti` so the `grit-ci` daemon can revoke short-lived Whittle tokens when jobs finish or are cancelled.
 - `repo_languages` — latest cached language distribution per repository with the scanned commit id, JSON counts and code-line percentages. Reads render this cache immediately and refresh stale snapshots with one background `clocr` scan per repository.
+
+## Whittle and capability tokens
+
+Grit's OIDC verifier handles ZITADEL tokens. When `GRIT_WHITTLE_URL` is configured, Grit wraps it in a layered verifier that also validates Whittle-issued capability JWTs against Whittle's JWKS and checks revocation through `/oauth/introspect`. Whittle capabilities are represented in an `Identity`'s `scopes` with a `cap:` prefix so the existing token-scope plumbing carries them without changing the Identity wire shape. `Policy::evaluate` recognizes capability tokens and requires a matching capability for the requested action, resource and ref; bindings and ZITADEL scopes do not apply to them. Git hooks use the same verifier, so a job token with `contents:write` on a ref can push with no PAT.
+
+Grit registers its capability schema with Whittle at startup (`PUT /api/v1/services/{name}/schema`). The `grit-ci` daemon issues job tokens through `POST /api/v1/issue` with the job's stored capabilities intersected with the triggering actor, injects the token into the prepared Job, and revokes it by `jti` after completion. See [ci.md](ci.md) and [whittle.md](whittle.md).
+
+## CI execution
+
+Push hooks on non-config repositories read `.grit/workflows/` (falling back to `.forgejo/` and `.github/`) at the pushed commit and create workflow runs for matching workflows. Manual dispatch, rerun and cancel go through the `runner:exec` action. The `grit-ci` daemon polls queued jobs, enforces runner-definition labels/capacity/timeouts, creates `batch/v1` Jobs and deletes them on cancellation. Each Job runs `grit-runner`, which claims its assignment from Grit using the job token, executes built-in checkout and shell steps, streams logs and reports step/job statuses; job tokens authorize both the Grit API and Git.
 
 Enroute stores Git objects and refs. Grit requests `RepositoryService` create/delete/set-default-branch, `RefService` list refs, and `ObjectService` list commits, list tree, get object and diff commit. Blob reads are capped at 8 MiB.
 

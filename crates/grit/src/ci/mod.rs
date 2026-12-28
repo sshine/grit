@@ -1,0 +1,47 @@
+//! Grit CI: workflow format, GitHub/Forgejo translation, job-token permission
+//! derivation and the runner protocol.
+//!
+//! Canonical vocabulary (see `docs/domain-model.md`): a **workflow** describes
+//! **jobs** made of **steps**; a **runner definition** matches jobs by labels;
+//! an execution is a **workflow run**; a job receives a **job token** whose
+//! grants are Whittle capability strings derived from Grit **actions** (not
+//! "capabilities"). The YAML key `capabilities:` is only the explicit escape
+//! hatch for cross-repository Whittle capability grants.
+
+pub mod permissions;
+pub mod protocol;
+pub mod store;
+pub mod translate;
+pub mod trigger;
+pub mod workflow;
+
+pub use permissions::{
+    ALLOWED_ACTIONS, DELEGATION_CAPABILITY, Grant, GrantTarget, JobCapabilityInput,
+    PermissionsSpec, RepoRef, default_permissions, derive_job_capabilities, is_known_action,
+    is_ref_scoped_action, parse_grant_element, parse_permissions_value,
+};
+pub use protocol::{
+    CancelSignal, ClaimRequest, ClaimResponse, JobAssignment, JobReport, JobStatus, LogStream,
+    RUNNER_CANCEL_PATH, RUNNER_CLAIM_PATH, RUNNER_REGISTER_PATH, RUNNER_REPORT_PATH, ReportEvent,
+    ResolvedStep, RunStatus, RunnerRegistration, Status, StepStatus, resolve_steps,
+    resolve_workflow_steps, substitute_matrix,
+};
+pub use store::{
+    CreateRunInput, JobDetail, JobRecord, LaunchableJob, LogLine, NewJob, RunDetail, RunFilters,
+    RunRecord, RunningJobState, StepRecord, StoredJobSpec, TerminalJob, append_log,
+    assignment_for_job, cancel_run, clear_k8s_job_name, create_run, finish_job, get_job,
+    get_job_detail, get_job_spec, get_run, get_run_detail, get_run_detail_with_logs,
+    jobs_to_cancel, launchable_jobs, list_job_logs, list_job_steps, list_jobs_needing_cancel,
+    list_run_jobs, list_runs, mark_blocked_dependents, mark_job_running, mark_job_timed_out,
+    mark_step_finished, mark_step_started, running_jobs, terminal_jobs, unix_now,
+};
+pub use translate::{DiscoveredWorkflow, WorkflowDialect, discover_workflows, translate_workflow};
+pub use trigger::{
+    create_run_for_workflow, filter_capabilities_for_identity, read_workflow_files, rerun_run,
+    trigger_manual, trigger_push,
+};
+pub use workflow::{
+    CANONICAL_CHECKOUT, JobSpec, PushFilter, StepSpec, Triggers, Workflow, WorkflowError,
+    expand_matrix, glob_match, is_builtin_checkout, is_safe_identifier, parse_workflow,
+    parse_workflow_value,
+};

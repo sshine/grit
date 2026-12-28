@@ -12,7 +12,9 @@ prefer the canonical term below and treat the other word as a bug.
   are the only permissions; there is no admin role and no implicit ordering
   between actions. The current actions are `org:read`, `org:manage`,
   `repo:create`, `repo:manage`, `contents:read`, `contents:write`, `ref:force`,
-  `ref:delete`, `release:read`, `release:write` and `rule:manage`.
+  `ref:delete`, `release:read`, `release:write`, `rule:manage`, `runner:exec`
+  and `runner:manage`. `runner:exec` dispatches, reruns and cancels workflow
+  runs; `runner:manage` manages runner definitions.
 - **binding** — A grant of one action to one subject, optionally scoped to a
   repository and/or a ref pattern. A binding is `subject + action + optional
   ref pattern` (plus its organisation/repository scope and origin).
@@ -125,12 +127,40 @@ prefer the canonical term below and treat the other word as a bug.
   repository's default branch when the rule targets it; commit-metadata
   allowlists check commits introduced by branch pushes. The action that manages
   rules is `rule:manage`. Use **rule** consistently for this object.
+- **runner** — A configured workflow execution target, described by a
+  **runner definition** in `_root/_config/config.toml` under `[[runner]]`. A
+  runner definition maps `runs-on` labels to the container image, pull policy,
+  privilege setting, CPU/memory requests and limits, capacity, timeout and
+  environment that the Grit CI daemon uses to create Kubernetes Jobs for
+  matching jobs. Use **runner** for the execution target and **runner
+  definition** for its configuration entry.
+- **workflow** — A YAML workflow definition stored in `.grit/workflows/*.yml`
+  in a repository. `.forgejo/workflows/` and `.github/workflows/` are fallback
+  locations whose GitHub/Forgejo-style workflow YAML is translated into Grit
+  vocabulary. Use **workflow** for the definition, not
+  "pipeline" or "CI config"; managing runner definitions uses `runner:manage`,
+  and dispatching, rerunning or cancelling runs uses `runner:exec`.
+- **workflow run** — One execution of a workflow, triggered by a push, a tag
+  or a manual dispatch. A workflow run contains one or more **jobs**; it can be
+  dispatched, rerun or cancelled with `runner:exec`.
+- **job** — One unit of work in a workflow run, selected for a **runner** by its
+  `runs-on` labels. Each job executes its **steps** in the runner's container
+  and receives a **job token**.
+- **step** — One command or action inside a job, executed in order on the job's
+  runner.
+- **job token** — A short-lived Whittle-issued JWT scoped to one job, used by
+  workflow steps to authenticate Grit and Enroute operations. The canonical
+  term is **job token**, not "job capability token" or "CI token".
 
 ## Terms to avoid and their canonical replacements
 
 | Avoid / casual term | Use |
 |---|---|
 | capability (for a permission string or scope grant) | **action** (for `contents:write`, `rule:manage`, etc.) or **scope** (for the token scope that allows actions) |
+| `ci:` actions such as `ci:run` or `ci:manage` | **`runner:` actions** (`runner:exec`, `runner:manage`) |
+| job capability token, CI token | **job token** |
+| pipeline, CI config | **workflow** |
+| CI run, build | **workflow run** |
 | ruleset, ref rule, ref guard | **rule** |
 | permission bundle / role (as a stored set of actions) | **role preset** |
 | visibility mode / visibility policy | **visibility preset** |
@@ -140,8 +170,10 @@ prefer the canonical term below and treat the other word as a bug.
 
 Pull requests and merge requests are **not** a Grit feature currently; refer to
 them only when describing deferred work in `docs/wishlist.md`. Likewise issues,
-reviews, wikis, webhooks, a merge queue, CI/status checks and a package/container
-registry are out of scope or deferred, not existing entities.
+reviews, wikis, webhooks, a merge queue, commit status checks and a
+package/container registry are out of scope or deferred, not existing entities.
+Workflows, workflow runs, jobs, steps and runner definitions are the CI/Whittle
+entities described above.
 
 ## Extending this model
 

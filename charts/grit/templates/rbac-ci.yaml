@@ -1,0 +1,45 @@
+{{- if and .Values.ci.enabled .Values.ci.rbac.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "grit.ciServiceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "grit.fullname" . }}-ci
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+rules:
+  # grit-ci only manages batch/v1 Jobs; it needs no pod, log or secret access.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "grit.fullname" . }}-ci
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "grit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "grit.fullname" . }}-ci
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "grit.ciServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -47,7 +47,8 @@ Reject pushes containing commits without a verified signature.
 These GitHub-like requirements depend on features Grit does not currently have.
 They remain future rule candidates once the underlying features exist; Enroute
 currently exposes git refs, objects and commits only, so none of the underlying
-review, deployment, CI, scan or coverage data exists in Grit or Enroute yet:
+review, deployment, commit status, scan or coverage data exists in Grit or
+Enroute yet:
 
 - **Pull request before merging** — needs pull requests (not a Grit feature;
   currently out of scope).
@@ -73,3 +74,33 @@ review, deployment, CI, scan or coverage data exists in Grit or Enroute yet:
   commands in `pre_receive` with `pre_receive_mode = objects` and inspect
   introduced commits through `ListCommits`, so more composable checks need no
   Enroute extension; checks needing new repository data would.
+
+## Whittle and distributed authority
+
+Deferred ideas for running workflows through Whittle and handing out authority
+to jobs without weakening Grit's single authorization model:
+
+- **ZITADEL subject-token exchange at Whittle** — Exchange a user's OIDC
+  subject token at Whittle for a short-lived job token so workflow runs can act
+  on behalf of the triggering user with narrowed scope and a delegator claim,
+  instead of sharing long-lived service credentials.
+- **Kubernetes ServiceAccount projected-token/OIDC bootstrap identity for
+  runners and jobs** — Use projected ServiceAccount tokens as the bootstrap
+  identity when the CI control plane starts a runner or job, then exchange
+  them for a job-scoped token; keep the bootstrap credential separate from
+  Grit actions and scopes.
+- **Distributed trace IDs across the whole app for auditing** — Propagate a
+  trace ID from HTTP/API requests through GitOps commits, workflow runs, jobs,
+  Whittle calls and audit events so an action can be followed across
+  components.
+- **Security-audit review of revocation verification and caching** — Review how
+  job tokens and bindings are revoked, how verification results are cached, and
+  the cache lifetime and failure modes before treating caching as a
+  performance lever.
+- **Optional sender-bound tokens (DPoP/cnf)** — Support DPoP or confirmation
+  (`cnf`) claims to bind a job token to the holder's key, as an optional
+  hardening step beyond bearer tokens.
+- **Poly-repo permission bundles as future sugar** — If repeated multi-repo
+  role-preset grants become common, add a bundle expansion as a convenience
+  over ordinary bindings; it must not become a second authorization concept.
+  Keep explicit bindings and named actions as the canonical model.

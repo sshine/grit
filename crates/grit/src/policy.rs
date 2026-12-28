@@ -19,6 +19,27 @@ impl Policy {
         repo: Option<&RepoRecord>,
         refname: Option<&str>,
     ) -> Result<(), String> {
+        // Whittle capability tokens carry their own attenuated grants. A
+        // capability token is checked directly against the requested action,
+        // resource and ref; Grit bindings and ZITADEL scopes do not apply.
+        if let Some(capabilities) = crate::whittle::capabilities_from_scopes(&identity.scopes) {
+            if crate::whittle::capability_grants(
+                &capabilities,
+                action.as_str(),
+                org,
+                repo.map(|record| record.name.as_str()),
+                refname,
+            ) {
+                return Ok(());
+            }
+            return Err(format!(
+                "Token capability does not allow the action `{action}` for {}{}. \
+                 Delegate a capability that includes this action instead.",
+                resource_name(org, repo),
+                ref_suffix(refname)
+            ));
+        }
+
         if !identity.anonymous
             && !scope_allows(
                 &identity.scopes,
@@ -67,6 +88,15 @@ impl Policy {
         repo: Option<&str>,
         refname: Option<&str>,
     ) -> bool {
+        if let Some(capabilities) = crate::whittle::capabilities_from_scopes(&identity.scopes) {
+            return crate::whittle::capability_grants(
+                &capabilities,
+                action.as_str(),
+                org,
+                repo,
+                refname,
+            );
+        }
         identity.anonymous || scope_allows(&identity.scopes, action, org, repo, refname)
     }
 
@@ -182,7 +212,7 @@ fn single_scope_allows(
         return action == Action::OrgRead;
     }
     if scope == "org:manage" {
-        return action == Action::OrgManage;
+        return matches!(action, Action::OrgManage | Action::RunnerManage);
     }
     if scope == "repo:create" {
         return action == Action::RepoCreate;
@@ -199,7 +229,8 @@ fn single_scope_allows(
             return false;
         }
         return scope_suffix == "read" && action == Action::OrgRead
-            || scope_suffix == "manage" && action == Action::OrgManage;
+            || scope_suffix == "manage"
+                && matches!(action, Action::OrgManage | Action::RunnerManage);
     }
 
     let Some(repo_scope) = scope.strip_prefix("repo:") else {
@@ -215,6 +246,7 @@ fn single_scope_allows(
                     | Action::ContentsWrite
                     | Action::ReleaseRead
                     | Action::ReleaseWrite
+                    | Action::RunnerExec
             ),
             "maintain" => matches!(
                 action,
@@ -225,6 +257,7 @@ fn single_scope_allows(
                     | Action::ReleaseRead
                     | Action::ReleaseWrite
                     | Action::RuleManage
+                    | Action::RunnerExec
             ),
             "manage" => matches!(
                 action,
@@ -265,6 +298,7 @@ fn scope_grants(scope_part: &str, action: Action) -> bool {
                 | Action::ContentsWrite
                 | Action::ReleaseRead
                 | Action::ReleaseWrite
+                | Action::RunnerExec
         ),
         "maintain" => matches!(
             action,
@@ -275,6 +309,7 @@ fn scope_grants(scope_part: &str, action: Action) -> bool {
                 | Action::ReleaseRead
                 | Action::ReleaseWrite
                 | Action::RuleManage
+                | Action::RunnerExec
         ),
         "manage" => matches!(
             action,
@@ -394,6 +429,61 @@ mod tests {
             Some("refs/heads/main"),
         );
         assert!(decision.is_err());
+    }
+
+    #[test]
+    fn capability_tokens_authorize_directly_and_enforce_ref_bounds() {
+        let job = identity(
+            "job:7",
+            &[
+                "cap:grit:repo:acme/widget:contents:read?ref=refs/heads/main",
+                "cap:grit:repo:acme/widget:contents:write?ref=refs/heads/feature/*",
+            ],
+        );
+        assert!(
+            Policy::evaluate(
+                &job,
+                &[],
+                Action::ContentsRead,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main"),
+            )
+            .is_ok()
+        );
+        assert!(
+            Policy::evaluate(
+                &job,
+                &[],
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/feature/x"),
+            )
+            .is_ok()
+        );
+        assert!(
+            Policy::evaluate(
+                &job,
+                &[],
+                Action::ContentsWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main"),
+            )
+            .is_err()
+        );
+        assert!(
+            Policy::evaluate(
+                &job,
+                &[],
+                Action::ReleaseWrite,
+                "acme",
+                Some(&repo()),
+                Some("refs/heads/main"),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -649,6 +739,88 @@ mod tests {
                 None
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn runner_actions_follow_writer_maintainer_and_org_manage_scopes() {
+        for scope in ["repo:write", "repo:maintain"] {
+            assert!(
+                Policy::scope_allows(&[scope.to_string()], Action::RunnerExec, "acme", None, None),
+                "{scope} should allow runner:exec"
+            );
+            assert!(
+                !Policy::scope_allows(
+                    &[scope.to_string()],
+                    Action::RunnerManage,
+                    "acme",
+                    None,
+                    None
+                ),
+                "{scope} should not allow runner:manage"
+            );
+        }
+        for scope in [
+            "repo:acme/widget:write",
+            "repo:acme/widget:maintain",
+            "repo:acme/widget:runner:exec",
+        ] {
+            assert!(
+                Policy::scope_allows(
+                    &[scope.to_string()],
+                    Action::RunnerExec,
+                    "acme",
+                    Some("widget"),
+                    None
+                ),
+                "{scope} should allow runner:exec on acme/widget"
+            );
+        }
+        assert!(
+            !Policy::scope_allows(
+                &["repo:acme/widget:write".to_string()],
+                Action::RunnerExec,
+                "acme",
+                Some("other"),
+                None
+            ),
+            "repository-specific runner:exec scope stays within its repository"
+        );
+        for scope in [
+            "org:manage",
+            "org:acme:manage",
+            "runner:manage",
+            "runner:exec",
+        ] {
+            let action = if scope == "runner:exec" {
+                Action::RunnerExec
+            } else {
+                Action::RunnerManage
+            };
+            assert!(
+                Policy::scope_allows(&[scope.to_string()], action, "acme", None, None),
+                "{scope} should allow {action}"
+            );
+        }
+        assert!(
+            !Policy::scope_allows(
+                &["org:acme:manage".to_string()],
+                Action::RunnerManage,
+                "other",
+                None,
+                None
+            ),
+            "organisation-scoped runner:manage stays within its organisation"
+        );
+        assert!(
+            !Policy::scope_allows(
+                &["repo:manage".to_string()],
+                Action::RunnerManage,
+                "acme",
+                None,
+                None
+            ),
+            "repo:manage is repository settings scope, not runner definition management"
         );
     }
 

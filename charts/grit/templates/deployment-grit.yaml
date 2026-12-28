@@ -32,12 +32,23 @@ spec:
         {{- if .Values.hookKeys.create }}
         checksum/hook-keys: {{ include (print $.Template.BasePath "/secret-hook-keys.yaml") . | sha256sum }}
         {{- end }}
+        {{- if .Values.whittle.createSecret }}
+        checksum/whittle-secret: {{ include (print $.Template.BasePath "/secret-whittle.yaml") . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- if and .Values.ci.enabled (or .Values.ci.rbac.create .Values.ci.serviceAccountName) }}
+      serviceAccountName: {{ include "grit.ciServiceAccountName" . }}
+      {{- else }}
       serviceAccountName: {{ include "grit.serviceAccountName" . }}
+      {{- end }}
+      {{- if .Values.ci.enabled }}
+      automountServiceAccountToken: false
+      {{- else }}
       automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -91,6 +102,9 @@ spec:
               value: /etc/grit/defaults/defaults.toml
             - name: GRIT_LOG
               value: {{ .Values.grit.logLevel | quote }}
+            {{- if .Values.whittle.url }}
+            {{- include "grit.whittleEnv" . | nindent 12 }}
+            {{- end }}
             {{- with .Values.grit.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -120,6 +134,41 @@ spec:
             {{- with .Values.grit.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+        {{- if .Values.ci.enabled }}
+        - name: grit-ci
+          image: {{ include "grit.ciImage" . }}
+          imagePullPolicy: {{ .Values.ci.image.pullPolicy }}
+          env:
+            - name: GRIT_DATABASE
+              value: {{ .Values.grit.databasePath | quote }}
+            - name: GRIT_CI_NAMESPACE
+              value: {{ default .Release.Namespace .Values.ci.namespace | quote }}
+            - name: GRIT_RUNNER_IMAGE
+              value: {{ include "grit.runnerImage" . | quote }}
+            - name: GRIT_PUBLIC_URL
+              value: {{ required "grit.publicUrl is required" .Values.grit.publicUrl | quote }}
+            - name: GRIT_CI_POLL_SECONDS
+              value: {{ .Values.ci.pollSeconds | toString | quote }}
+            - name: GRIT_LOG
+              value: {{ .Values.grit.logLevel | quote }}
+            {{- if .Values.whittle.url }}
+            {{- include "grit.whittleEnv" . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.ci.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.ci.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/grit
+            - name: tmp
+              mountPath: /tmp
+            # Projected token for the CI ServiceAccount, mounted only here so
+            # the grit container stays tokenless.
+            - name: ci-kube-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -144,6 +193,26 @@ spec:
             defaultMode: 0440
         - name: tmp
           emptyDir: {}
+        {{- if .Values.ci.enabled }}
+        - name: ci-kube-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
+        {{- end }}
         {{- with .Values.grit.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

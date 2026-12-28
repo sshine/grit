@@ -55,6 +55,8 @@ impl Store {
                 .map_err(|error| StoreError::Invalid(format!("create database dir: {error}")))?;
         }
         let connection = Connection::open(path)?;
+        let _ = connection.pragma_update(None, "journal_mode", "WAL");
+        let _ = connection.pragma_update(None, "busy_timeout", 5000);
         let store = Self {
             connection: Mutex::new(connection),
         };
@@ -182,6 +184,75 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS release_assets_release_id
                 ON release_assets(release_id);
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                run_number INTEGER NOT NULL,
+                workflow_path TEXT NOT NULL,
+                workflow_name TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                event TEXT NOT NULL,
+                ref_name TEXT NOT NULL,
+                ref_short TEXT NOT NULL,
+                commit_sha TEXT NOT NULL,
+                actor_subject TEXT NOT NULL,
+                actor_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                trace_id TEXT NOT NULL,
+                UNIQUE(repo_id, run_number)
+            );
+            CREATE INDEX IF NOT EXISTS workflow_runs_repo_id
+                ON workflow_runs(repo_id);
+            CREATE TABLE IF NOT EXISTS workflow_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+                job_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                runs_on_json TEXT NOT NULL,
+                needs_json TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                matrix_json TEXT,
+                runner_id TEXT,
+                k8s_job_name TEXT,
+                token_jti TEXT,
+                queued_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                exit_code INTEGER,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(run_id, job_key)
+            );
+            CREATE INDEX IF NOT EXISTS workflow_jobs_run_id
+                ON workflow_jobs(run_id);
+            CREATE INDEX IF NOT EXISTS workflow_jobs_status
+                ON workflow_jobs(status);
+            CREATE TABLE IF NOT EXISTS workflow_steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL REFERENCES workflow_jobs(id) ON DELETE CASCADE,
+                step_index INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                exit_code INTEGER,
+                UNIQUE(job_id, step_index)
+            );
+            CREATE TABLE IF NOT EXISTS workflow_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL REFERENCES workflow_jobs(id) ON DELETE CASCADE,
+                step_index INTEGER,
+                stream TEXT NOT NULL,
+                line TEXT NOT NULL,
+                ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS workflow_logs_job_id
+                ON workflow_logs(job_id);
             ",
         )?;
         ensure_column(
@@ -411,7 +482,7 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.connection
             .lock()
             .map_err(|_| StoreError::Invalid("database lock poisoned".to_string()))

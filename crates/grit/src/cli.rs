@@ -80,6 +80,9 @@ enum Command {
     Release(ReleaseArgs),
     /// Manage repository rules.
     Rules(RulesArgs),
+    /// Inspect and control CI workflow runs.
+    #[command(name = "ci")]
+    Ci(CiArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -649,6 +652,80 @@ enum RulesCommand {
     },
 }
 
+#[derive(clap::Args, Debug)]
+struct CiArgs {
+    #[command(subcommand)]
+    command: CiCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CiCommand {
+    /// List workflow runs for a repository.
+    List {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Dispatch a workflow at a ref (requires `runner:exec`).
+    Run {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        /// Workflow path, name or file stem. Omit to dispatch all manually dispatchable workflows.
+        #[arg(long)]
+        workflow: Option<String>,
+        /// Branch, tag or full ref; defaults to the default branch.
+        #[arg(long)]
+        git_ref: Option<String>,
+    },
+    /// Show one workflow run with jobs and steps as JSON.
+    View {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        run_id: i64,
+    },
+    /// Print a job's log lines (defaults to the first job of the run).
+    Logs {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        run_id: i64,
+        #[arg(long)]
+        job: Option<i64>,
+    },
+    /// Cancel a queued or running workflow run (requires `runner:exec`).
+    Cancel {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        run_id: i64,
+    },
+    /// Re-run all jobs of a workflow run at the same commit (requires `runner:exec`).
+    Rerun {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        repo: String,
+        run_id: i64,
+    },
+}
+
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -679,6 +756,27 @@ fn init_tracing() {
 async fn run_serve(args: ServeArgs) -> Result<()> {
     init_tracing();
     let config = args.into_config()?;
+    if std::env::var("GRIT_WHITTLE_URL").is_ok() {
+        let mut last_error = None;
+        for attempt in 1..=20 {
+            match config.register_whittle_schema().await {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    if attempt == 20 {
+                        last_error = Some(error);
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            tracing::warn!(%error, "could not register Grit capability schema with Whittle");
+        }
+    }
     let bind = config.bind;
     let bootstrap = config.bootstrap_config().map_err(|error| anyhow!(error))?;
     let state = config
@@ -1753,6 +1851,7 @@ async fn run_api(server: &str, allow_config_mutations: bool, command: Command) -
         }
         Command::Release(args) => run_release(&client, args).await,
         Command::Rules(args) => run_rules(&client, args).await,
+        Command::Ci(args) => run_ci(&client, args).await,
         Command::Serve(_)
         | Command::Login(_)
         | Command::Token(_)
@@ -2072,6 +2171,138 @@ async fn run_rules(client: &ApiClient, args: RulesArgs) -> Result<()> {
                     false,
                 )
                 .await
+        }
+    }
+}
+
+fn ci_runs_segments<'a>(org: &'a str, repo: &'a str) -> Vec<&'a str> {
+    vec!["api", "v1", "orgs", org, "repos", repo, "runs"]
+}
+
+async fn run_ci(client: &ApiClient, args: CiArgs) -> Result<()> {
+    match args.command {
+        CiCommand::List {
+            org,
+            repo,
+            status,
+            event,
+            branch,
+            workflow,
+            actor,
+        } => {
+            let segments = ci_runs_segments(&org, &repo);
+            let mut query: Vec<(&str, String)> = Vec::new();
+            if let Some(value) = status {
+                query.push(("status", value));
+            }
+            if let Some(value) = event {
+                query.push(("event", value));
+            }
+            if let Some(value) = branch {
+                query.push(("branch", value));
+            }
+            if let Some(value) = workflow {
+                query.push(("workflow", value));
+            }
+            if let Some(value) = actor {
+                query.push(("actor", value));
+            }
+            client
+                .send(Method::GET, &segments, &query, None, false)
+                .await
+        }
+        CiCommand::Run {
+            org,
+            repo,
+            workflow,
+            git_ref,
+        } => {
+            let segments = ci_runs_segments(&org, &repo);
+            let mut body = Map::new();
+            if let Some(workflow) = workflow {
+                body.insert("workflow".to_string(), json!(workflow));
+            }
+            if let Some(reference) = git_ref {
+                body.insert("ref".to_string(), json!(reference));
+            }
+            client
+                .send(
+                    Method::POST,
+                    &segments,
+                    &[],
+                    Some(Value::Object(body)),
+                    false,
+                )
+                .await
+        }
+        CiCommand::View { org, repo, run_id } => {
+            let mut segments = ci_runs_segments(&org, &repo);
+            let id = run_id.to_string();
+            segments.push(&id);
+            client.send(Method::GET, &segments, &[], None, false).await
+        }
+        CiCommand::Logs {
+            org,
+            repo,
+            run_id,
+            job,
+        } => {
+            let mut base = ci_runs_segments(&org, &repo);
+            let id = run_id.to_string();
+            base.push(&id);
+            let job_id = match job {
+                Some(job_id) => job_id,
+                None => {
+                    let detail = client
+                        .request_json(Method::GET, &base, &[], None)
+                        .await?
+                        .ok_or_else(|| anyhow!("run detail returned no body"))?;
+                    detail
+                        .get("jobs")
+                        .and_then(Value::as_array)
+                        .and_then(|jobs| {
+                            jobs.iter().find_map(|job| {
+                                job.get("job")
+                                    .and_then(|value| value.get("id"))
+                                    .or_else(|| job.get("id"))
+                                    .and_then(Value::as_i64)
+                            })
+                        })
+                        .ok_or_else(|| anyhow!("run has no jobs"))?
+                }
+            };
+            let job_id = job_id.to_string();
+            let mut logs_segments = base.clone();
+            logs_segments.extend(["jobs", &job_id, "logs"]);
+            let response = client
+                .request_json(Method::GET, &logs_segments, &[], None)
+                .await?
+                .ok_or_else(|| anyhow!("logs returned no body"))?;
+            let mut stdout = std::io::stdout().lock();
+            if let Some(logs) = response.get("logs").and_then(Value::as_array) {
+                for log in logs {
+                    let line = log.get("line").and_then(Value::as_str).unwrap_or_default();
+                    writeln!(stdout, "{line}")?;
+                }
+            } else {
+                let pretty = serde_json::to_string_pretty(&response)?;
+                writeln!(stdout, "{pretty}")?;
+            }
+            Ok(())
+        }
+        CiCommand::Cancel { org, repo, run_id } => {
+            let mut segments = ci_runs_segments(&org, &repo);
+            let id = run_id.to_string();
+            segments.push(&id);
+            segments.push("cancel");
+            client.send(Method::POST, &segments, &[], None, false).await
+        }
+        CiCommand::Rerun { org, repo, run_id } => {
+            let mut segments = ci_runs_segments(&org, &repo);
+            let id = run_id.to_string();
+            segments.push(&id);
+            segments.push("rerun");
+            client.send(Method::POST, &segments, &[], None, false).await
         }
     }
 }

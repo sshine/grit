@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod ci;
 pub mod cli;
 pub mod config;
 pub mod config_files;
@@ -20,3 +21,4 @@ pub mod server;
 pub mod settings_schema;
 pub mod store;
 pub mod webauth;
+pub mod whittle;

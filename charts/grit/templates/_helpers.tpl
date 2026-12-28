@@ -95,3 +95,46 @@ app.kubernetes.io/component: enroute
 {{- printf "http://enroute-api.%s.svc.cluster.local:%v" .Release.Namespace .Values.enroute.apiPort -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "grit.whittleSecretName" -}}
+{{- if .Values.whittle.existingSecret -}}
+{{- .Values.whittle.existingSecret -}}
+{{- else -}}
+{{- printf "%s-whittle" (include "grit.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "grit.whittleEnv" -}}
+{{- if not (or .Values.whittle.createSecret .Values.whittle.existingSecret) -}}
+{{- fail "whittle.existingSecret or whittle.createSecret=true is required when whittle.url is set" -}}
+{{- end -}}
+- name: GRIT_WHITTLE_URL
+  value: {{ .Values.whittle.url | quote }}
+- name: GRIT_WHITTLE_ISSUER
+  value: {{ default .Values.whittle.url .Values.whittle.issuer | quote }}
+- name: GRIT_WHITTLE_CLIENT_ID
+  value: {{ .Values.whittle.clientId | quote }}
+- name: GRIT_WHITTLE_AUDIENCE
+  value: {{ .Values.whittle.audience | quote }}
+- name: GRIT_WHITTLE_CLIENT_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "grit.whittleSecretName" . }}
+      key: {{ .Values.whittle.clientSecretKey | quote }}
+{{- end -}}
+
+{{- define "grit.ciImage" -}}
+{{- printf "%s:%s" .Values.ci.image.repository (default .Chart.AppVersion .Values.ci.image.tag) -}}
+{{- end -}}
+
+{{- define "grit.runnerImage" -}}
+{{- printf "%s:%s" .Values.ci.runnerImage.repository (default .Chart.AppVersion .Values.ci.runnerImage.tag) -}}
+{{- end -}}
+
+{{- define "grit.ciServiceAccountName" -}}
+{{- if .Values.ci.serviceAccountName -}}
+{{- .Values.ci.serviceAccountName -}}
+{{- else -}}
+{{- printf "%s-ci" (include "grit.fullname" .) -}}
+{{- end -}}
+{{- end -}}

@@ -24,7 +24,7 @@ pub const MAX_REPO_DESCRIPTION_CHARS: usize = 350;
 
 /// Current configuration/RBAC schema version. Increment when adding a
 /// migration in `rbac_migrations.rs` and bump it during startup migration.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 pub const DEFAULT_SITE_TITLE: &str = "grit";
 pub const DEFAULT_SITE_SUBTITLE: &str = "git forge";
@@ -57,6 +57,93 @@ pub struct RootConfigFile {
     pub display: DisplaySettings,
     #[serde(default)]
     pub site: SiteSettings,
+    /// Runner definitions available to workflows, rendered as `[[runner]]`.
+    #[serde(default, rename = "runner", skip_serializing_if = "Vec::is_empty")]
+    pub runner: Vec<RunnerDefinition>,
+}
+
+/// One runner definition in `_root/_config/config.toml`.
+///
+/// A runner definition maps a workflow job's `runs-on` labels to the container
+/// image, resources, capacity and environment Whittle uses to execute it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerDefinition {
+    pub name: String,
+    pub labels: Vec<String>,
+    pub image: String,
+    #[serde(default = "default_pull_policy")]
+    pub pull_policy: String,
+    #[serde(default)]
+    pub privileged: bool,
+    #[serde(default = "default_cpu_request")]
+    pub cpu_request: String,
+    #[serde(default = "default_memory_request")]
+    pub memory_request: String,
+    #[serde(default = "default_cpu_limit")]
+    pub cpu_limit: String,
+    #[serde(default = "default_memory_limit")]
+    pub memory_limit: String,
+    #[serde(default = "default_capacity")]
+    pub capacity: u32,
+    #[serde(default = "default_timeout_seconds")]
+    pub timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<RunnerEnv>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerEnv {
+    pub name: String,
+    pub value: String,
+}
+
+fn default_pull_policy() -> String {
+    "Always".to_string()
+}
+
+fn default_cpu_request() -> String {
+    "500m".to_string()
+}
+
+fn default_memory_request() -> String {
+    "1Gi".to_string()
+}
+
+fn default_cpu_limit() -> String {
+    "2".to_string()
+}
+
+fn default_memory_limit() -> String {
+    "1Gi".to_string()
+}
+
+fn default_capacity() -> u32 {
+    1
+}
+
+fn default_timeout_seconds() -> u64 {
+    10800
+}
+
+impl Default for RunnerDefinition {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            labels: Vec::new(),
+            image: String::new(),
+            pull_policy: default_pull_policy(),
+            privileged: false,
+            cpu_request: default_cpu_request(),
+            memory_request: default_memory_request(),
+            cpu_limit: default_cpu_limit(),
+            memory_limit: default_memory_limit(),
+            capacity: default_capacity(),
+            timeout_seconds: default_timeout_seconds(),
+            env: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +275,7 @@ impl Default for RootConfigFile {
                 repo_sidebar: default_repo_sidebar(),
             },
             site: SiteSettings::default(),
+            runner: Vec::new(),
         }
     }
 }
@@ -355,7 +443,11 @@ impl Default for RootConfigBundle {
 }
 
 pub fn parse_root_config(text: &str) -> Result<RootConfigFile, String> {
-    toml::from_str(text).map_err(|error| format!("parse {ROOT_CONFIG_FILE}: {error}"))
+    let config: RootConfigFile =
+        toml::from_str(text).map_err(|error| format!("parse {ROOT_CONFIG_FILE}: {error}"))?;
+    validate_runner_definitions(&config.runner)
+        .map_err(|error| format!("{ROOT_CONFIG_FILE}: {error}"))?;
+    Ok(config)
 }
 
 pub fn parse_org_file(text: &str) -> Result<OrgFile, String> {
@@ -380,6 +472,8 @@ pub fn parse_orgs_file(text: &str) -> Result<OrgsFile, String> {
 }
 
 pub fn render_root_config(config: &RootConfigFile) -> Result<String, String> {
+    validate_runner_definitions(&config.runner)
+        .map_err(|error| format!("render {ROOT_CONFIG_FILE}: {error}"))?;
     toml::to_string_pretty(config).map_err(|error| format!("render {ROOT_CONFIG_FILE}: {error}"))
 }
 
@@ -549,6 +643,8 @@ pub fn validate_root_files(files: &BTreeMap<String, String>) -> Result<RootConfi
         .get(ROOT_CONFIG_FILE)
         .ok_or_else(|| format!("{ROOT_CONFIG_FILE} is required"))?;
     let config = parse_root_config(config_text)?;
+    validate_runner_definitions(&config.runner)
+        .map_err(|error| format!("{ROOT_CONFIG_FILE}: {error}"))?;
     let template_text = files
         .get(ROOT_ORG_TEMPLATE_FILE)
         .ok_or_else(|| format!("{ROOT_ORG_TEMPLATE_FILE} is required"))?;
@@ -595,6 +691,166 @@ fn reject_unknown_root_toml(files: &BTreeMap<String, String>) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// Return every validation error for a list of runner definitions, paired with
+/// the index of the offending definition.
+pub fn runner_definition_errors(runners: &[RunnerDefinition]) -> Vec<(usize, String)> {
+    let mut errors = Vec::new();
+    let mut names_seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut labels_seen: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for (index, runner) in runners.iter().enumerate() {
+        let name = runner.name.trim();
+        let prefix = if name.is_empty() {
+            format!("runner[{index}]")
+        } else {
+            format!("runner[{index}] (`{name}`)")
+        };
+        if name.is_empty() {
+            errors.push((index, format!("{prefix}: name must not be empty")));
+        } else if let Err(error) = validate_runner_name(&runner.name) {
+            errors.push((index, format!("{prefix}: {error}")));
+        } else if let Some(previous) = names_seen.get(name) {
+            errors.push((
+                index,
+                format!("{prefix}: duplicate runner definition name `{name}` (first defined at runner[{previous}])"),
+            ));
+        } else {
+            names_seen.insert(name.to_string(), index);
+        }
+
+        if runner.labels.is_empty() {
+            errors.push((
+                index,
+                format!("{prefix}: labels must contain at least one label"),
+            ));
+        }
+        let mut own_labels = BTreeSet::new();
+        for (label_index, raw_label) in runner.labels.iter().enumerate() {
+            let label = raw_label.trim();
+            if label.is_empty() {
+                errors.push((
+                    index,
+                    format!("{prefix}: labels[{label_index}] must not be empty"),
+                ));
+                continue;
+            }
+            if !own_labels.insert(label.to_string()) {
+                errors.push((
+                    index,
+                    format!("{prefix}: duplicate label `{label}` within this runner definition"),
+                ));
+                continue;
+            }
+            if let Some((other_index, other_name)) = labels_seen.get(label) {
+                errors.push((
+                    index,
+                    format!(
+                        "{prefix}: label `{label}` is already used by runner[{other_index}] (`{other_name}`)"
+                    ),
+                ));
+            } else {
+                labels_seen.insert(label.to_string(), (index, name.to_string()));
+            }
+        }
+
+        if runner.image.trim().is_empty() {
+            errors.push((index, format!("{prefix}: image must not be empty")));
+        }
+        if !matches!(
+            runner.pull_policy.as_str(),
+            "Always" | "IfNotPresent" | "Never"
+        ) {
+            errors.push((
+                index,
+                format!(
+                    "{prefix}: pull_policy must be one of Always, IfNotPresent or Never, got `{}`",
+                    runner.pull_policy
+                ),
+            ));
+        }
+        if runner.capacity < 1 {
+            errors.push((index, format!("{prefix}: capacity must be at least 1")));
+        }
+        if runner.timeout_seconds < 1 {
+            errors.push((
+                index,
+                format!("{prefix}: timeout_seconds must be at least 1"),
+            ));
+        }
+        for (field, value) in [
+            ("cpu_request", &runner.cpu_request),
+            ("memory_request", &runner.memory_request),
+            ("cpu_limit", &runner.cpu_limit),
+            ("memory_limit", &runner.memory_limit),
+        ] {
+            if !is_valid_resource_quantity(value) {
+                errors.push((
+                    index,
+                    format!(
+                        "{prefix}: {field} must be a non-empty Kubernetes quantity, got `{value}`"
+                    ),
+                ));
+            }
+        }
+
+        let mut env_names = BTreeSet::new();
+        for (env_index, env) in runner.env.iter().enumerate() {
+            let env_name = env.name.trim();
+            if env_name.is_empty() {
+                errors.push((
+                    index,
+                    format!("{prefix}: env[{env_index}].name must not be empty"),
+                ));
+                continue;
+            }
+            if !env_names.insert(env_name.to_string()) {
+                errors.push((index, format!("{prefix}: duplicate env var `{env_name}`")));
+            }
+        }
+    }
+    errors
+}
+
+pub fn validate_runner_definitions(runners: &[RunnerDefinition]) -> Result<(), String> {
+    let errors = runner_definition_errors(runners);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect::<Vec<_>>()
+            .join("; "))
+    }
+}
+
+fn validate_runner_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid runner definition name `{name}`: use ASCII letters, digits, `.`, `_` and `-`, at most 100 characters"
+        ))
+    }
+}
+
+fn is_valid_resource_quantity(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_digit() || first == '.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
 }
 
 pub fn validate_org_name(name: &str) -> Result<(), String> {
@@ -1379,6 +1635,224 @@ storage_key = "repo-first"
         let parsed = parse_repo_file("repos/child.toml", &rendered).expect("parse rendered");
         assert_eq!(parsed.repo.config_from.as_deref(), Some("widget"));
         assert_eq!(parsed.repo.storage_key.as_deref(), Some("repo-child"));
+    }
+
+    #[test]
+    fn parses_renders_and_validates_runner_definitions() {
+        let parsed = parse_root_config(
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+
+[[runner]]
+name = "nixos"
+labels = ["nixos", "linux"]
+image = "registry.example/grit-runner:latest"
+pull_policy = "IfNotPresent"
+privileged = true
+cpu_request = "1"
+memory_request = "2Gi"
+cpu_limit = "4"
+memory_limit = "8Gi"
+capacity = 3
+timeout_seconds = 7200
+
+[[runner.env]]
+name = "NIX_CONFIG"
+value = "experimental-features = nix-command flakes"
+"#,
+        )
+        .expect("root config with runner definition");
+        assert_eq!(parsed.runner.len(), 1);
+        let runner = &parsed.runner[0];
+        assert_eq!(runner.name, "nixos");
+        assert_eq!(runner.labels, vec!["nixos", "linux"]);
+        assert_eq!(runner.image, "registry.example/grit-runner:latest");
+        assert_eq!(runner.pull_policy, "IfNotPresent");
+        assert!(runner.privileged);
+        assert_eq!(runner.cpu_request, "1");
+        assert_eq!(runner.memory_request, "2Gi");
+        assert_eq!(runner.cpu_limit, "4");
+        assert_eq!(runner.memory_limit, "8Gi");
+        assert_eq!(runner.capacity, 3);
+        assert_eq!(runner.timeout_seconds, 7200);
+        assert_eq!(
+            runner.env,
+            vec![RunnerEnv {
+                name: "NIX_CONFIG".to_string(),
+                value: "experimental-features = nix-command flakes".to_string(),
+            }]
+        );
+
+        let rendered = render_root_config(&parsed).expect("render root config with runner");
+        assert!(rendered.contains("[[runner]]"), "{rendered}");
+        assert!(rendered.contains("name = \"nixos\""), "{rendered}");
+        assert!(rendered.contains("privileged = true"), "{rendered}");
+        assert!(rendered.contains("NIX_CONFIG"), "{rendered}");
+        let reparsed = parse_root_config(&rendered).expect("reparse rendered root config");
+        assert_eq!(reparsed.runner, parsed.runner);
+
+        let minimal = parse_root_config(
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"image:latest\"\n",
+        )
+        .expect("minimal runner definition");
+        assert_eq!(
+            minimal.runner[0],
+            RunnerDefinition {
+                name: "linux".to_string(),
+                labels: vec!["linux".to_string()],
+                image: "image:latest".to_string(),
+                ..RunnerDefinition::default()
+            }
+        );
+        assert_eq!(minimal.runner[0].pull_policy, "Always");
+        assert_eq!(minimal.runner[0].cpu_request, "500m");
+        assert_eq!(minimal.runner[0].memory_request, "1Gi");
+        assert_eq!(minimal.runner[0].cpu_limit, "2");
+        assert_eq!(minimal.runner[0].memory_limit, "1Gi");
+        assert_eq!(minimal.runner[0].capacity, 1);
+        assert_eq!(minimal.runner[0].timeout_seconds, 10800);
+    }
+
+    #[test]
+    fn old_root_config_without_runners_renders_without_runner_tables() {
+        let parsed = parse_root_config(
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
+        )
+        .expect("old root config without runners");
+        assert!(parsed.runner.is_empty());
+        let rendered = render_root_config(&parsed).expect("render root config");
+        assert!(!rendered.contains("[[runner]]"));
+    }
+
+    #[test]
+    fn rejects_invalid_runner_definitions_with_clear_errors() {
+        let root = |runners: &str| {
+            format!(
+                "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n{runners}"
+            )
+        };
+        let expect_error = |runners: &str, needle: &str| {
+            let error = parse_root_config(&root(runners)).expect_err("invalid runner definition");
+            assert!(
+                error.contains(needle),
+                "expected `{needle}` in error: {error}"
+            );
+        };
+
+        expect_error(
+            "[[runner]]\nname = \"\"\nlabels = [\"linux\"]\nimage = \"img\"\n",
+            "name must not be empty",
+        );
+        expect_error(
+            "[[runner]]\nname = \"bad name\"\nlabels = [\"linux\"]\nimage = \"img\"\n",
+            "invalid runner definition name",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = []\nimage = \"img\"\n",
+            "labels must contain at least one label",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\", \" \"]\nimage = \"img\"\n",
+            "labels[1] must not be empty",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\", \"linux\"]\nimage = \"img\"\n",
+            "duplicate label `linux`",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner]]\nname = \"nixos\"\nlabels = [\"linux\"]\nimage = \"img\"\n",
+            "label `linux` is already used by runner[0]",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner]]\nname = \"linux\"\nlabels = [\"other\"]\nimage = \"img\"\n",
+            "duplicate runner definition name `linux`",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"\"\n",
+            "image must not be empty",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\npull_policy = \"Sometimes\"\n",
+            "pull_policy must be one of Always, IfNotPresent or Never",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\ncapacity = 0\n",
+            "capacity must be at least 1",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\ntimeout_seconds = 0\n",
+            "timeout_seconds must be at least 1",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\ncpu_limit = \"lots\"\n",
+            "cpu_limit must be a non-empty Kubernetes quantity",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner.env]]\nname = \"\"\nvalue = \"x\"\n",
+            "env[0].name must not be empty",
+        );
+        expect_error(
+            "[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner.env]]\nname = \"FOO\"\nvalue = \"1\"\n\n[[runner.env]]\nname = \"FOO\"\nvalue = \"2\"\n",
+            "duplicate env var `FOO`",
+        );
+    }
+
+    #[test]
+    fn validate_root_files_accepts_and_rejects_runner_definitions() {
+        let mut config = RootConfigFile::default();
+        config.runner.push(RunnerDefinition {
+            name: "nixos".to_string(),
+            labels: vec!["nixos".to_string(), "linux".to_string()],
+            image: "registry.example/runner:latest".to_string(),
+            privileged: true,
+            capacity: 2,
+            env: vec![RunnerEnv {
+                name: "NIX_CONFIG".to_string(),
+                value: "experimental-features = nix-command flakes".to_string(),
+            }],
+            ..RunnerDefinition::default()
+        });
+        let root_defaults = RootConfigBundle::default();
+        let files = BTreeMap::from([
+            (
+                ROOT_CONFIG_FILE.to_string(),
+                render_root_config(&config).expect("render root config"),
+            ),
+            (
+                ROOT_ORG_TEMPLATE_FILE.to_string(),
+                render_org_file(&root_defaults.org_template).expect("render template"),
+            ),
+            (
+                ROOT_REPO_DEFAULTS_FILE.to_string(),
+                render_repo_defaults(&root_defaults.repo_defaults).expect("render defaults"),
+            ),
+            (
+                ROOT_ORGS_FILE.to_string(),
+                render_orgs_file(&["acme".to_string()]).expect("render orgs"),
+            ),
+        ]);
+        let parsed = validate_root_files(&files).expect("valid root config with runner");
+        assert_eq!(parsed.config.runner, config.runner);
+
+        let mut invalid = files.clone();
+        invalid.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[[runner]]\nname = \"linux\"\nlabels = [\"linux\"]\nimage = \"img\"\n\n[[runner]]\nname = \"nixos\"\nlabels = [\"linux\"]\nimage = \"img\"\n".to_string(),
+        );
+        let error = validate_root_files(&invalid).expect_err("duplicate label across runners");
+        assert!(error.contains("config::invalid-runner"), "{error}");
+        assert!(error.contains("already used by runner[0]"), "{error}");
+
+        let mut wrong_type = files;
+        wrong_type.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "runner = \"linux\"\n\n[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n".to_string(),
+        );
+        let error = validate_root_files(&wrong_type).expect_err("runner must be array of tables");
+        assert!(error.contains("must be an array of tables"), "{error}");
     }
 
     #[test]

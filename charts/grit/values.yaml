@@ -76,6 +76,69 @@ auditIdentity:
   # Seconds the apply-defaults Job waits for the apply event to reach Loki.
   waitSeconds: 45
 
+# Optional Whittle token service integration. Whittle is deployed by its own
+# chart in the same namespace; this chart does not deploy it.
+whittle:
+  # Internal base URL of the Whittle service, e.g. http://whittle:80. Empty disables Whittle integration.
+  url: ""
+  # Public issuer URL written in Whittle tokens (defaults to url).
+  issuer: ""
+  clientId: grit
+  audience: grit
+  # Secret holding the Whittle client secret. If existingSecret is set, read key clientSecretKey (default client-secret).
+  existingSecret: ""
+  clientSecretKey: client-secret
+  # Or render a Secret from this value when createSecret=true (do not commit real secrets).
+  createSecret: false
+  clientSecret: ""
+
+# Optional Grit CI scheduler sidecar (`grit-ci` from the grit-runner package)
+# and batch/v1 Job RBAC in the release namespace. It shares the SQLite data
+# volume and requires Whittle at runtime.
+ci:
+  enabled: false
+  image:
+    repository: cr.shine.town/sshine/grit-ci
+    # Empty means the chart's appVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+  runnerImage:
+    repository: cr.shine.town/sshine/grit-runner
+    # Empty means the chart's appVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+  # Namespace where grit-ci creates Jobs; empty uses the release namespace.
+  namespace: ""
+  pollSeconds: 2
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  # Pod-level securityContext is shared with the grit container
+  # (grit.podSecurityContext); these defaults match Grit's sidecar profile.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    fsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  # Optional existing ServiceAccount override; empty uses <fullname>-ci when
+  # rbac.create is true, else the Grit ServiceAccount.
+  serviceAccountName: ""
+  rbac:
+    # Create a dedicated ServiceAccount, Role and RoleBinding granting only
+    # batch/v1 Jobs in the release namespace. Only rendered when ci.enabled.
+    create: true
+
 grit:
   image:
     repository: git.shine.town/sshine/grit
