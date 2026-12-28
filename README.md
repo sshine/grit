@@ -153,129 +153,39 @@ Actions are the only permissions: `org:read`, `org:manage`, `repo:create`, `repo
 ### Permission overview
 
 ```mermaid
-flowchart LR
-  subgraph Actions["Actions"]
-    org_read["org:read"]
-    org_manage["org:manage"]
-    repo_create["repo:create"]
-    repo_manage["repo:manage"]
-    contents_read["contents:read"]
-    contents_write["contents:write"]
-    ref_force["ref:force"]
-    ref_delete["ref:delete"]
-    release_read["release:read"]
-    release_write["release:write"]
-    rule_manage["rule:manage"]
+%%{init: {"flowchart": {"wrappingWidth": 600}}}%%
+flowchart TB
+  actions["Actions (13)<br/>org:read · org:manage · repo:create · repo:manage<br/>contents:read · contents:write · ref:force · ref:delete<br/>release:read · release:write · rule:manage<br/>runner:exec · runner:manage"]
+
+  subgraph RolePresets["Role presets — each step adds actions"]
+    direction LR
+    reader["reader<br/>contents:read · release:read"]
+    writer["writer<br/>+ contents:write · release:write · runner:exec"]
+    maintainer["maintainer<br/>+ ref:force · ref:delete · repo:manage · rule:manage"]
+    owner["owner<br/>all 13 actions<br/>+ org:read · org:manage · repo:create · runner:manage"]
+    reader --> writer --> maintainer --> owner
   end
 
-  subgraph RolePresets["Role presets"]
-    reader["reader"]
-    writer["writer"]
-    maintainer["maintainer"]
-    owner["owner<br/>all actions"]
+  subgraph VisibilityPresets["Visibility presets — bindings added to the repository"]
+    direction LR
+    vis_public["public<br/>anonymous + authenticated"] --> vis_read["contents:read · release:read"]
+    vis_internal["internal<br/>authenticated"] --> vis_read
+    vis_private["private"] -. no preset bindings .-> vis_none["no bindings"]
   end
 
-  subgraph VisibilityPresets["Visibility presets"]
-    vis_public["public<br/>anonymous + authenticated"]
-    vis_internal["internal<br/>authenticated"]
-    vis_private["private<br/>no bindings"]
+  subgraph TokenScopes["Token scopes — upper bounds on top of bindings"]
+    direction TB
+    global_repo["Global repository scopes<br/>repo:read = contents:read · release:read<br/>repo:write = repo:read + contents:write · release:write · runner:exec<br/>repo:maintain = repo:write + ref:force · ref:delete · rule:manage<br/>repo:manage = repo:manage · contents:read · release:read · rule:manage<br/>repo:create = repo:create"]
+    global_org["Global organisation scopes<br/>org:read = org:read<br/>org:manage = org:manage · runner:manage"]
+    named_org["Organisation-specific scopes<br/>org:NAME:read = org:read for that org<br/>org:NAME:manage = org:manage · runner:manage for that org"]
+    repo_scope["Repository-specific scope<br/>repo:ORG/REPO:SCOPE[@PATTERN]<br/>same scope grammar, limited to one repository and optional ref pattern"]
+    explicit_action["Explicit action scope<br/>one named action, e.g. ref:force or runner:exec"]
+    global_repo ~~~ global_org ~~~ named_org ~~~ repo_scope ~~~ explicit_action
   end
 
-  subgraph TokenScopes["Token scopes"]
-    scope_repo_read["repo:read"]
-    scope_repo_write["repo:write"]
-    scope_repo_maintain["repo:maintain"]
-    scope_repo_manage["repo:manage"]
-    scope_repo_create["repo:create"]
-    scope_org_read["org:read"]
-    scope_org_manage["org:manage"]
-    scope_org_named_read["org:{name}:read"]
-    scope_org_named_manage["org:{name}:manage"]
-    scope_action["explicit action scope<br/>one named action"]
-    scope_repo_specific["repo:{org}/{repo}:{scope}[@{pattern}]"]
-  end
-
-  reader --> contents_read
-  reader --> release_read
-
-  writer --> contents_read
-  writer --> contents_write
-  writer --> release_read
-  writer --> release_write
-
-  maintainer --> contents_read
-  maintainer --> contents_write
-  maintainer --> ref_force
-  maintainer --> ref_delete
-  maintainer --> repo_manage
-  maintainer --> release_read
-  maintainer --> release_write
-  maintainer --> rule_manage
-
-  owner --> org_read
-  owner --> org_manage
-  owner --> repo_create
-  owner --> repo_manage
-  owner --> contents_read
-  owner --> contents_write
-  owner --> ref_force
-  owner --> ref_delete
-  owner --> release_read
-  owner --> release_write
-  owner --> rule_manage
-
-  vis_public --> contents_read
-  vis_public --> release_read
-  vis_internal --> contents_read
-  vis_internal --> release_read
-
-  scope_repo_read --> contents_read
-  scope_repo_read --> release_read
-
-  scope_repo_write --> contents_read
-  scope_repo_write --> contents_write
-  scope_repo_write --> release_read
-  scope_repo_write --> release_write
-
-  scope_repo_maintain --> contents_read
-  scope_repo_maintain --> contents_write
-  scope_repo_maintain --> ref_force
-  scope_repo_maintain --> ref_delete
-  scope_repo_maintain --> release_read
-  scope_repo_maintain --> release_write
-  scope_repo_maintain --> rule_manage
-
-  scope_repo_manage --> repo_manage
-  scope_repo_manage --> contents_read
-  scope_repo_manage --> release_read
-  scope_repo_manage --> rule_manage
-
-  scope_repo_create --> repo_create
-  scope_org_read --> org_read
-  scope_org_manage --> org_manage
-  scope_org_named_read --> org_read
-  scope_org_named_manage --> org_manage
-
-  scope_repo_specific --> repo_manage
-  scope_repo_specific --> contents_read
-  scope_repo_specific --> contents_write
-  scope_repo_specific --> ref_force
-  scope_repo_specific --> ref_delete
-  scope_repo_specific --> release_read
-  scope_repo_specific --> release_write
-  scope_repo_specific --> rule_manage
-
-  scope_action --> org_read
-  scope_action --> org_manage
-  scope_action --> repo_create
-  scope_action --> repo_manage
-  scope_action --> contents_read
-  scope_action --> contents_write
-  scope_action --> ref_force
-  scope_action --> ref_delete
-  scope_action --> release_read
-  scope_action --> release_write
-  scope_action --> rule_manage
+  actions ~~~ RolePresets
+  RolePresets ~~~ VisibilityPresets
+  RolePresets ~~~ TokenScopes
 ```
 
 An explicit action scope such as `rule:manage` is also accepted as a global or repository-specific scope; `org:<name>:read` and `org:<name>:manage` are the organisation-specific scopes. See [docs/domain-model.md](docs/domain-model.md) for the vocabulary and [docs/rbac.md](docs/rbac.md) for the complete rules.
