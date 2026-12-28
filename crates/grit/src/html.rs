@@ -918,6 +918,9 @@ pub async fn repo_page(
     if let Err(error) = authorize_read(&state, &identity, &org, &repo, &target).await {
         return render_access_error(&state, error, &identity);
     }
+    if let Err(error) = crate::ci::trigger::ensure_workflow_count(&state, &repo).await {
+        tracing::warn!(%error, "failed to scan repository workflows");
+    }
     if let Some(path) = &query.path {
         let path = match normalize_repo_path(path) {
             Ok(path) => path,
@@ -3629,6 +3632,7 @@ struct RepoFormValues {
     default_branch: String,
     archived: bool,
     immutable_releases: bool,
+    workflows: Option<config_files::WorkflowSource>,
     config_from: Option<String>,
     bindings: Vec<BindingSpec>,
     base_commit: String,
@@ -3680,6 +3684,7 @@ async fn load_repo_form_values(
             .to_string(),
         archived: repo.archived,
         immutable_releases: repo.immutable_releases,
+        workflows: repo_file.repo.workflows,
         config_from: repo_file.repo.config_from.clone(),
         bindings: repo_file
             .bindings
@@ -3717,6 +3722,7 @@ fn render_repo_settings_form(
             default_branch: Some(values.default_branch.clone()),
             archived: Some(values.archived),
             immutable_releases: Some(values.immutable_releases),
+            workflows: values.workflows,
         },
         bindings: values.bindings.clone(),
     };
@@ -5964,11 +5970,17 @@ fn repo_header_html(
         ));
     }
     let actions_url = actions_page_url(org, repo);
+    let action_count = state
+        .store
+        .repo_workflow_count(repo.id)
+        .ok()
+        .flatten()
+        .unwrap_or(0);
     let mut tabs = format!(
         "<nav class=\"repo-tabs\" aria-label=\"Repository\">\
          <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Actions</a>\
+         <a class=\"repo-tab{}\" href=\"{}\">{} Actions <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
@@ -5981,6 +5993,7 @@ fn repo_header_html(
         actions_active,
         escape(&actions_url),
         icon("actions"),
+        action_count,
         releases_active,
         escape(&releases_url),
         icon("tag"),
@@ -7192,6 +7205,9 @@ pub async fn actions_page(
         return render_access_error(&state, error, &identity);
     }
     let target = RevisionTarget::Ref(repo.default_branch.clone());
+    if let Err(error) = crate::ci::trigger::ensure_workflow_count(&state, &repo).await {
+        tracing::warn!(%error, "failed to scan repository workflows");
+    }
     let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
         .await
         .unwrap_or_default();

@@ -961,6 +961,12 @@ impl_wizard_projection! {
         gitops => Section::<GitopsSettings>::new("GitOps"),
         display => Section::<DisplaySettings>::new("Display"),
         site => Section::<SiteSettings>::new("Site"),
+        ci => CodeOnly::new(
+            "CI",
+            "Instance-wide CI defaults, including the workflow directory preference.",
+            "config.toml",
+            "ci",
+        ),
         runner => CodeOnly::new(
             "Runner definitions",
             "Runner definitions for workflows, stored as [[runner]] entries in config.toml.",
@@ -999,6 +1005,12 @@ impl_wizard_projection! {
         immutable_releases => Checkbox::new(
             "Default release immutability",
             "When enabled, published releases and their tags become immutable; drafts remain mutable.",
+        ),
+        workflows => CodeOnly::new(
+            "Workflow directories",
+            "Org-wide workflow directory preference: grit, github, forgejo or either.",
+            "defaults.toml",
+            "repo.workflows",
         ),
     }
 }
@@ -1052,6 +1064,12 @@ impl_wizard_projection! {
             "Immutable releases",
             "When enabled, published releases and their tags become immutable; drafts remain mutable.",
         ),
+        workflows => CodeOnly::new(
+            "Workflow directories",
+            "Workflow directory preference for this repository: grit, github, forgejo or either.",
+            "repos/<name>.toml",
+            "repo.workflows",
+        ),
     }
 }
 
@@ -1091,7 +1109,14 @@ mod tests {
         );
         assert_eq!(
             RootConfigFile::TOML_FIELDS,
-            ["schema_version", "gitops", "display", "site", "runner"]
+            [
+                "schema_version",
+                "gitops",
+                "display",
+                "site",
+                "ci",
+                "runner"
+            ]
         );
         assert_eq!(OrgSettings::TOML_FIELDS, ["description"]);
         assert_eq!(RepoDefaults::TOML_FILE, "defaults.toml");
@@ -1101,7 +1126,8 @@ mod tests {
                 "visibility",
                 "default_branch",
                 "archived",
-                "immutable_releases"
+                "immutable_releases",
+                "workflows"
             ]
         );
         assert_eq!(RepoDefaultsFile::TOML_FIELDS, ["repo"]);
@@ -1115,7 +1141,8 @@ mod tests {
                 "visibility",
                 "default_branch",
                 "archived",
-                "immutable_releases"
+                "immutable_releases",
+                "workflows"
             ]
         );
     }
@@ -1619,6 +1646,7 @@ mod tests {
             default_branch: Some("main".to_string()),
             archived: Some(false),
             immutable_releases: None,
+            workflows: None,
         };
         let html = repo.render_fields("", false, "/code");
         assert!(html.contains("wizard-code-only"));

@@ -6,6 +6,7 @@
 //! to the appropriate `_config` repository and then projects the new tree.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -271,6 +272,7 @@ impl GitOps {
                     default_branch: Some("main".to_string()),
                     archived: None,
                     immutable_releases: None,
+                    workflows: None,
                 },
             };
             let mut initial_config = self.defaults.clone();
@@ -570,6 +572,7 @@ impl GitOps {
                     default_branch: Some(repo.default_branch.clone()),
                     archived: Some(repo.archived),
                     immutable_releases: Some(repo.immutable_releases),
+                    workflows: None,
                 },
                 bindings: dedup_specs(bindings),
             };
@@ -912,6 +915,10 @@ impl GitOps {
         })?;
         self.store
             .set_setting_string("runner_definitions", &runner_definitions)?;
+        let workflow_source = bundle.config.ci.workflows.as_str();
+        self.store
+            .set_setting_string("workflow_source", workflow_source)?;
+        self.store.set_default_workflow_source(workflow_source)?;
         for org in &bundle.orgs {
             self.store.ensure_org(org)?;
         }
@@ -924,6 +931,10 @@ impl GitOps {
         files: &BTreeMap<String, String>,
     ) -> Result<(), GitOpsError> {
         let resolved = config_files::validate_org_files(files).map_err(GitOpsError::Config)?;
+        let root_workflow_source = config_files::WorkflowSource::from_str(
+            &self.store.setting_string("workflow_source", "grit")?,
+        )
+        .unwrap_or_default();
         self.store
             .set_org_description(org.id, &resolved.description)?;
         let org_bindings = resolved
@@ -1045,6 +1056,13 @@ impl GitOps {
                 .collect::<Vec<_>>();
             self.store
                 .replace_config_bindings(org.id, Some(existing.id), &bindings)?;
+            let override_source = wanted.workflows.map(config_files::WorkflowSource::as_str);
+            let effective_source = wanted.workflows.unwrap_or(root_workflow_source);
+            self.store.set_repo_workflow_config(
+                existing.id,
+                override_source,
+                effective_source.as_str(),
+            )?;
         }
         Ok(())
     }
@@ -1287,6 +1305,7 @@ impl GitOps {
                 default_branch: Some(default_branch),
                 archived: root_bundle.repo_defaults.repo.archived,
                 immutable_releases: root_bundle.repo_defaults.repo.immutable_releases,
+                workflows: root_bundle.repo_defaults.repo.workflows,
             },
         };
         let config_repo_file = RepoFile {
@@ -1299,6 +1318,7 @@ impl GitOps {
                 default_branch: Some(config_repo.default_branch.clone()),
                 archived: Some(config_repo.archived),
                 immutable_releases: Some(config_repo.immutable_releases),
+                workflows: None,
             },
             bindings: Vec::new(),
         };
@@ -1675,6 +1695,10 @@ impl GitOps {
         if !runner_explicit {
             defaults.runner = current.config.runner.clone();
         }
+        let ci_explicit = defaults_value.get("ci").is_some();
+        if !ci_explicit {
+            defaults.ci = current.config.ci.clone();
+        }
         let mut updated = BTreeMap::from([
             (
                 ROOT_CONFIG_FILE.to_string(),
@@ -1683,6 +1707,7 @@ impl GitOps {
                     gitops: defaults.gitops,
                     display: defaults.display,
                     site: current.config.site,
+                    ci: defaults.ci,
                     runner: defaults.runner,
                 })
                 .map_err(GitOpsError::Config)?,

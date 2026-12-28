@@ -47,6 +47,63 @@ pub fn is_reserved_repo_name(repo_name: &str) -> bool {
     repo_name == CONFIG_REPO
 }
 
+/// Which workflow directory layout a repository uses for CI.
+///
+/// `Grit` uses only `.grit/workflows/`. `Github` and `Forgejo` prefer
+/// `.grit/workflows/` and fall back to that forge's directory. `Either`
+/// prefers `.grit/workflows/`, falls back to whichever of `.github/workflows/`
+/// and `.forgejo/workflows/` is present, and uses neither when both exist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowSource {
+    #[default]
+    Grit,
+    Github,
+    Forgejo,
+    Either,
+}
+
+impl WorkflowSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Grit => "grit",
+            Self::Github => "github",
+            Self::Forgejo => "forgejo",
+            Self::Either => "either",
+        }
+    }
+}
+
+impl std::fmt::Display for WorkflowSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WorkflowSource {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "grit" => Ok(Self::Grit),
+            "github" => Ok(Self::Github),
+            "forgejo" => Ok(Self::Forgejo),
+            "either" => Ok(Self::Either),
+            other => Err(format!(
+                "unknown workflow source `{other}`; allowed values: grit, github, forgejo, either"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CiSettings {
+    /// Default workflow directory selection for repositories without an org or
+    /// repository override.
+    pub workflows: WorkflowSource,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootConfigFile {
@@ -57,6 +114,8 @@ pub struct RootConfigFile {
     pub display: DisplaySettings,
     #[serde(default)]
     pub site: SiteSettings,
+    #[serde(default)]
+    pub ci: CiSettings,
     /// Runner definitions available to workflows, rendered as `[[runner]]`.
     #[serde(default, rename = "runner", skip_serializing_if = "Vec::is_empty")]
     pub runner: Vec<RunnerDefinition>,
@@ -275,6 +334,7 @@ impl Default for RootConfigFile {
                 repo_sidebar: default_repo_sidebar(),
             },
             site: SiteSettings::default(),
+            ci: CiSettings::default(),
             runner: Vec::new(),
         }
     }
@@ -318,6 +378,9 @@ pub struct RepoDefaults {
     pub archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_releases: Option<bool>,
+    /// Org-wide workflow directory selection; repositories may override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<WorkflowSource>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +420,9 @@ pub struct RepoSection {
     /// When true, published releases lock their assets, tag, and deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_releases: Option<bool>,
+    /// Workflow directory selection for this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<WorkflowSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +470,7 @@ pub struct ResolvedRepo {
     pub default_branch: String,
     pub archived: bool,
     pub immutable_releases: bool,
+    pub workflows: Option<WorkflowSource>,
     pub bindings: Vec<ValidatedBinding>,
     pub rules: Vec<RuleSpec>,
     pub hidden: bool,
@@ -435,6 +502,7 @@ impl Default for RootConfigBundle {
                     default_branch: Some("main".to_string()),
                     archived: None,
                     immutable_releases: None,
+                    workflows: None,
                 },
             },
             orgs: Vec::new(),
@@ -517,6 +585,7 @@ pub fn snapshot_repo_config(
         default_branch,
         archived,
         immutable_releases,
+        workflows,
         bindings,
         rules,
         hidden: _,
@@ -531,6 +600,7 @@ pub fn snapshot_repo_config(
             default_branch: Some(default_branch.clone()),
             archived: Some(*archived),
             immutable_releases: Some(*immutable_releases),
+            workflows: *workflows,
         },
         bindings: bindings
             .iter()
@@ -1057,6 +1127,7 @@ fn resolve_repo(
             default_branch: source.default_branch,
             archived: source.archived,
             immutable_releases: source.immutable_releases,
+            workflows: source.workflows,
             bindings: source.bindings,
             rules: source.rules,
             hidden: is_hidden_repo_name(name),
@@ -1069,22 +1140,29 @@ fn resolve_repo(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("{}: {error}", repo_file_path(name)))?;
 
-    let (base_visibility, base_branch, base_archived, base_immutable_releases, mut bindings) =
-        if let Some(base_name) = &file.repo.extends {
-            if base_name == name {
-                return Err(format!("repository `{name}` cannot extend itself"));
-            }
-            let base = resolve_repo(base_name, repo_files, rule_files, defaults, stack)?;
-            (
-                Some(base.visibility),
-                Some(base.default_branch),
-                Some(base.archived),
-                Some(base.immutable_releases),
-                base.bindings,
-            )
-        } else {
-            (None, None, None, None, Vec::new())
-        };
+    let (
+        base_visibility,
+        base_branch,
+        base_archived,
+        base_immutable_releases,
+        base_workflows,
+        mut bindings,
+    ) = if let Some(base_name) = &file.repo.extends {
+        if base_name == name {
+            return Err(format!("repository `{name}` cannot extend itself"));
+        }
+        let base = resolve_repo(base_name, repo_files, rule_files, defaults, stack)?;
+        (
+            Some(base.visibility),
+            Some(base.default_branch),
+            Some(base.archived),
+            Some(base.immutable_releases),
+            base.workflows,
+            base.bindings,
+        )
+    } else {
+        (None, None, None, None, None, Vec::new())
+    };
     bindings.extend(own_bindings);
     bindings.sort_by(|a, b| {
         (&a.subject, a.action.as_str(), &a.ref_pattern).cmp(&(
@@ -1134,6 +1212,11 @@ fn resolve_repo(
         .or(base_immutable_releases)
         .or(defaults.repo.immutable_releases)
         .unwrap_or(false);
+    let workflows = file
+        .repo
+        .workflows
+        .or(base_workflows)
+        .or(defaults.repo.workflows);
 
     let rules = rule_files
         .get(name)
@@ -1151,6 +1234,7 @@ fn resolve_repo(
         default_branch,
         archived,
         immutable_releases,
+        workflows,
         bindings,
         rules,
         hidden: is_hidden_repo_name(name),

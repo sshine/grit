@@ -1230,7 +1230,14 @@ fn schema_check_root_config(
     };
     check.unknown_fields(
         table,
-        &["schema_version", "gitops", "display", "site", "runner"],
+        &[
+            "schema_version",
+            "gitops",
+            "display",
+            "site",
+            "ci",
+            "runner",
+        ],
         None,
     );
     if let Some(entry) = table.get("schema_version") {
@@ -1296,6 +1303,10 @@ fn schema_check_root_config(
         let _ = string_field(&mut check, site, "title", false, "site", None);
         let _ = string_field(&mut check, site, "subtitle", false, "site", None);
         let _ = string_field(&mut check, site, "description", false, "site", None);
+    }
+    if let Some(ci) = table_field(&mut check, table, "ci", false, "root", true) {
+        check.unknown_fields(ci, &["workflows"], Some("ci"));
+        let _ = string_field(&mut check, ci, "workflows", false, "ci", None);
     }
     schema_check_runners(&mut check, table);
 }
@@ -1488,6 +1499,7 @@ fn schema_check_repo_defaults(
                 "default_branch",
                 "archived",
                 "immutable_releases",
+                "workflows",
             ],
             Some("repo"),
         );
@@ -1495,6 +1507,7 @@ fn schema_check_repo_defaults(
         let _ = string_field(&mut check, repo, "default_branch", false, "repo", None);
         let _ = bool_field(&mut check, repo, "archived", false, "repo", None);
         let _ = bool_field(&mut check, repo, "immutable_releases", false, "repo", None);
+        let _ = string_field(&mut check, repo, "workflows", false, "repo", None);
     }
 }
 
@@ -1522,6 +1535,7 @@ fn schema_check_repo_file(
                 "default_branch",
                 "archived",
                 "immutable_releases",
+                "workflows",
             ],
             Some("repo"),
         );
@@ -1533,6 +1547,7 @@ fn schema_check_repo_file(
         let _ = string_field(&mut check, repo, "default_branch", false, "repo", None);
         let _ = bool_field(&mut check, repo, "archived", false, "repo", None);
         let _ = bool_field(&mut check, repo, "immutable_releases", false, "repo", None);
+        let _ = string_field(&mut check, repo, "workflows", false, "repo", None);
     }
     schema_check_bindings(&mut check, table);
 }
@@ -2671,6 +2686,7 @@ fn validate_repo(
             ("default_branch", "repo.default_branch"),
             ("archived", "repo.archived"),
             ("immutable_releases", "repo.immutable_releases"),
+            ("workflows", "repo.workflows"),
         ] {
             if let Some(range) = meta.fields.get(key).cloned() {
                 check.push(

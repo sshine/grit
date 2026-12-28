@@ -95,6 +95,9 @@ impl Store {
                 archived INTEGER NOT NULL DEFAULT 0,
                 immutable_releases INTEGER NOT NULL DEFAULT 0,
                 rules_json TEXT NOT NULL DEFAULT '[]',
+                workflow_source TEXT NOT NULL DEFAULT 'grit',
+                workflow_source_override TEXT,
+                workflow_count INTEGER,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(org_id, name)
             );
@@ -285,6 +288,14 @@ impl Store {
             "rules_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        ensure_column(
+            &connection,
+            "repos",
+            "workflow_source",
+            "TEXT NOT NULL DEFAULT 'grit'",
+        )?;
+        ensure_column(&connection, "repos", "workflow_source_override", "TEXT")?;
+        ensure_column(&connection, "repos", "workflow_count", "INTEGER")?;
         Ok(())
     }
 
@@ -729,6 +740,89 @@ impl Store {
         connection.execute(
             "UPDATE repos SET description = ?1 WHERE id = ?2",
             params![description, repo_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn repo_workflow_source(&self, repo_id: i64) -> Result<String, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT workflow_source FROM repos WHERE id = ?1",
+                params![repo_id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+    }
+
+    pub fn repo_workflow_count(&self, repo_id: i64) -> Result<Option<i64>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT workflow_count FROM repos WHERE id = ?1",
+                params![repo_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_repo_workflow_count(
+        &self,
+        repo_id: i64,
+        count: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET workflow_count = ?1 WHERE id = ?2",
+            params![count, repo_id],
+        )?;
+        Ok(())
+    }
+
+    /// Store the repository's workflow source override and effective source.
+    /// Changing the effective source invalidates the cached workflow count.
+    pub fn set_repo_workflow_config(
+        &self,
+        repo_id: i64,
+        override_source: Option<&str>,
+        effective_source: &str,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        let previous: Option<(String, Option<String>)> = connection
+            .query_row(
+                "SELECT workflow_source, workflow_source_override FROM repos WHERE id = ?1",
+                params![repo_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let source_changed = previous
+            .as_ref()
+            .is_none_or(|(source, _)| source != effective_source);
+        let override_changed = previous.as_ref().and_then(|(_, existing)| existing.clone())
+            != override_source.map(str::to_string);
+        connection.execute(
+            "UPDATE repos SET workflow_source = ?1, workflow_source_override = ?2, \
+             workflow_count = CASE WHEN ?3 THEN NULL ELSE workflow_count END WHERE id = ?4",
+            params![
+                effective_source,
+                override_source,
+                i64::from(source_changed || override_changed),
+                repo_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Apply a root-config workflow source default to repositories without an
+    /// organisation or repository override, invalidating counts when it changes.
+    pub fn set_default_workflow_source(&self, source: &str) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET workflow_count = CASE WHEN workflow_source = ?1 THEN workflow_count ELSE NULL END, \
+             workflow_source = ?1 WHERE workflow_source_override IS NULL",
+            params![source],
         )?;
         Ok(())
     }

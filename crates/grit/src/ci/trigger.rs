@@ -13,7 +13,7 @@ use crate::ci::protocol::{ResolvedStep, RunStatus, resolve_steps, substitute_mat
 use crate::ci::store::{self, CreateRunInput, NewJob, RunRecord, StoredJobSpec};
 use crate::ci::translate::{DiscoveredWorkflow, discover_workflows};
 use crate::ci::workflow::{JobSpec, Workflow, is_builtin_checkout};
-use crate::config_files::CONFIG_REPO;
+use crate::config_files::{CONFIG_REPO, WorkflowSource};
 use crate::enroute::{RefsView, TreeEntryView};
 use crate::model::{Action, Identity, RepoRecord};
 use crate::server::{AppState, policy_allows};
@@ -98,6 +98,122 @@ fn log_invalid_workflow(error: &crate::ci::workflow::WorkflowError) {
     );
 }
 
+/// The effective workflow directory preference for a repository.
+fn repo_workflow_source(state: &AppState, repo: &RepoRecord) -> WorkflowSource {
+    state
+        .store
+        .repo_workflow_source(repo.id)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
+
+/// Discover and parse the selected workflows for a repository.
+fn discover_repo_workflows(
+    state: &AppState,
+    repo: &RepoRecord,
+    files: &BTreeMap<String, String>,
+) -> Vec<Result<DiscoveredWorkflow, crate::ci::workflow::WorkflowError>> {
+    discover_workflows(files, repo_workflow_source(state, repo))
+}
+
+/// Read and cache the number of valid workflows at `revision`.
+pub async fn refresh_workflow_count(
+    state: &AppState,
+    repo: &RepoRecord,
+    revision: &str,
+) -> Result<i64, String> {
+    let files = read_workflow_files(state, repo, revision).await?;
+    let count = discover_repo_workflows(state, repo, &files)
+        .into_iter()
+        .filter(Result::is_ok)
+        .count() as i64;
+    state
+        .store
+        .set_repo_workflow_count(repo.id, Some(count))
+        .map_err(|error| error.to_string())?;
+    Ok(count)
+}
+
+/// Populate the cached workflow count once for a repository (for example
+/// after an upgrade or a config change that invalidated it).
+pub async fn ensure_workflow_count(state: &AppState, repo: &RepoRecord) -> Result<i64, String> {
+    if let Some(count) = state
+        .store
+        .repo_workflow_count(repo.id)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(count);
+    }
+    let refs = state
+        .backend
+        .list_refs(&repo.storage_key)
+        .await
+        .map_err(|error| error.to_string())?;
+    let revision = refs
+        .refs
+        .iter()
+        .find(|reference| reference.name == repo.default_branch)
+        .or_else(|| {
+            refs.refs
+                .iter()
+                .find(|reference| reference.name == refs.default_branch)
+        })
+        .map(|reference| reference.object_id.clone());
+    match revision {
+        Some(revision) if !revision.is_empty() => {
+            refresh_workflow_count(state, repo, &revision).await
+        }
+        _ => {
+            state
+                .store
+                .set_repo_workflow_count(repo.id, Some(0))
+                .map_err(|error| error.to_string())?;
+            Ok(0)
+        }
+    }
+}
+
+/// Whether a push changed any file under the workflow directories. Used to
+/// decide whether the cached workflow count needs recomputing.
+pub async fn workflow_dirs_touched(
+    state: &AppState,
+    repo: &RepoRecord,
+    old_revision: Option<&str>,
+    new_revision: &str,
+) -> Result<bool, String> {
+    async fn workflow_entries(
+        state: &AppState,
+        repo: &RepoRecord,
+        revision: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let tree = state
+            .backend
+            .list_tree(&repo.storage_key, revision, "", Some(0))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(tree
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == "blob"
+                    && WORKFLOW_DIRS
+                        .iter()
+                        .any(|directory| entry.path.starts_with(directory))
+            })
+            .map(|entry| (entry.path, entry.object_id))
+            .collect())
+    }
+    let new_entries = workflow_entries(state, repo, new_revision).await?;
+    let old_entries = match old_revision.filter(|revision| !revision.is_empty()) {
+        Some(revision) => workflow_entries(state, repo, revision)
+            .await
+            .unwrap_or_default(),
+        None => BTreeMap::new(),
+    };
+    Ok(new_entries != old_entries)
+}
+
 /// Trigger all matching workflows on a push to `refname`.
 pub async fn trigger_push(
     state: &AppState,
@@ -112,7 +228,7 @@ pub async fn trigger_push(
     let files = read_workflow_files(state, repo, commit_sha).await?;
     let title = commit_title(state, repo, commit_sha).await;
     let mut runs = Vec::new();
-    for result in discover_workflows(&files) {
+    for result in discover_repo_workflows(state, repo, &files) {
         let discovered = match result {
             Ok(discovered) => discovered,
             Err(error) => {
@@ -218,7 +334,7 @@ pub async fn trigger_manual(
     let files = read_workflow_files(state, repo, &commit_sha).await?;
     let title = commit_title(state, repo, &commit_sha).await;
     let mut matched = Vec::new();
-    for result in discover_workflows(&files) {
+    for result in discover_repo_workflows(state, repo, &files) {
         let discovered = match result {
             Ok(discovered) => discovered,
             Err(error) => {
@@ -277,7 +393,7 @@ pub async fn rerun_run(
         .ok_or_else(|| format!("workflow run {run_id} not found"))?;
     let files = read_workflow_files(state, repo, &original.commit_sha).await?;
     let mut found = None;
-    for result in discover_workflows(&files) {
+    for result in discover_repo_workflows(state, repo, &files) {
         match result {
             Ok(discovered) if discovered.path == original.workflow_path => {
                 found = Some(discovered);

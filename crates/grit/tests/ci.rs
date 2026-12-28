@@ -94,11 +94,13 @@ async fn manual_dispatch_creates_run_and_runner_reports_logs_and_success() -> Re
     );
     let no_ci_page = get(&harness.router, "/r/acme/widget", None).await?;
     assert_eq!(no_ci_page.status, StatusCode::OK);
+    let no_ci_html = no_ci_page.text();
+    assert!(!no_ci_html.contains("commit-ci"), "{no_ci_html}");
     assert!(
-        !no_ci_page.text().contains("commit-ci"),
-        "{}",
-        no_ci_page.text()
+        no_ci_html.contains("Actions <span class=\"counter\">1</span>"),
+        "{no_ci_html}"
     );
+    assert_eq!(harness.store.repo_workflow_count(repo.id)?, Some(1));
 
     let dispatch = post_json(
         &harness.router,
@@ -342,6 +344,7 @@ jobs:
             ..Default::default()
         },
     )?;
+    assert_eq!(harness.store.repo_workflow_count(repo.id)?, Some(1));
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].workflow_name, "Push CI");
     assert_eq!(runs[0].event, "push");

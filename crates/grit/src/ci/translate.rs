@@ -1,10 +1,10 @@
 //! Workflow discovery and translation from GitHub/Forgejo dialects to Grit CI.
 //!
-//! Precedence for discovering workflows from a repository tree:
-//! 1. `.grit/workflows/*.yml` or `*.yaml` (canonical Grit dialect);
-//! 2. otherwise `.forgejo/workflows/*.yml` or `*.yaml` (Forgejo is
-//!    GitHub-compatible);
-//! 3. otherwise `.github/workflows/*.yml` or `*.yaml`.
+//! Precedence for discovering workflows from a repository tree follows the
+//! configured [`crate::config_files::WorkflowSource`]: `grit` uses only
+//! `.grit/workflows/`; `github` and `forgejo` fall back to that forge's
+//! directory; `either` uses a single `.github/` or `.forgejo/` directory when
+//! only one exists and neither when both exist.
 //!
 //! Translation normalizes GitHub/Forgejo syntax into Grit's workflow model:
 //! `on` string/list/mapping forms, GitHub-style permission mappings, and
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 use crate::ci::workflow::{Workflow, WorkflowError, parse_workflow_value};
+use crate::config_files::WorkflowSource;
 
 /// Which repository workflow convention a discovered workflow came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +71,7 @@ pub struct DiscoveredWorkflow {
 /// workflow files exist in any supported directory, the result is empty.
 pub fn discover_workflows(
     files: &BTreeMap<String, String>,
+    source: WorkflowSource,
 ) -> Vec<Result<DiscoveredWorkflow, WorkflowError>> {
     let mut grit_paths = Vec::new();
     let mut forgejo_paths = Vec::new();
@@ -89,10 +91,17 @@ pub fn discover_workflows(
 
     let (paths, dialect) = if !grit_paths.is_empty() {
         (grit_paths, WorkflowDialect::Grit)
-    } else if !forgejo_paths.is_empty() {
-        (forgejo_paths, WorkflowDialect::Forgejo)
     } else {
-        (github_paths, WorkflowDialect::GitHub)
+        match source {
+            WorkflowSource::Grit => (Vec::new(), WorkflowDialect::Grit),
+            WorkflowSource::Github => (github_paths, WorkflowDialect::GitHub),
+            WorkflowSource::Forgejo => (forgejo_paths, WorkflowDialect::Forgejo),
+            WorkflowSource::Either => match (github_paths.is_empty(), forgejo_paths.is_empty()) {
+                (false, true) => (github_paths, WorkflowDialect::GitHub),
+                (true, false) => (forgejo_paths, WorkflowDialect::Forgejo),
+                _ => (Vec::new(), WorkflowDialect::Grit),
+            },
+        }
     };
 
     paths
@@ -188,29 +197,63 @@ mod tests {
             (".forgejo/workflows/ci.yml", MINIMAL),
             (".github/workflows/ci.yml", MINIMAL),
         ]);
-        let discovered = discover_workflows(&all);
-        assert_eq!(discovered.len(), 1);
-        let found = discovered[0].as_ref().unwrap();
-        assert_eq!(found.path, ".grit/workflows/ci.yml");
-        assert_eq!(found.dialect, WorkflowDialect::Grit);
+        for source in [
+            WorkflowSource::Grit,
+            WorkflowSource::Github,
+            WorkflowSource::Forgejo,
+            WorkflowSource::Either,
+        ] {
+            let discovered = discover_workflows(&all, source);
+            assert_eq!(discovered.len(), 1);
+            let found = discovered[0].as_ref().unwrap();
+            assert_eq!(found.path, ".grit/workflows/ci.yml");
+            assert_eq!(found.dialect, WorkflowDialect::Grit);
+        }
 
-        let forgejo_github = files(&[
+        let github_only = files(&[(".github/workflows/ci.yml", MINIMAL)]);
+        for source in [WorkflowSource::Github, WorkflowSource::Either] {
+            let discovered = discover_workflows(&github_only, source);
+            assert_eq!(discovered.len(), 1);
+            assert_eq!(
+                discovered[0].as_ref().unwrap().dialect,
+                WorkflowDialect::GitHub
+            );
+        }
+        for source in [WorkflowSource::Grit, WorkflowSource::Forgejo] {
+            assert!(discover_workflows(&github_only, source).is_empty());
+        }
+
+        let forgejo_only = files(&[(".forgejo/workflows/ci.yml", MINIMAL)]);
+        for source in [WorkflowSource::Forgejo, WorkflowSource::Either] {
+            let discovered = discover_workflows(&forgejo_only, source);
+            assert_eq!(discovered.len(), 1);
+            assert_eq!(
+                discovered[0].as_ref().unwrap().dialect,
+                WorkflowDialect::Forgejo
+            );
+        }
+        for source in [WorkflowSource::Grit, WorkflowSource::Github] {
+            assert!(discover_workflows(&forgejo_only, source).is_empty());
+        }
+
+        let both = files(&[
             (".forgejo/workflows/ci.yaml", MINIMAL),
             (".github/workflows/ci.yml", MINIMAL),
         ]);
-        let discovered = discover_workflows(&forgejo_github);
-        assert_eq!(discovered.len(), 1);
+        assert!(discover_workflows(&both, WorkflowSource::Either).is_empty());
         assert_eq!(
-            discovered[0].as_ref().unwrap().dialect,
-            WorkflowDialect::Forgejo
-        );
-
-        let github_only = files(&[(".github/workflows/ci.yml", MINIMAL)]);
-        let discovered = discover_workflows(&github_only);
-        assert_eq!(discovered.len(), 1);
-        assert_eq!(
-            discovered[0].as_ref().unwrap().dialect,
+            discover_workflows(&both, WorkflowSource::Github)[0]
+                .as_ref()
+                .unwrap()
+                .dialect,
             WorkflowDialect::GitHub
+        );
+        assert_eq!(
+            discover_workflows(&both, WorkflowSource::Forgejo)[0]
+                .as_ref()
+                .unwrap()
+                .dialect,
+            WorkflowDialect::Forgejo
         );
     }
 
@@ -222,7 +265,7 @@ mod tests {
             (".github/workflows/notes.txt", "ignored"),
             (".github/workflows/sub/nested.yml", "ignored"),
         ]);
-        let discovered = discover_workflows(&tree);
+        let discovered = discover_workflows(&tree, WorkflowSource::Github);
         assert_eq!(discovered.len(), 2);
         assert_eq!(
             discovered[0].as_ref().unwrap_err().path,
@@ -305,7 +348,7 @@ jobs:
     fn forgejo_is_github_compatible() {
         let yaml = "on: [push, workflow_dispatch]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v3\n";
         let tree = files(&[(".forgejo/workflows/ci.yml", yaml)]);
-        let discovered = discover_workflows(&tree);
+        let discovered = discover_workflows(&tree, WorkflowSource::Forgejo);
         let found = discovered[0].as_ref().unwrap();
         assert_eq!(found.dialect, WorkflowDialect::Forgejo);
         assert_eq!(
@@ -330,7 +373,14 @@ jobs:
     #[test]
     fn no_workflows_returns_empty() {
         let tree = files(&[("README.md", "hi"), (".github/workflows/readme.md", "x")]);
-        assert!(discover_workflows(&tree).is_empty());
-        assert!(discover_workflows(&BTreeMap::new()).is_empty());
+        for source in [
+            WorkflowSource::Grit,
+            WorkflowSource::Github,
+            WorkflowSource::Forgejo,
+            WorkflowSource::Either,
+        ] {
+            assert!(discover_workflows(&tree, source).is_empty());
+            assert!(discover_workflows(&BTreeMap::new(), source).is_empty());
+        }
     }
 }

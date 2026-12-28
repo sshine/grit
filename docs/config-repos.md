@@ -73,9 +73,14 @@ approach of not revealing whether a private repository exists. Setting it to
 message explaining which action is missing.
 
 ```toml
-# org-template.toml — initial org.toml for new organisations
-[org]
-description = ""
+# config.toml
+schema_version = 2
+
+[ci]
+# Default workflow directory: "grit" (.grit/workflows/ only), "github"
+# (.github/workflows/ fallback), "forgejo" (.forgejo/workflows/ fallback) or
+# "either" (one of github/forgejo if only one exists, neither if both do).
+workflows = "grit"
 ```
 
 ```toml
@@ -85,6 +90,13 @@ visibility = "internal"
 default_branch = "main"
 # archived = false
 # immutable_releases = false
+# workflows = "grit"
+```
+
+```toml
+# org-template.toml — initial org.toml for new organisations
+[org]
+description = ""
 ```
 
 ```toml
@@ -111,6 +123,7 @@ visibility = "private"
 default_branch = "main"
 # archived = false
 # immutable_releases = false
+# workflows = "github"
 ```
 
 ```toml
@@ -124,6 +137,7 @@ visibility = "public"
 default_branch = "main"
 archived = false
 immutable_releases = false
+workflows = "github"      # optional override of the org/default workflow source
 
 [[binding]]
 subject = "group:devs"

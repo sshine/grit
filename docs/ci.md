@@ -7,6 +7,18 @@ supported: when a repository has no `.grit/workflows/` files, Grit translates
 is Grit's own and adds cross-repository job-token capabilities and explicit
 `[[runner]]` definitions out of tree in `_root/_config/config.toml`.
 
+Workflows are discovered with a configurable directory preference:
+`_root/_config/config.toml` sets the default with `[ci] workflows = "grit"`,
+organisation `defaults.toml` may set `[repo] workflows`, and
+`repos/<name>.toml` may override it per repository. Values are `grit` (only
+`.grit/workflows/`, the default), `github` (fall back to `.github/workflows/`),
+`forgejo` (fall back to `.forgejo/workflows/`), or `either` (fall back to
+whichever of `.github/workflows/` and `.forgejo/workflows/` is present, and
+neither when both exist). The repository Actions tab shows a cached count of
+valid workflows in the selected directory; the count is recalculated when a
+push touches any workflow directory and is invalidated when the preference
+changes.
+
 The model is deliberately small: a **workflow** declares triggers, jobs and
 steps; a **workflow run** is one trigger occurrence for a commit and ref; a
 **job** is one entry under `jobs:` scheduled onto a **runner definition** by its
