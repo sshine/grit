@@ -8,6 +8,12 @@
 //!
 //! Expressions such as `${{ github.ref }}` or `${{ matrix.os }}` are preserved
 //! verbatim for the runner to evaluate.
+//!
+//! `uses:` steps accept Grit action references `org/repo[/path]@ref`.
+//! Built-in references in the `actions/` and `grit/` namespaces are
+//! canonicalized to embedded built-in actions (`actions/checkout@*` and
+//! `grit/checkout@*` become `grit/checkout@v1`); malformed references and
+//! unknown built-ins fail parsing with a clear diagnostic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -15,10 +21,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
+pub use crate::ci::actions::CANONICAL_CHECKOUT;
+use crate::ci::actions::canonicalize_uses;
 use crate::ci::permissions::{PermissionsSpec, default_permissions, parse_permissions_value};
-
-/// Canonical built-in checkout action written into translated step specs.
-pub const CANONICAL_CHECKOUT: &str = "grit/checkout@v1";
 
 /// A parsed CI workflow.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -658,36 +663,26 @@ fn parse_step(value: &Value, job_id: &str, step_number: usize) -> Result<StepSpe
             if uses.is_empty() {
                 return Err(format!("{what}: `uses` must not be empty"));
             }
-            if uses == "actions/checkout" || uses == "grit/checkout" {
-                return Err(format!(
-                    "{what}: checkout action `{uses}` must include a version, for example `actions/checkout@v4`"
-                ));
-            }
-            if !is_builtin_checkout(uses) {
-                return Err(format!(
-                    "{what}: unsupported action `{uses}`: only the built-in checkout action (`actions/checkout@*` or `grit/checkout@*`) is supported; composite, JavaScript and Docker actions are not supported yet"
-                ));
-            }
-            for input in step.with.keys() {
-                if !matches!(input.as_str(), "ref" | "path" | "fetch-depth") {
-                    return Err(format!(
-                        "{what}: unsupported checkout input `{input}`; supported inputs are ref, path and fetch-depth"
-                    ));
+            let canonical = canonicalize_uses(uses).map_err(|error| format!("{what}: {error}"))?;
+            if canonical == CANONICAL_CHECKOUT {
+                for input in step.with.keys() {
+                    if !matches!(input.as_str(), "ref" | "path" | "fetch-depth") {
+                        return Err(format!(
+                            "{what}: unsupported checkout input `{input}`; supported inputs are ref, path and fetch-depth"
+                        ));
+                    }
                 }
             }
-            step.uses = Some(CANONICAL_CHECKOUT.to_string());
+            step.uses = Some(canonical);
         }
     }
     Ok(step)
 }
 
-/// Whether `uses` names the built-in checkout action (`actions/checkout@*` or
-/// `grit/checkout@*`).
+/// Whether `uses` names or canonicalizes to the built-in checkout action.
 pub fn is_builtin_checkout(uses: &str) -> bool {
-    let Some((action, version)) = uses.split_once('@') else {
-        return false;
-    };
-    !version.trim().is_empty() && matches!(action, "actions/checkout" | "grit/checkout")
+    uses == CANONICAL_CHECKOUT
+        || canonicalize_uses(uses).is_ok_and(|canonical| canonical == CANONICAL_CHECKOUT)
 }
 
 fn validate_jobs(jobs: &BTreeMap<String, JobSpec>) -> Result<(), String> {
@@ -1271,6 +1266,86 @@ jobs:
             assert!(
                 parse_workflow("p.yml", yaml).is_err(),
                 "expected {label} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_custom_and_builtin_composite_action_references() {
+        let workflow = parse_workflow(
+            "p.yml",
+            r#"
+on: push
+jobs:
+  build:
+    runs-on: x
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/echo@v1
+        with:
+          message: hi
+      - uses: acme/widget/actions/greet@v1
+        with:
+          who: grit
+      - uses: org/shared-action@refs/heads/main
+"#,
+        )
+        .unwrap();
+        let steps = &workflow.jobs["build"].steps;
+        assert_eq!(steps[0].uses.as_deref(), Some("grit/checkout@v1"));
+        assert_eq!(steps[1].uses.as_deref(), Some("grit/echo@v1"));
+        assert_eq!(
+            steps[2].uses.as_deref(),
+            Some("acme/widget/actions/greet@v1")
+        );
+        assert_eq!(
+            steps[3].uses.as_deref(),
+            Some("org/shared-action@refs/heads/main")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_unknown_and_remote_action_references() {
+        let cases = [
+            (
+                "missing version",
+                "actions/checkout",
+                "must include a version",
+            ),
+            ("empty version", "actions/checkout@", "empty version"),
+            (
+                "malformed path",
+                "org//repo@v1",
+                "malformed action reference",
+            ),
+            (
+                "parent traversal",
+                "org/repo/../x@v1",
+                "malformed action reference",
+            ),
+            ("docker action", "docker://alpine", "Docker action"),
+            ("local action", "./local", "local action path"),
+            ("remote url", "https://example.com/action.yml", "remote URL"),
+            (
+                "unknown builtin",
+                "actions/setup-node@v4",
+                "unknown built-in action",
+            ),
+            (
+                "unknown builtin version",
+                "actions/echo@v2",
+                "unknown version",
+            ),
+        ];
+        for (label, uses, needle) in cases {
+            let yaml = format!(
+                "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: {uses}\n"
+            );
+            let error =
+                parse_workflow("p.yml", &yaml).expect_err(&format!("expected {label} to fail"));
+            assert!(
+                error.to_string().contains(needle),
+                "{label}: expected `{needle}` in `{error}`"
             );
         }
     }

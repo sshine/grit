@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ci::actions::ResolvedAction;
 use crate::ci::workflow::{JobSpec, Workflow};
 
 /// Endpoint for runner registration.
@@ -78,6 +79,17 @@ pub struct JobAssignment {
     pub token_expires_at: Option<u64>,
     pub env: BTreeMap<String, String>,
     pub steps: Vec<ResolvedStep>,
+    /// Resolved action manifests and their attenuated capabilities, keyed by
+    /// canonical action reference. Vendored into the assignment so the runner
+    /// never fetches actions over the network.
+    #[serde(default)]
+    pub actions: BTreeMap<String, ResolvedAction>,
+    /// Job-token capabilities; action capabilities must be a subset.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Whether privileged actions were explicitly opted in for this job.
+    #[serde(default)]
+    pub allow_privileged_actions: bool,
     pub timeout_seconds: u64,
     pub checkout_enabled: bool,
     pub labels: Vec<String>,
@@ -97,6 +109,10 @@ pub struct ResolvedStep {
     pub shell: Option<String>,
     pub working_directory: Option<String>,
     pub continue_on_error: bool,
+    /// Attenuated capabilities derived for this action step. Empty for run
+    /// steps and for actions whose manifest declares no permissions.
+    #[serde(default)]
+    pub action_capabilities: Vec<String>,
 }
 
 /// Shared lifecycle status for runs, jobs and (with fewer states) steps.
@@ -272,6 +288,7 @@ pub fn resolve_steps(
                 shell,
                 working_directory,
                 continue_on_error: step.continue_on_error,
+                action_capabilities: Vec::new(),
             }
         })
         .collect()
@@ -376,7 +393,11 @@ mod tests {
                 shell: None,
                 working_directory: None,
                 continue_on_error: false,
+                action_capabilities: Vec::new(),
             }],
+            actions: BTreeMap::new(),
+            capabilities: Vec::new(),
+            allow_privileged_actions: false,
             timeout_seconds: 900,
             checkout_enabled: true,
             labels: vec!["linux".to_string()],

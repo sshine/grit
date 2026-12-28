@@ -23,6 +23,41 @@ fn workflow_file(yaml: &str) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
+fn workflow_file_with_actions(yaml: &str, actions: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+    let mut files = workflow_file(yaml);
+    for (path, content) in actions {
+        files.insert((*path).to_string(), content.as_bytes().to_vec());
+    }
+    files
+}
+
+fn grant_ci_bindings(
+    harness: &Harness,
+    org: &grit::model::OrgRecord,
+    repo: &grit::model::RepoRecord,
+) -> Result<()> {
+    for action in [
+        Action::RunnerExec,
+        Action::ContentsRead,
+        Action::ContentsWrite,
+        Action::ReleaseRead,
+        Action::ReleaseWrite,
+    ] {
+        add_binding(&harness.store, org, Some(repo), "user:alice", action, None)?;
+    }
+    Ok(())
+}
+
+async fn dispatch_ci(harness: &Harness) -> Result<common::TestResponse> {
+    post_json(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/runs",
+        Some("alice-owner"),
+        &json!({}),
+    )
+    .await
+}
+
 fn seed_commit(harness: &Harness, repo_key: &str, commit: &str, files: BTreeMap<String, Vec<u8>>) {
     harness.backend.set_repo_commits(
         repo_key,
@@ -555,6 +590,324 @@ async fn cancel_marks_run_cancelled_and_blocks_claims() -> Result<()> {
     .await?;
     assert_eq!(claim.status, StatusCode::CONFLICT);
     Ok(())
+}
+
+#[tokio::test]
+async fn workflow_actions_resolve_vendored_builtins_and_custom_composites() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    grant_ci_bindings(&harness, &org, &repo)?;
+    let workflow = r#"
+name: Actions
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  release: write
+jobs:
+  build:
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/echo@v1
+        with:
+          message: hi
+      - id: greet
+        uses: acme/widget/greet@v1
+        with:
+          who: grit
+      - run: echo done
+"#;
+    let greet = r#"
+name: Greet
+inputs:
+  who:
+    type: string
+    required: true
+outputs:
+  greeting:
+    type: string
+    value: ${{ steps.say.outputs.greeting }}
+permissions:
+  contents: read
+runs:
+  using: composite
+  steps:
+    - id: say
+      shell: sh
+      run: echo hello
+"#;
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"a".repeat(40),
+        workflow_file_with_actions(workflow, &[("greet/action.yml", greet)]),
+    );
+    let dispatch = dispatch_ci(&harness).await?;
+    assert_eq!(dispatch.status, StatusCode::CREATED, "{}", dispatch.text());
+    let run_id = dispatch.json()?["run"]["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("missing run id"))?;
+    let job = ci_store::list_run_jobs(&harness.store, run_id)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("missing job"))?;
+    let contents_read = "grit:repo:acme/widget:contents:read?ref=refs/heads/main".to_string();
+    assert!(
+        job.capabilities
+            .iter()
+            .any(|cap| cap == "delegation:token:*:delegate"),
+        "job capabilities: {:?}",
+        job.capabilities
+    );
+    assert!(
+        job.capabilities
+            .iter()
+            .any(|cap| cap.starts_with("grit:repo:acme/widget:contents:write")),
+        "job capabilities: {:?}",
+        job.capabilities
+    );
+    let spec = ci_store::get_job_spec(&harness.store, job.id)?
+        .ok_or_else(|| anyhow!("missing job spec"))?;
+    assert_eq!(spec.steps.len(), 4);
+    assert_eq!(spec.steps[0].uses.as_deref(), Some("grit/checkout@v1"));
+    assert_eq!(
+        spec.steps[0].with.get("fetch-depth").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        spec.steps[0].with.get("path").map(String::as_str),
+        Some(".")
+    );
+    assert_eq!(
+        spec.steps[0].action_capabilities,
+        vec![contents_read.clone()]
+    );
+    assert_eq!(spec.steps[1].uses.as_deref(), Some("grit/echo@v1"));
+    assert_eq!(
+        spec.steps[1].with.get("uppercase").map(String::as_str),
+        Some("false")
+    );
+    assert!(spec.steps[1].action_capabilities.is_empty());
+    assert_eq!(spec.steps[2].uses.as_deref(), Some("acme/widget/greet@v1"));
+    assert_eq!(
+        spec.steps[2].with.get("who").map(String::as_str),
+        Some("grit")
+    );
+    assert_eq!(
+        spec.steps[2].action_capabilities,
+        vec![contents_read.clone()]
+    );
+    assert!(spec.steps[3].uses.is_none());
+
+    let checkout = spec
+        .actions
+        .get("grit/checkout@v1")
+        .expect("checkout action");
+    assert!(checkout.manifest.is_builtin_checkout());
+    assert_eq!(checkout.capabilities, vec![contents_read.clone()]);
+    let echo = spec.actions.get("grit/echo@v1").expect("echo action");
+    assert!(echo.manifest.composite_steps().is_some());
+    assert!(echo.capabilities.is_empty());
+    let greet_action = spec
+        .actions
+        .get("acme/widget/greet@v1")
+        .expect("greet action");
+    assert_eq!(
+        greet_action.origin,
+        grit::ci::actions::ActionOrigin::Repository
+    );
+    assert_eq!(greet_action.capabilities, vec![contents_read.clone()]);
+    assert!(!spec.allow_privileged_actions);
+
+    harness
+        .verifier
+        .insert("job-token-actions", job_identity(job.id, "job-jti-actions"));
+    let claim = post_json(
+        &harness.router,
+        "/api/v1/runner/claim",
+        Some("job-token-actions"),
+        &serde_json::to_value(ClaimRequest {
+            runner_id: "k8s-job-actions".to_string(),
+            labels: Vec::new(),
+            capacity: 1,
+        })?,
+    )
+    .await?;
+    assert_eq!(claim.status, StatusCode::OK, "{}", claim.text());
+    let assignment = claim.json()?;
+    let claimed = &assignment["job"];
+    assert_eq!(claimed["job_id"], job.id);
+    assert_eq!(claimed["allow_privileged_actions"], false);
+    assert!(
+        claimed["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "delegation:token:*:delegate")),
+        "assignment capabilities: {}",
+        claimed["capabilities"]
+    );
+    assert!(claimed["actions"].get("grit/checkout@v1").is_some());
+    assert!(claimed["actions"].get("grit/echo@v1").is_some());
+    assert!(claimed["actions"].get("acme/widget/greet@v1").is_some());
+    assert_eq!(
+        claimed["steps"][2]["action_capabilities"],
+        json!([contents_read])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_privileged_and_mistyped_actions_fail_before_runner_execution() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    grant_ci_bindings(&harness, &org, &repo)?;
+    let base_workflow = |step: &str| {
+        format!(
+            "name: Actions\non:\n  workflow_dispatch:\njobs:\n  build:\n    runs-on: nixos\n    steps:\n      - {step}\n"
+        )
+    };
+    let greet = r#"
+name: Greet
+inputs:
+  who:
+    type: string
+    required: true
+  retries:
+    type: number
+    default: 1
+runs:
+  using: composite
+  steps:
+    - run: echo hi
+"#;
+    let root_action = r#"
+name: Root
+privileged: true
+runs:
+  using: composite
+  steps:
+    - run: echo root
+"#;
+    let cases = [
+        (
+            "uses: acme/widget/missing@v1",
+            vec![("greet/action.yml", greet)],
+            "unknown action",
+        ),
+        (
+            "uses: acme/widget/greet@v1",
+            vec![("greet/action.yml", greet)],
+            "requires input `who`",
+        ),
+        (
+            "uses: acme/widget/greet@v1\n        with:\n          who: grit\n          bogus: x",
+            vec![("greet/action.yml", greet)],
+            "does not accept input `bogus`",
+        ),
+        (
+            "uses: acme/widget/greet@v1\n        with:\n          who: grit\n          retries: many",
+            vec![("greet/action.yml", greet)],
+            "not a valid number",
+        ),
+        (
+            "uses: acme/widget/root@v1",
+            vec![("root/action.yml", root_action)],
+            "privileged",
+        ),
+    ];
+    for (index, (step, actions, needle)) in cases.into_iter().enumerate() {
+        // Use distinct commits and workflow selections, but each seed replaces
+        // the repository files used by dispatch.
+        seed_commit(
+            &harness,
+            &repo.storage_key,
+            &format!("{:040x}", index + 1),
+            workflow_file_with_actions(&base_workflow(step), &actions),
+        );
+        let dispatch = dispatch_ci(&harness).await?;
+        assert_eq!(
+            dispatch.status,
+            StatusCode::BAD_REQUEST,
+            "case {index} unexpected response: {}",
+            dispatch.text()
+        );
+        let text = dispatch.text();
+        assert!(
+            text.contains(needle),
+            "case {index}: expected `{needle}` in `{text}`"
+        );
+    }
+    let runs = ci_store::list_runs(
+        &harness.store,
+        repo.id,
+        &ci_store::RunFilters {
+            limit: Some(10),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        runs.is_empty(),
+        "no run should be created for rejected actions"
+    );
+
+    // Explicit opt-in allows a privileged action to resolve.
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"f".repeat(40),
+        workflow_file_with_actions(
+            &base_workflow("uses: acme/widget/root@v1"),
+            &[("root/action.yml", root_action)],
+        ),
+    );
+    let files = grit::ci::read_action_files(&harness.state, &repo, &"f".repeat(40))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let discovered = grit::ci::discover_workflows(
+        &BTreeMap::from([(
+            ".grit/workflows/ci.yml".to_string(),
+            base_workflow("uses: acme/widget/root@v1"),
+        )]),
+        grit::config_files::WorkflowSource::Grit,
+    );
+    let discovered = discovered.into_iter().next().unwrap().unwrap();
+    let run = grit::ci::create_run_for_workflow_with_actions(
+        &harness.state,
+        &repo,
+        &alice_identity(),
+        &discovered,
+        "workflow_dispatch",
+        "refs/heads/main",
+        &"f".repeat(40),
+        None,
+        &files,
+        grit::ci::ActionResolutionPolicy {
+            allow_privileged_actions: true,
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let job = ci_store::list_run_jobs(&harness.store, run.id)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("missing privileged job"))?;
+    let spec = ci_store::get_job_spec(&harness.store, job.id)?
+        .ok_or_else(|| anyhow!("missing privileged spec"))?;
+    assert!(spec.allow_privileged_actions);
+    assert!(
+        spec.actions
+            .get("acme/widget/root@v1")
+            .is_some_and(|action| action.manifest.privileged)
+    );
+    Ok(())
+}
+
+fn alice_identity() -> Identity {
+    let mut identity = Identity::anonymous();
+    identity.anonymous = false;
+    identity.subject = "user:alice".to_string();
+    identity.name = Some("Alice".to_string());
+    identity.email = Some("alice@example.test".to_string());
+    identity
 }
 
 #[tokio::test]

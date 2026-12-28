@@ -9,10 +9,12 @@
 //! Translation normalizes GitHub/Forgejo syntax into Grit's workflow model:
 //! `on` string/list/mapping forms, GitHub-style permission mappings, and
 //! built-in checkout uses (`actions/checkout@*` and `grit/checkout@*` are
-//! canonicalized to `grit/checkout@v1`). GitHub-style `${{ ... }}` expressions
-//! are left intact for the runner to evaluate. Non-checkout remote actions are
-//! rejected with a clear translation diagnostic because composite, JavaScript
-//! and Docker actions are not supported yet.
+//! canonicalized to `grit/checkout@v1`). Grit action references
+//! (`org/repo[/path]@ref`) are preserved for resolution against built-ins and
+//! repository-vendored composite actions; remote marketplace actions with
+//! unknown names are rejected with a clear diagnostic and never fetched over
+//! the network. GitHub-style `${{ ... }}` expressions are left intact for the
+//! runner to evaluate.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -340,8 +342,33 @@ jobs:
             .unwrap_err();
         let text = error.to_string();
         assert!(text.contains("actions/setup-node@v4"), "{text}");
-        assert!(text.contains("composite, JavaScript and Docker"), "{text}");
+        assert!(text.contains("unknown built-in action"), "{text}");
+        assert!(text.contains("not fetched"), "{text}");
         assert!(text.contains("github translation"), "{text}");
+    }
+
+    #[test]
+    fn custom_and_builtin_composite_actions_translate_for_github() {
+        let yaml = r#"
+on: push
+jobs:
+  a:
+    runs-on: x
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/echo@v1
+        with:
+          message: hi
+      - uses: acme/shared-action@v1
+"#;
+        let value: Value = serde_yaml::from_str(yaml).unwrap();
+        let workflow =
+            translate_workflow(&value, WorkflowDialect::GitHub, ".github/workflows/ci.yml")
+                .unwrap();
+        let steps = &workflow.jobs["a"].steps;
+        assert_eq!(steps[0].uses.as_deref(), Some(CANONICAL_CHECKOUT));
+        assert_eq!(steps[1].uses.as_deref(), Some("grit/echo@v1"));
+        assert_eq!(steps[2].uses.as_deref(), Some("acme/shared-action@v1"));
     }
 
     #[test]

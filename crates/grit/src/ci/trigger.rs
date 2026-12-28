@@ -8,6 +8,10 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use crate::ci::actions::{
+    ActionCapabilityContext, ActionResolutionPolicy, ActionSource, ResolvedAction,
+    derive_action_capabilities, resolve_action,
+};
 use crate::ci::permissions::{DELEGATION_CAPABILITY, JobCapabilityInput, derive_job_capabilities};
 use crate::ci::protocol::{ResolvedStep, RunStatus, resolve_steps, substitute_matrix};
 use crate::ci::store::{self, CreateRunInput, NewJob, RunRecord, StoredJobSpec};
@@ -77,6 +81,47 @@ pub async fn read_workflow_files(
         files.insert(entry.path, text);
     }
     Ok(files)
+}
+
+/// Read vendored action manifests (`action.yml`/`action.yaml`) from the
+/// repository at `revision`. Manifests are loaded from the local repository
+/// store only; no network fetch is performed.
+pub async fn read_action_files(
+    state: &AppState,
+    repo: &RepoRecord,
+    revision: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let tree = state
+        .backend
+        .list_tree(&repo.storage_key, revision, "", Some(0))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut entries: Vec<_> = tree
+        .entries
+        .into_iter()
+        .filter(|entry| entry.kind == "blob" && is_action_manifest_path(&entry.path))
+        .collect();
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let blob = state
+            .backend
+            .get_blob(&repo.storage_key, &format!("{revision}:{}", entry.path))
+            .await
+            .map_err(|error| format!("read action manifest `{}`: {error}", entry.path))?;
+        let text = String::from_utf8(blob.bytes).map_err(|error| {
+            format!(
+                "action manifest `{}` is not valid UTF-8: {error}",
+                entry.path
+            )
+        })?;
+        files.insert(entry.path, text);
+    }
+    Ok(files)
+}
+
+fn is_action_manifest_path(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("action.yml" | "action.yaml"))
 }
 
 async fn commit_title(state: &AppState, repo: &RepoRecord, revision: &str) -> Option<String> {
@@ -226,6 +271,7 @@ pub async fn trigger_push(
         return Ok(Vec::new());
     }
     let files = read_workflow_files(state, repo, commit_sha).await?;
+    let action_files = read_action_files(state, repo, commit_sha).await?;
     let title = commit_title(state, repo, commit_sha).await;
     let mut runs = Vec::new();
     for result in discover_repo_workflows(state, repo, &files) {
@@ -239,7 +285,7 @@ pub async fn trigger_push(
         if !discovered.workflow.matches_ref("push", refname) {
             continue;
         }
-        let run = create_run_for_workflow(
+        let run = create_run_for_workflow_with_actions(
             state,
             repo,
             identity,
@@ -248,6 +294,8 @@ pub async fn trigger_push(
             refname,
             commit_sha,
             title.clone(),
+            &action_files,
+            ActionResolutionPolicy::default(),
         )?;
         runs.push(run);
     }
@@ -332,6 +380,7 @@ pub async fn trigger_manual(
         .map_err(|error| error.to_string())?;
     let (refname, commit_sha) = resolve_manual_target(&refs, ref_spec, &repo.default_branch)?;
     let files = read_workflow_files(state, repo, &commit_sha).await?;
+    let action_files = read_action_files(state, repo, &commit_sha).await?;
     let title = commit_title(state, repo, &commit_sha).await;
     let mut matched = Vec::new();
     for result in discover_repo_workflows(state, repo, &files) {
@@ -365,7 +414,7 @@ pub async fn trigger_manual(
     }
     let mut runs = Vec::with_capacity(matched.len());
     for discovered in &matched {
-        let run = create_run_for_workflow(
+        let run = create_run_for_workflow_with_actions(
             state,
             repo,
             identity,
@@ -374,6 +423,8 @@ pub async fn trigger_manual(
             &refname,
             &commit_sha,
             title.clone(),
+            &action_files,
+            ActionResolutionPolicy::default(),
         )?;
         runs.push(run);
     }
@@ -392,6 +443,7 @@ pub async fn rerun_run(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("workflow run {run_id} not found"))?;
     let files = read_workflow_files(state, repo, &original.commit_sha).await?;
+    let action_files = read_action_files(state, repo, &original.commit_sha).await?;
     let mut found = None;
     for result in discover_repo_workflows(state, repo, &files) {
         match result {
@@ -414,7 +466,7 @@ pub async fn rerun_run(
     } else {
         Some(original.title.clone())
     };
-    create_run_for_workflow(
+    create_run_for_workflow_with_actions(
         state,
         repo,
         identity,
@@ -423,6 +475,8 @@ pub async fn rerun_run(
         &original.ref_name,
         &original.commit_sha,
         title,
+        &action_files,
+        ActionResolutionPolicy::default(),
     )
 }
 
@@ -436,6 +490,10 @@ struct ExpandedJob<'a> {
 
 /// Expand one discovered workflow into jobs, filter its job-token capabilities
 /// against the triggering identity and create the workflow run.
+///
+/// This compatibility wrapper resolves built-in actions only (no repository
+/// action manifests) with default policy. Trigger paths use
+/// [`create_run_for_workflow_with_actions`].
 #[allow(clippy::too_many_arguments)]
 pub fn create_run_for_workflow(
     state: &AppState,
@@ -446,6 +504,35 @@ pub fn create_run_for_workflow(
     refname: &str,
     commit_sha: &str,
     title_override: Option<String>,
+) -> Result<RunRecord, String> {
+    create_run_for_workflow_with_actions(
+        state,
+        repo,
+        identity,
+        discovered,
+        event,
+        refname,
+        commit_sha,
+        title_override,
+        &BTreeMap::new(),
+        ActionResolutionPolicy::default(),
+    )
+}
+
+/// Expand one discovered workflow with vendored repository action manifests
+/// and an explicit resolution policy.
+#[allow(clippy::too_many_arguments)]
+pub fn create_run_for_workflow_with_actions(
+    state: &AppState,
+    repo: &RepoRecord,
+    identity: &Identity,
+    discovered: &DiscoveredWorkflow,
+    event: &str,
+    refname: &str,
+    commit_sha: &str,
+    title_override: Option<String>,
+    action_files: &BTreeMap<String, String>,
+    policy: ActionResolutionPolicy,
 ) -> Result<RunRecord, String> {
     let workflow = &discovered.workflow;
     let mut expanded_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -519,7 +606,56 @@ pub fn create_run_for_workflow(
             )
         })?;
         let capabilities = filter_capabilities_for_identity(state, identity, &derived)?;
-        let steps: Vec<ResolvedStep> = resolve_steps(job, item.matrix_values.as_ref());
+        let mut steps: Vec<ResolvedStep> = resolve_steps(job, item.matrix_values.as_ref());
+        let source = ActionSource {
+            org: &repo.org,
+            repo: &repo.name,
+            action_files,
+        };
+        let cap_context = ActionCapabilityContext {
+            repo_org: &repo.org,
+            repo_name: &repo.name,
+            default_branch: &repo.default_branch,
+            trigger_ref: refname,
+            trigger_event: event,
+        };
+        let mut actions = BTreeMap::new();
+        let mut stack = Vec::new();
+        for step in &mut steps {
+            let Some(uses) = step.uses.clone() else {
+                continue;
+            };
+            let resolved = resolve_action_tree(
+                &uses,
+                &source,
+                &policy,
+                &capabilities,
+                &cap_context,
+                &mut actions,
+                &mut stack,
+            )
+            .map_err(|error| {
+                format!(
+                    "workflow `{}` job `{}` step {}: {error}",
+                    discovered.path,
+                    item.base_key,
+                    step.index + 1
+                )
+            })?;
+            let resolved_inputs = resolved
+                .manifest
+                .resolve_inputs(&resolved.reference, &step.with)
+                .map_err(|error| {
+                    format!(
+                        "workflow `{}` job `{}` step {}: {error}",
+                        discovered.path,
+                        item.base_key,
+                        step.index + 1
+                    )
+                })?;
+            step.with = resolved_inputs;
+            step.action_capabilities = resolved.capabilities.clone();
+        }
         let checkout_enabled = steps
             .iter()
             .any(|step| step.uses.as_deref().is_some_and(is_builtin_checkout));
@@ -549,6 +685,8 @@ pub fn create_run_for_workflow(
             spec: StoredJobSpec {
                 env,
                 steps,
+                actions,
+                allow_privileged_actions: policy.allow_privileged_actions,
                 timeout_seconds,
                 checkout_enabled,
             },
@@ -580,6 +718,64 @@ pub fn create_run_for_workflow(
         jobs,
     };
     store::create_run(&state.store, input).map_err(|error| error.to_string())
+}
+
+const MAX_ACTION_DEPTH: usize = 16;
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_action_tree(
+    reference: &str,
+    source: &ActionSource<'_>,
+    policy: &ActionResolutionPolicy,
+    job_capabilities: &[String],
+    cap_context: &ActionCapabilityContext<'_>,
+    cache: &mut BTreeMap<String, ResolvedAction>,
+    stack: &mut Vec<String>,
+) -> Result<ResolvedAction, String> {
+    let canonical = crate::ci::actions::canonicalize_uses(reference)?;
+    if let Some(existing) = cache.get(&canonical) {
+        return Ok(existing.clone());
+    }
+    if let Some(position) = stack.iter().position(|item| item == &canonical) {
+        let mut cycle = stack[position..].to_vec();
+        cycle.push(canonical);
+        return Err(format!("action dependency cycle: {}", cycle.join(" -> ")));
+    }
+    if stack.len() >= MAX_ACTION_DEPTH {
+        return Err(format!(
+            "action dependency depth exceeds {MAX_ACTION_DEPTH} while resolving `{canonical}`"
+        ));
+    }
+    let mut resolved = resolve_action(&canonical, source, policy)?;
+    resolved.capabilities =
+        derive_action_capabilities(job_capabilities, &resolved.manifest, cap_context)?;
+    stack.push(canonical.clone());
+    let step_count = resolved.manifest.runs.steps.len();
+    for index in 0..step_count {
+        let nested_uses = resolved.manifest.runs.steps[index].uses.clone();
+        let Some(nested_uses) = nested_uses else {
+            continue;
+        };
+        let nested = resolve_action_tree(
+            &nested_uses,
+            source,
+            policy,
+            job_capabilities,
+            cap_context,
+            cache,
+            stack,
+        )
+        .map_err(|error| format!("action `{canonical}` step {}: {error}", index + 1))?;
+        let provided = resolved.manifest.runs.steps[index].with.clone();
+        let resolved_inputs = nested
+            .manifest
+            .resolve_inputs(&nested.reference, &provided)
+            .map_err(|error| format!("action `{canonical}` step {}: {error}", index + 1))?;
+        resolved.manifest.runs.steps[index].with = resolved_inputs;
+    }
+    stack.pop();
+    cache.insert(canonical, resolved.clone());
+    Ok(resolved)
 }
 
 /// Intersect derived job capabilities with what the triggering identity may do.

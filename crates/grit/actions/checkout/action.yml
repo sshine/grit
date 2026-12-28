@@ -1,0 +1,25 @@
+name: Checkout
+description: Check out the triggering repository at the workflow commit.
+inputs:
+  ref:
+    description: Ref to check out (defaults to the triggering ref).
+    type: string
+    required: false
+  path:
+    description: Relative path under the workspace to place the repository.
+    type: string
+    default: "."
+  fetch-depth:
+    description: Number of commits to fetch; 0 fetches the full history.
+    type: number
+    default: "1"
+outputs:
+  ref:
+    description: Full ref that was checked out.
+    type: string
+    value: ${{ github.ref }}
+permissions:
+  contents: read
+runs:
+  using: builtin
+  builtin: checkout

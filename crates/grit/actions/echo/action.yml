@@ -1,0 +1,31 @@
+name: Echo
+description: Print a message, optionally uppercased, and expose it as an output.
+inputs:
+  message:
+    description: Message to print.
+    type: string
+    required: true
+  uppercase:
+    description: Whether to uppercase the message.
+    type: boolean
+    default: "false"
+outputs:
+  message:
+    description: The message that was printed.
+    type: string
+    value: ${{ steps.print.outputs.message }}
+runs:
+  using: composite
+  steps:
+    - id: print
+      name: Print message
+      shell: sh
+      env:
+        MESSAGE: ${{ inputs.message }}
+        UPPERCASE: ${{ inputs.uppercase }}
+      run: |
+        if [ "$UPPERCASE" = "true" ]; then
+          MESSAGE=$(printf '%s' "$MESSAGE" | tr '[:lower:]' '[:upper:]')
+        fi
+        printf '%s\n' "$MESSAGE"
+        printf 'message=%s\n' "$MESSAGE" >> "$GRIT_OUTPUT"

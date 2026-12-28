@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use crate::ci::actions::ResolvedAction;
 use crate::ci::protocol::{JobAssignment, JobStatus, ResolvedStep, RunStatus, StepStatus};
 use crate::store::{Store, StoreError};
 
@@ -28,6 +29,10 @@ pub struct StoredJobSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub steps: Vec<ResolvedStep>,
+    #[serde(default)]
+    pub actions: BTreeMap<String, ResolvedAction>,
+    #[serde(default)]
+    pub allow_privileged_actions: bool,
     #[serde(default)]
     pub timeout_seconds: u64,
     #[serde(default)]
@@ -1436,8 +1441,8 @@ pub fn assignment_for_job(
     let row = connection
         .query_row(
             "SELECT j.id, j.run_id, j.job_key, j.name, j.runs_on_json, j.spec_json, \
-             r.run_number, r.workflow_path, r.workflow_name, r.ref_name, r.ref_short, \
-             r.commit_sha, r.event, r.actor_subject, r.actor_name, \
+             j.capabilities_json, r.run_number, r.workflow_path, r.workflow_name, r.ref_name, \
+             r.ref_short, r.commit_sha, r.event, r.actor_subject, r.actor_name, \
              o.name, p.name, p.default_branch \
              FROM workflow_jobs j \
              JOIN workflow_runs r ON r.id = j.run_id \
@@ -1453,8 +1458,8 @@ pub fn assignment_for_job(
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
                     row.get::<_, String>(8)?,
                     row.get::<_, String>(9)?,
                     row.get::<_, String>(10)?,
@@ -1465,6 +1470,7 @@ pub fn assignment_for_job(
                     row.get::<_, String>(15)?,
                     row.get::<_, String>(16)?,
                     row.get::<_, String>(17)?,
+                    row.get::<_, String>(18)?,
                 ))
             },
         )
@@ -1476,6 +1482,7 @@ pub fn assignment_for_job(
         job_name,
         runs_on_json,
         spec_json,
+        capabilities_json,
         run_number,
         workflow_path,
         workflow_name,
@@ -1493,6 +1500,7 @@ pub fn assignment_for_job(
         return Ok(None);
     };
     let runs_on: Vec<String> = parse_json(&runs_on_json, "runs_on")?;
+    let capabilities: Vec<String> = parse_json(&capabilities_json, "capabilities")?;
     let spec: StoredJobSpec = parse_json(&spec_json, "job spec")?;
     let run_number = u64::try_from(run_number)
         .map_err(|_| StoreError::Invalid(format!("negative run number {run_number}")))?;
@@ -1526,6 +1534,9 @@ pub fn assignment_for_job(
         token_expires_at,
         env: spec.env,
         steps: spec.steps,
+        actions: spec.actions,
+        capabilities,
+        allow_privileged_actions: spec.allow_privileged_actions,
         timeout_seconds: spec.timeout_seconds,
         checkout_enabled: spec.checkout_enabled,
         labels: runs_on,
@@ -1564,6 +1575,7 @@ mod tests {
             shell: None,
             working_directory: None,
             continue_on_error: false,
+            action_capabilities: Vec::new(),
         }
     }
 
@@ -1571,6 +1583,8 @@ mod tests {
         StoredJobSpec {
             env: BTreeMap::from([("GREETING".to_string(), "hi".to_string())]),
             steps: vec![step(0, "build"), step(1, "test")],
+            actions: BTreeMap::new(),
+            allow_privileged_actions: false,
             timeout_seconds: 3600,
             checkout_enabled: true,
         }

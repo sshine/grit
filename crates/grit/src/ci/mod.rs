@@ -8,6 +8,7 @@
 //! "capabilities"). The YAML key `capabilities:` is only the explicit escape
 //! hatch for cross-repository Whittle capability grants.
 
+pub mod actions;
 pub mod permissions;
 pub mod protocol;
 pub mod store;
@@ -15,6 +16,14 @@ pub mod translate;
 pub mod trigger;
 pub mod workflow;
 
+pub use actions::{
+    ActionCapabilityContext, ActionInput, ActionManifest, ActionOrigin, ActionOutput, ActionRef,
+    ActionResolutionPolicy, ActionRuns, ActionSource, ActionValueType, CANONICAL_CHECKOUT,
+    CANONICAL_ECHO, CompositeStep, ResolvedAction, attenuate_capabilities, builtin_action,
+    builtin_manifests, canonicalize_action_reference, canonicalize_uses,
+    derive_action_capabilities, parse_action_manifest, resolve_action,
+    validate_action_capabilities,
+};
 pub use permissions::{
     ALLOWED_ACTIONS, DELEGATION_CAPABILITY, Grant, GrantTarget, JobCapabilityInput,
     PermissionsSpec, RepoRef, default_permissions, derive_job_capabilities, is_known_action,
@@ -38,11 +47,11 @@ pub use store::{
 };
 pub use translate::{DiscoveredWorkflow, WorkflowDialect, discover_workflows, translate_workflow};
 pub use trigger::{
-    create_run_for_workflow, filter_capabilities_for_identity, read_workflow_files, rerun_run,
+    create_run_for_workflow, create_run_for_workflow_with_actions,
+    filter_capabilities_for_identity, read_action_files, read_workflow_files, rerun_run,
     trigger_manual, trigger_push,
 };
 pub use workflow::{
-    CANONICAL_CHECKOUT, JobSpec, PushFilter, StepSpec, Triggers, Workflow, WorkflowError,
-    expand_matrix, glob_match, is_builtin_checkout, is_safe_identifier, parse_workflow,
-    parse_workflow_value,
+    JobSpec, PushFilter, StepSpec, Triggers, Workflow, WorkflowError, expand_matrix, glob_match,
+    is_builtin_checkout, is_safe_identifier, parse_workflow, parse_workflow_value,
 };
