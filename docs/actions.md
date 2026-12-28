@@ -1,16 +1,25 @@
 # Grit Actions
 
-A **Grit Action** is a reusable step that a workflow references with `uses:`.
+The Grit Actions core defines the offline action model, resolution, pinning
+and dry-run planning for **CI actions** (`uses: org/repo[/path]@version`).
 Actions are vendored into the Grit instance rather than fetched from a public
-marketplace at runtime, and their content is identified by a SHA-256 digest.
-The core types and resolver live in `crates/grit/src/actions/`.
+marketplace at runtime, and their resolved content is identified by a SHA-256
+digest. The core types and resolver live in `crates/grit/src/actions/`.
 
-Terminology follows [docs/domain-model.md](domain-model.md): a **Grit Action**
-is not an authorization **action** such as `contents:read`. An **action
-reference** is `org/repo[/path]@version`; an **action manifest** declares the
-typed interface and implementation shape; the **action pin file** records the
-exact version, Git tag and content digest; the **action registry** stores
-content by digest.
+Terminology follows [docs/domain-model.md](domain-model.md): a **CI action** is
+a reusable workflow step, not an authorization **action** such as
+`contents:read`. An **action reference** is `org/repo[/path]@version`; an
+**action manifest** declares the typed interface and implementation shape; the
+**action pin file** records the exact version, Git tag and content digest; the
+**action registry** stores content by digest. This document calls a CI action
+represented in the core a **Grit Action**.
+
+The G2 workflow runtime currently resolves embedded and repository-local
+`action.yml`/`action.yaml` CI actions in `crates/grit/src/ci/actions.rs`; this
+core uses its typed registry manifest encoding `action.toml` and the pin-file
+resolver. Wiring the workflow runtime and its `action.yml` manifests onto this
+resolver and pin file is follow-up integration. See
+[docs/ci.md](ci.md#ci-actions) for the current runtime format.
 
 ## Action manifest (`action.toml`)
 
@@ -271,12 +280,14 @@ Result: ok (0 error(s), 1 warning(s))
 
 ## Integration notes
 
-Runtime execution (G2) should call `Resolver` with the active `ResolvePolicy`
-and `PinFile` rather than reading pin entries itself, so plan output and real
-runs share validation, blocklist and closure checks. Settings (G3) should
-populate `ResolvePolicy` from the organisation/repository action policy
-settings. The server-side registry implementation is expected to use the same
-`ActionRegistry` trait and content-addressed payloads.
+The G2 workflow/runtime execution path currently has its own embedded/action
+resolution in `ci::actions`; integration should move it onto `Resolver` with the
+active `ResolvePolicy` and `PinFile` so plan output and real runs share
+validation, blocklist and closure checks. Settings (G3) should populate
+`ResolvePolicy` from the organisation/repository action policy settings. The
+server-side registry implementation is expected to use the same
+`ActionRegistry` trait and content-addressed payloads, and the `action.yml` and
+`action.toml` manifest encodings should be unified.
 
 Per-action filesystem/network namespace sandboxing, per-action observability,
 custom action SDK/registry exposure and matrix builds are deferred; see

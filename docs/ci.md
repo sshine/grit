@@ -215,17 +215,20 @@ jobs:
 `runner:exec` action. `runner:exec` also guards cancel and rerun.
 `runner:manage` manages runner definitions and runner-level CI operations.
 
-## Grit Actions
+## Grit Actions pin file and planner
 
-A step's `uses:` names a **Grit Action** (`org/repo[/path]@version`), not a
-permission action. Action manifests (`action.toml`), typed inputs/outputs,
+The Grit Actions core provides offline pinning and dry-run planning for CI
+actions (`org/repo[/path]@version`): typed action manifests (`action.toml`),
 SemVer shorthand (`@v4`, `@v4.1`, `@v4.1.2`), built-in `actions/*`
 compatibility (including `actions/checkout`), the content-addressed registry,
 the `.grit/actions.pin` triple-binding pin file, resolution policies and
 warnings, and the offline `grit actions validate` / `grit actions plan` tools
 are documented in [docs/actions.md](actions.md). The resolver API in
-`crates/grit/src/actions/` is shared by planning and runtime execution so both
-validate the same pin bindings, closure, blocklist and policy statuses.
+`crates/grit/src/actions/` is intended to be shared by planning and runtime
+execution so both validate the same pin bindings, closure, blocklist and
+policy statuses; the current G2 runtime still resolves embedded/repository
+`action.yml` CI actions in `crates/grit/src/ci/actions.rs`, and unifying that
+execution path with the pin resolver is follow-up integration.
 
 ## Runner definitions
 
