@@ -6,7 +6,7 @@
         buildPkgs:
         buildPkgs.rustPlatform.buildRustPackage {
           pname = "grit";
-          version = "0.1.42";
+          version = "0.1.43";
           src = ../..;
           cargoLock = {
             lockFile = ../../Cargo.lock;
@@ -39,7 +39,7 @@
         }:
         buildPkgs.rustPlatform.buildRustPackage {
           inherit pname;
-          version = "0.1.42";
+          version = "0.1.43";
           src = ../..;
           cargoLock = {
             lockFile = ../../Cargo.lock;
@@ -124,7 +124,7 @@
           '';
       grit-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit";
-        tag = "0.1.42";
+        tag = "0.1.43";
         contents = [
           grit
           pkgs.cacert
@@ -142,7 +142,7 @@
       };
       whittle-image = pkgs.dockerTools.buildLayeredImage {
         name = "whittle";
-        tag = "0.1.42";
+        tag = "0.1.43";
         contents = [
           whittle
           pkgs.cacert
@@ -160,7 +160,7 @@
       };
       grit-runner-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit-runner";
-        tag = "0.1.42";
+        tag = "0.1.43";
         contents = [
           pkgs.bash
           pkgs.coreutils
@@ -182,7 +182,7 @@
       };
       grit-ci-image = pkgs.dockerTools.buildLayeredImage {
         name = "grit-ci";
-        tag = "0.1.42";
+        tag = "0.1.43";
         contents = [
           grit-runner
           pkgs.cacert
