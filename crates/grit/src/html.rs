@@ -6056,7 +6056,7 @@ fn repo_header_html(
     ));
     tabs.push_str("</nav>");
     let subnav = format!(
-        "<nav class=\"repo-tabs\" aria-label=\"Branches and tags\">\
+        "<nav class=\"repo-tabs\" aria-label=\"Repository refs\">\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
          <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a></nav>",
         branches_active,
