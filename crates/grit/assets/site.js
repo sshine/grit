@@ -212,13 +212,44 @@
     }).catch(function () {});
   }
 
+  function setCopyLabel(button, text) {
+    let label = button.querySelector(".copy-label");
+    if (!label) {
+      label = document.createElement("span");
+      label.className = "copy-label";
+      Array.from(button.childNodes).forEach(function (node) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          const trimmed = node.textContent.trim();
+          if (trimmed) {
+            label.textContent = trimmed;
+          }
+          button.removeChild(node);
+        }
+      });
+      if (!label.textContent) {
+        label.textContent = text;
+      }
+      button.appendChild(label);
+    }
+    label.textContent = text;
+  }
+
+  function resetCopyLabel(button, original) {
+    setCopyLabel(button, original);
+    window.clearTimeout(button._copyResetTimer);
+    button._copyResetTimer = window.setTimeout(function () {
+      setCopyLabel(button, original);
+    }, 1400);
+  }
+
   function copyText(text, button) {
-    const original = button.getAttribute("data-label") || button.textContent;
+    const original = button.getAttribute("data-label") || button.textContent.trim();
     button.setAttribute("data-label", original);
     const done = function () {
-      button.textContent = "Copied";
-      window.setTimeout(function () {
-        button.textContent = original;
+      setCopyLabel(button, "Copied");
+      window.clearTimeout(button._copyResetTimer);
+      button._copyResetTimer = window.setTimeout(function () {
+        setCopyLabel(button, original);
       }, 1400);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -239,11 +270,9 @@
     textarea.select();
     try {
       document.execCommand("copy");
-      const original = button.textContent;
-      button.textContent = "Copied";
-      window.setTimeout(function () {
-        button.textContent = original;
-      }, 1400);
+      const original = button.getAttribute("data-label") || button.textContent.trim();
+      setCopyLabel(button, "Copied");
+      resetCopyLabel(button, original);
     } catch (_) {}
     document.body.removeChild(textarea);
   }
