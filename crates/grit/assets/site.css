@@ -285,6 +285,7 @@ html[data-theme="dark_high_contrast"] .gh-logo-img {
 }
 
 .commit-page-row {
+  position: relative;
   display: grid;
   grid-template-columns: 32px minmax(0, 1fr) auto;
   gap: 12px;
@@ -297,6 +298,18 @@ html[data-theme="dark_high_contrast"] .gh-logo-img {
 
 .commit-page-row:hover {
   background: var(--bg-muted);
+}
+
+.commit-page-link {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+
+.commit-page-title,
+.commit-page-side a {
+  position: relative;
+  z-index: 1;
 }
 
 .commit-page-main {

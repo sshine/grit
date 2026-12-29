@@ -1177,6 +1177,7 @@ pub async fn commits_page(
              <div class=\"commit-page-meta\">{} committed {}</div>\
              </div>\
              <div class=\"commit-page-side\"><code>{}</code><a href=\"{}\">Browse</a></div>\
+             <a class=\"commit-page-link\" href=\"{}\" tabindex=\"-1\" aria-hidden=\"true\"></a>\
              </div>",
             avatar_name_html(author, "gh-avatar-sm"),
             escape(&commit_view_url),
@@ -1184,7 +1185,8 @@ pub async fn commits_page(
             escape(author),
             relative_time_html(commit.author.timestamp.or(commit.committer.timestamp)),
             escape(commit.id.get(..7).unwrap_or(&commit.id)),
-            escape(&browse_url)
+            escape(&browse_url),
+            escape(&commit_view_url)
         ));
     }
     if let Some(previous) = current_date.take() {

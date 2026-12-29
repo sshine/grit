@@ -1354,6 +1354,7 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert!(!page_one_html.contains("Commit 20"));
     assert!(page_one_html.contains("page=2"));
     assert!(page_one_html.contains("class=\"repo-tab active\" href=\"/r/acme/widget/commits"));
+    assert!(page_one_html.contains("class=\"commit-page-link\" href=\"/r/acme/widget/commit/"));
     assert!(page_one_html.contains("disabled"));
     assert!(!page_one_html.contains("Go to file"));
 
