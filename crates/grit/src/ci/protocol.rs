@@ -68,6 +68,8 @@ pub struct LocalRunnerSpec {
     pub env: BTreeMap<String, String>,
     /// Whittle API base URL for exchanging the job token into per-action
     /// action tokens. Present when the Grit server has Whittle configured.
+    /// Grit advertises its public `/api/v1/whittle` proxy so local runners do
+    /// not need direct network access to an internal Whittle service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whittle_url: Option<String>,
 }

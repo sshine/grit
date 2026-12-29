@@ -300,6 +300,7 @@ impl TestVerifier {
 /// scopes so the regular runner report/status endpoints accept it.
 pub struct FakeJobTokenIssuer {
     pub verifier: Arc<TestVerifier>,
+    pub whittle_url: Option<String>,
 }
 
 #[async_trait]
@@ -320,6 +321,10 @@ impl JobTokenIssuer for FakeJobTokenIssuer {
             jti: Some(jti),
             expires_at: Some(FAR_FUTURE),
         })
+    }
+
+    fn whittle_base_url(&self) -> Option<String> {
+        self.whittle_url.clone()
     }
 }
 
@@ -1170,6 +1175,47 @@ impl Harness {
         asset_max_bytes: u64,
         oidc_issuer: String,
     ) -> Result<Self> {
+        Self::from_store_with_options(
+            store,
+            asset_max_bytes,
+            oidc_issuer,
+            "http://grit.test".to_string(),
+            None,
+        )
+    }
+
+    pub fn new_with_public_url_and_whittle(
+        public_url: String,
+        whittle_url: Option<String>,
+    ) -> Result<Self> {
+        let store = Store::open_in_memory().context("open in-memory store")?;
+        Self::from_store_with_options(
+            Arc::new(store),
+            grit::releases::DEFAULT_ASSET_MAX_BYTES,
+            TEST_ISSUER.to_string(),
+            public_url,
+            whittle_url,
+        )
+    }
+
+    pub fn new_with_whittle_url(whittle_url: Option<String>) -> Result<Self> {
+        let store = Store::open_in_memory().context("open in-memory store")?;
+        Self::from_store_with_options(
+            Arc::new(store),
+            grit::releases::DEFAULT_ASSET_MAX_BYTES,
+            TEST_ISSUER.to_string(),
+            "http://grit.test".to_string(),
+            whittle_url,
+        )
+    }
+
+    fn from_store_with_options(
+        store: Arc<Store>,
+        asset_max_bytes: u64,
+        oidc_issuer: String,
+        public_url: String,
+        whittle_url: Option<String>,
+    ) -> Result<Self> {
         let verifier = Arc::new(TestVerifier::with_defaults());
         let backend = Arc::new(FakeBackend::new());
         let (signer, key) = HookSigner::new([7u8; 32])?;
@@ -1185,7 +1231,7 @@ impl Harness {
             git_backend,
             vec![key],
             HOOK_URL,
-            "http://grit.test".to_string(),
+            public_url,
             OidcPublicConfig {
                 issuer: oidc_issuer,
                 client_id: "grit-cli".to_string(),
@@ -1197,6 +1243,7 @@ impl Harness {
         .map_err(|error| anyhow!(error))?;
         let state = state.with_job_token_issuer(Arc::new(FakeJobTokenIssuer {
             verifier: verifier.clone(),
+            whittle_url,
         }));
         let router = state.clone().router();
         Ok(Self {

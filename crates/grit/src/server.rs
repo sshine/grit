@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aide::OperationOutput;
 use aide::axum::ApiRouter;
@@ -277,6 +277,10 @@ impl AppState {
                 axum::routing::post(runner_register),
             )
             .route("/api/v1/runner/work", axum::routing::post(runner_work))
+            .route(
+                "/api/v1/whittle/oauth/token",
+                axum::routing::post(whittle_oauth_token_proxy),
+            )
             .route(
                 "/api/v1/orgs/{org}/repos/{repo}/runs",
                 axum::routing::get(list_ci_runs).post(create_ci_run),
@@ -6581,8 +6585,58 @@ fn local_runner_spec(state: &AppState, definition: &RunnerDefinition) -> LocalRu
         whittle_url: state
             .job_tokens
             .as_ref()
-            .and_then(|issuer| issuer.whittle_base_url()),
+            .and_then(|issuer| issuer.whittle_base_url())
+            .map(|_| format!("{}/api/v1/whittle", state.public_url.trim_end_matches('/'))),
     }
+}
+
+/// Proxy a local runner's Whittle token-exchange request through Grit's
+/// public API. Whittle is normally cluster-private while a local runner only
+/// knows the public Grit URL it registered with. Whittle validates the subject
+/// token and enforces capability attenuation on the forwarded request.
+async fn whittle_oauth_token_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let base = state
+        .job_tokens
+        .as_ref()
+        .and_then(|issuer| issuer.whittle_base_url())
+        .ok_or_else(|| ApiError::service_unavailable("Whittle is not configured"))?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| ApiError::internal(format!("configure Whittle proxy client: {error}")))?;
+    let mut request = client
+        .post(format!("{}/oauth/token", base.trim_end_matches('/')))
+        .body(body);
+    if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
+        request = request.header(reqwest::header::CONTENT_TYPE, content_type.as_bytes());
+    }
+    if let Some(authorization) = headers.get(header::AUTHORIZATION) {
+        request = request.header(reqwest::header::AUTHORIZATION, authorization.as_bytes());
+    }
+    let response = request.send().await.map_err(|error| {
+        ApiError::bad_gateway(format!("proxy token exchange to Whittle: {error}"))
+    })?;
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| HeaderValue::from_bytes(value.as_bytes()).ok());
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| ApiError::bad_gateway(format!("read Whittle token response: {error}")))?;
+    let mut builder = Response::builder().status(status);
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    builder
+        .body(Body::from(bytes))
+        .map_err(|error| ApiError::internal(error.to_string()))
 }
 
 async fn try_claim_local_job(

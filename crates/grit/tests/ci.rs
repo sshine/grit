@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use anyhow::{Result, anyhow};
 use axum::http::StatusCode;
 use common::{
-    FAR_FUTURE, Harness, StoredCommit, add_binding, authorize_context, get, make_simple_repo,
-    post_json, ref_command, repo_key,
+    FAR_FUTURE, Harness, StoredCommit, add_binding, authorize_context, form_body, get,
+    make_simple_repo, post_form, post_json, ref_command, repo_key,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1263,6 +1263,113 @@ impl CommandRunner for RecordingCommands {
     }
 }
 
+async fn fake_whittle_token_endpoint() -> Result<(String, Arc<Mutex<Vec<String>>>)> {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let app = axum::Router::new().route(
+        "/oauth/token",
+        axum::routing::post(move |body: String| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(body);
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "access_token": "attenuated-checkout-token",
+                        "token_type": "Bearer",
+                        "expires_in": 300
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{address}"), requests))
+}
+
+#[tokio::test]
+async fn local_runner_assignment_advertises_grit_whittle_proxy_and_forwards_exchange() -> Result<()>
+{
+    let (whittle_url, seen) = fake_whittle_token_endpoint().await?;
+    let harness = Harness::new_with_whittle_url(Some(whittle_url))?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    for action in [
+        Action::RunnerManage,
+        Action::RunnerExec,
+        Action::ContentsRead,
+    ] {
+        add_binding(
+            &harness.store,
+            &org,
+            if action == Action::RunnerManage {
+                None
+            } else {
+                Some(&repo)
+            },
+            "user:alice",
+            action,
+            None,
+        )?;
+    }
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"4".repeat(40),
+        workflow_file(SIMPLE_WORKFLOW),
+    );
+    set_runner_definitions(&harness)?;
+    let _run_id = dispatch_ci_run(&harness).await?;
+    let claim = ClaimRequest {
+        runner_id: "local-proxy".to_string(),
+        labels: vec!["nixos".to_string()],
+        capacity: 1,
+    };
+    let polled = post_json(
+        &harness.router,
+        "/api/v1/runner/work?wait_seconds=0",
+        Some("alice-owner"),
+        &serde_json::to_value(&claim)?,
+    )
+    .await?;
+    assert_eq!(polled.status, StatusCode::OK, "{}", polled.text());
+    assert_eq!(
+        polled.json()?["runner"]["whittle_url"],
+        json!("http://grit.test/api/v1/whittle")
+    );
+
+    let body = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("subject_token", "job-token-value"),
+        ("scope", "grit:repo:acme/widget:contents:read"),
+    ]);
+    let response = post_form(&harness.router, "/api/v1/whittle/oauth/token", None, &body).await?;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        response.json()?["access_token"],
+        "attenuated-checkout-token"
+    );
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert_eq!(seen.lock().unwrap().as_slice(), [body]);
+
+    let no_whittle = Harness::new_with_whittle_url(None)?;
+    let unavailable = post_form(
+        &no_whittle.router,
+        "/api/v1/whittle/oauth/token",
+        None,
+        "grant_type=x",
+    )
+    .await?;
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
 #[tokio::test]
 async fn local_runner_end_to_end_claims_executes_reports_and_stops() -> Result<()> {
     let harness = Harness::new()?;
@@ -1364,6 +1471,113 @@ async fn local_runner_end_to_end_claims_executes_reports_and_stops() -> Result<(
             .is_some_and(|logs| logs.iter().any(|log| log["line"] == "hello from container")),
         "logs missing container stdout: {logs}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_runner_exchanges_action_token_through_grit_and_runs_checkout() -> Result<()> {
+    let (whittle_url, seen_whittle) = fake_whittle_token_endpoint().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let public_url = format!("http://{address}");
+    let harness = Harness::new_with_public_url_and_whittle(public_url.clone(), Some(whittle_url))?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    for action in [
+        Action::RunnerManage,
+        Action::RunnerExec,
+        Action::ContentsRead,
+    ] {
+        add_binding(
+            &harness.store,
+            &org,
+            if action == Action::RunnerManage {
+                None
+            } else {
+                Some(&repo)
+            },
+            "user:alice",
+            action,
+            None,
+        )?;
+    }
+    let workflow = r#"
+name: CI
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v4
+      - name: Print greeting
+        run: echo hello
+"#;
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"5".repeat(40),
+        workflow_file(workflow),
+    );
+    set_runner_definitions(&harness)?;
+    let run_id = dispatch_ci_run(&harness).await?;
+
+    let server_router = harness.state.clone().router();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, server_router).await;
+    });
+    let api = Arc::new(HttpRunnerApi::new(
+        public_url.clone(),
+        Arc::new(StaticTokenProvider("alice-owner".to_string())),
+    )?);
+    let mut config = LocalRunnerConfig::new(
+        public_url,
+        "local-action-runner",
+        "Local action runner",
+        vec!["nixos".to_string()],
+    );
+    config.poll_wait_seconds = 0;
+    config.poll_interval = Duration::from_millis(10);
+    config.cancel_poll_interval = Duration::from_millis(10);
+    config.max_jobs = Some(1);
+    register_runner(api.as_ref(), &config).await?;
+    let commands = Arc::new(RecordingCommands {
+        specs: Mutex::new(Vec::new()),
+        output: vec![CommandEvent::Stdout("hello from container".to_string())],
+    });
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    run_poll_loop(&config, api, commands.clone(), shutdown).await?;
+    server.abort();
+
+    {
+        let whittle_requests = seen_whittle.lock().unwrap();
+        assert_eq!(whittle_requests.len(), 1);
+        assert!(whittle_requests[0].contains("subject_token="));
+        assert!(whittle_requests[0].contains("contents%3Aread"));
+    }
+    {
+        let specs = commands.specs.lock().unwrap();
+        assert!(
+            specs.iter().any(|spec| {
+                spec.program == "git"
+                    && spec.args.first().map(String::as_str) == Some("fetch")
+                    && spec.env.get("GRIT_TOKEN").map(String::as_str)
+                        == Some("attenuated-checkout-token")
+            }),
+            "checkout did not use the attenuated action token: {specs:?}"
+        );
+        assert!(specs.iter().any(|spec| spec.program == "podman"));
+    }
+
+    let detail = get(
+        &harness.router,
+        &format!("/api/v1/orgs/acme/repos/widget/runs/{run_id}"),
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(detail.status, StatusCode::OK);
+    let detail = detail.json()?;
+    assert_eq!(detail["run"]["status"], "success");
+    assert_eq!(detail["jobs"][0]["job"]["runner_id"], "local-action-runner");
     Ok(())
 }
 

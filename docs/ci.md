@@ -598,9 +598,13 @@ grit ci runner stop --name laptop
   steps resolve vendored manifests from the assignment just like the cluster
   runner; composite action steps also run in Podman containers, receive
   `INPUT_*`/`GRIT_OUTPUT`/`GITHUB_OUTPUT`, enforce `privileged` opt-in, and
-  obtain per-action action tokens from Whittle through
+  obtain per-action action tokens through
   `LocalRunnerSpec.whittle_url` (or `GRIT_WHITTLE_URL`) and fail closed if
-  exchange is needed but unavailable. Output is streamed to
+  exchange is needed but unavailable. Grit advertises its public
+  `/api/v1/whittle` base URL so the runner posts to
+  `<grit-public-url>/api/v1/whittle/oauth/token`; Grit forwards that request to
+  its configured internal Whittle `/oauth/token` endpoint, so local runners do
+  not need direct access to an in-cluster Whittle Service. Output is streamed to
   `/api/v1/runner/report`, the runner polls `/api/v1/runner/status` for
   cancellation, and cancellation removes the container with `podman rm -f`
   and deletes the temporary workspace.
