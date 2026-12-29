@@ -6057,7 +6057,7 @@ fn repo_header_html(
          <div class=\"repo-tabs-row\">{}</div>\
          <div class=\"repo-tabs-row repo-subnav-row\">\
          <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
-         <div class=\"dropdown-menu right\"><h3>Switch ref</h3>{}</div></details>\
+         <div class=\"dropdown-menu\"><h3>Switch ref</h3>{}</div></details>\
          {}<div class=\"repo-header-controls\">\
          <div class=\"clone-inline\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\">\
          <button type=\"button\" class=\"btn btn-primary copy-button\" data-copy=\"#clone-url\">{} Copy</button></div>\

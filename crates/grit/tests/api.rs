@@ -1317,6 +1317,7 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert!(repo_html.contains("Tags <span class=\"counter\">1</span>"));
     assert!(repo_html.contains("class=\"clone-inline\""));
     assert!(repo_html.contains("aria-label=\"Clone URL\""));
+    assert!(repo_html.contains("<div class=\"dropdown-menu\"><h3>Switch ref</h3>"));
     assert!(!repo_html.contains("Go to file"));
     assert!(!repo_html.contains("Branches and tags"));
     assert!(!repo_html.contains("1 1 Branches"));
