@@ -26,10 +26,15 @@ use crate::actions::{
     ACTION_PIN_FILE, PinFile, ResolvePolicy, builtin_registry, plan_workflow, render_plan_human,
     validate_pin_file,
 };
+use crate::ci::store::{RunDetail, RunRecord};
 use crate::config::ServerConfig;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8081";
 const REFRESH_THRESHOLD_SECS: u64 = 60;
+const DEFAULT_CI_WAIT_INTERVAL_SECS: u64 = 2;
+const CI_WAIT_EXIT_FAILURE: i32 = 1;
+const CI_WAIT_EXIT_CANCELLED: i32 = 2;
+const CI_WAIT_EXIT_TIMED_OUT: i32 = 3;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -766,8 +771,41 @@ enum CiCommand {
         repo: String,
         run_id: i64,
     },
+    /// Wait for a workflow run to finish, printing status changes and job logs.
+    ///
+    /// Polls until every job reaches a terminal state. Exit codes: 0 success or
+    /// skipped, 1 failure, 2 cancelled, 3 timed out. Rejects fail with exit 1.
+    Wait(CiWaitArgs),
     /// Run and manage a local runner that executes jobs with Podman.
     Runner(CiRunnerArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct CiWaitArgs {
+    #[arg(long)]
+    org: String,
+    #[arg(long)]
+    repo: String,
+    /// Workflow run id. Omit to select the newest run matching the filters.
+    run_id: Option<i64>,
+    /// Select the newest run for this workflow (path, name or file stem).
+    #[arg(long)]
+    workflow: Option<String>,
+    /// Select the newest run for this branch or full ref.
+    #[arg(long)]
+    branch: Option<String>,
+    /// Select the newest run for this commit SHA or prefix.
+    #[arg(long)]
+    commit: Option<String>,
+    /// Seconds between status checks.
+    #[arg(long, default_value_t = DEFAULT_CI_WAIT_INTERVAL_SECS)]
+    interval: u64,
+    /// Maximum seconds to wait before exiting with the timeout status.
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Stream new job log lines while waiting.
+    #[arg(long)]
+    follow_logs: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -2567,9 +2605,292 @@ async fn run_ci(client: &ApiClient, args: CiArgs) -> Result<()> {
             segments.push("rerun");
             client.send(Method::POST, &segments, &[], None, false).await
         }
+        CiCommand::Wait(args) => run_ci_wait(client, args).await,
         CiCommand::Runner(_) => {
             bail!("internal error: runner command is handled before API login")
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CiWaitOutcome {
+    Success,
+    Failure,
+    Cancelled,
+    TimedOut,
+}
+
+impl CiWaitOutcome {
+    fn exit_code(self) -> i32 {
+        match self {
+            CiWaitOutcome::Success => 0,
+            CiWaitOutcome::Failure => CI_WAIT_EXIT_FAILURE,
+            CiWaitOutcome::Cancelled => CI_WAIT_EXIT_CANCELLED,
+            CiWaitOutcome::TimedOut => CI_WAIT_EXIT_TIMED_OUT,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CiRunListResponse {
+    runs: Vec<RunRecord>,
+}
+
+fn ci_wait_status_outcome(status: &str) -> Result<Option<CiWaitOutcome>> {
+    match status {
+        "queued" | "running" => Ok(None),
+        "success" | "skipped" => Ok(Some(CiWaitOutcome::Success)),
+        "failure" => Ok(Some(CiWaitOutcome::Failure)),
+        "cancelled" => Ok(Some(CiWaitOutcome::Cancelled)),
+        "timed_out" => Ok(Some(CiWaitOutcome::TimedOut)),
+        other => bail!("unknown workflow run status `{other}`"),
+    }
+}
+
+/// Determine whether a run has finished. Falls back to the job statuses when
+/// the run row has not been recomputed yet, matching the server's aggregation:
+/// any failure or timed-out job is a failure, then cancellation, else success.
+fn ci_wait_outcome(detail: &RunDetail) -> Result<Option<CiWaitOutcome>> {
+    if let Some(outcome) = ci_wait_status_outcome(&detail.run.status)? {
+        return Ok(Some(outcome));
+    }
+    if detail.jobs.is_empty() {
+        return Ok(None);
+    }
+    let mut all_terminal = true;
+    let mut failed = false;
+    let mut cancelled = false;
+    for job in &detail.jobs {
+        match job.job.status.as_str() {
+            "queued" | "running" => all_terminal = false,
+            "success" | "skipped" => {}
+            "failure" | "timed_out" => failed = true,
+            "cancelled" => cancelled = true,
+            other => bail!("unknown job status `{other}`"),
+        }
+    }
+    if !all_terminal {
+        return Ok(None);
+    }
+    Ok(Some(if failed {
+        CiWaitOutcome::Failure
+    } else if cancelled {
+        CiWaitOutcome::Cancelled
+    } else {
+        CiWaitOutcome::Success
+    }))
+}
+
+fn ci_wait_commit_matches(sha: &str, prefix: Option<&str>) -> bool {
+    match prefix {
+        Some(prefix) => {
+            let prefix = prefix.trim();
+            !prefix.is_empty()
+                && sha
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+        }
+        None => true,
+    }
+}
+
+fn select_latest_ci_run(
+    runs: impl IntoIterator<Item = RunRecord>,
+    commit: Option<&str>,
+) -> Option<RunRecord> {
+    runs.into_iter()
+        .filter(|run| ci_wait_commit_matches(&run.commit_sha, commit))
+        .max_by_key(|run| (run.run_number, run.id))
+}
+
+fn short_commit_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+async fn resolve_ci_wait_run_id(
+    client: &ApiClient,
+    org: &str,
+    repo: &str,
+    run_id: Option<i64>,
+    workflow: Option<&str>,
+    branch: Option<&str>,
+    commit: Option<&str>,
+) -> Result<i64> {
+    if let Some(id) = run_id {
+        if workflow.is_some() || branch.is_some() || commit.is_some() {
+            bail!("a run id cannot be combined with --workflow, --branch or --commit");
+        }
+        return Ok(id);
+    }
+    if commit.is_some_and(|commit| commit.trim().is_empty()) {
+        bail!("--commit must not be empty");
+    }
+    let segments = ci_runs_segments(org, repo);
+    let mut query: Vec<(&str, String)> = Vec::new();
+    if let Some(workflow) = workflow.filter(|workflow| !workflow.trim().is_empty()) {
+        query.push(("workflow", workflow.to_string()));
+    }
+    if let Some(branch) = branch.filter(|branch| !branch.trim().is_empty()) {
+        query.push(("branch", branch.to_string()));
+    }
+    query.push(("limit", "200".to_string()));
+    let response = client
+        .request_json(Method::GET, &segments, &query, None)
+        .await?
+        .ok_or_else(|| anyhow!("run list returned no body"))?;
+    let list: CiRunListResponse =
+        serde_json::from_value(response).context("decode workflow run list")?;
+    let run = select_latest_ci_run(list.runs, commit)
+        .ok_or_else(|| anyhow!("no workflow run matches the selection"))?;
+    Ok(run.id)
+}
+
+async fn fetch_ci_run_detail(
+    client: &ApiClient,
+    org: &str,
+    repo: &str,
+    run_id: i64,
+) -> Result<RunDetail> {
+    let mut segments = ci_runs_segments(org, repo);
+    let id = run_id.to_string();
+    segments.push(&id);
+    let response = client
+        .request_json(Method::GET, &segments, &[], None)
+        .await?
+        .ok_or_else(|| anyhow!("run detail returned no body"))?;
+    serde_json::from_value(response).context("decode workflow run detail")
+}
+
+async fn fetch_ci_job_log_lines(
+    client: &ApiClient,
+    org: &str,
+    repo: &str,
+    run_id: i64,
+    job_id: i64,
+) -> Result<Vec<String>> {
+    let mut segments = ci_runs_segments(org, repo);
+    let id = run_id.to_string();
+    let job = job_id.to_string();
+    segments.push(&id);
+    segments.push("jobs");
+    segments.push(&job);
+    segments.push("logs");
+    let response = client
+        .request_json(Method::GET, &segments, &[], None)
+        .await?
+        .ok_or_else(|| anyhow!("job logs returned no body"))?;
+    Ok(response
+        .get("logs")
+        .and_then(Value::as_array)
+        .map(|logs| {
+            logs.iter()
+                .filter_map(|log| {
+                    log.get("line")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+async fn run_ci_wait(client: &ApiClient, args: CiWaitArgs) -> Result<()> {
+    if args.interval == 0 {
+        bail!("--interval must be at least 1 second");
+    }
+    if args.timeout == Some(0) {
+        bail!("--timeout must be at least 1 second");
+    }
+    let run_id = resolve_ci_wait_run_id(
+        client,
+        &args.org,
+        &args.repo,
+        args.run_id,
+        args.workflow.as_deref(),
+        args.branch.as_deref(),
+        args.commit.as_deref(),
+    )
+    .await?;
+    let interval = Duration::from_secs(args.interval);
+    let started = Instant::now();
+    let deadline = args.timeout.map(|secs| started + Duration::from_secs(secs));
+    let mut previous_statuses: BTreeMap<i64, String> = BTreeMap::new();
+    let mut log_offsets: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut announced_run = false;
+    loop {
+        let detail = fetch_ci_run_detail(client, &args.org, &args.repo, run_id).await?;
+        if !announced_run {
+            println!(
+                "run #{} {} ({}) on {}@{}",
+                detail.run.id,
+                detail.run.workflow_name,
+                detail.run.workflow_path,
+                detail.run.ref_short,
+                short_commit_sha(&detail.run.commit_sha)
+            );
+            announced_run = true;
+        }
+        let mut changed = false;
+        for job in &detail.jobs {
+            let previous = previous_statuses.get(&job.job.id);
+            if previous.map(String::as_str) != Some(job.job.status.as_str()) {
+                println!(
+                    "job {} ({}) [{}]: {}",
+                    job.job.job_key, job.job.name, job.job.id, job.job.status
+                );
+                previous_statuses.insert(job.job.id, job.job.status.clone());
+                changed = true;
+            }
+        }
+        if args.follow_logs {
+            for job in &detail.jobs {
+                let logs =
+                    fetch_ci_job_log_lines(client, &args.org, &args.repo, run_id, job.job.id)
+                        .await?;
+                let offset = log_offsets.get(&job.job.id).copied().unwrap_or(0);
+                if offset < logs.len() {
+                    let mut stdout = std::io::stdout().lock();
+                    for line in logs.iter().skip(offset) {
+                        writeln!(stdout, "[{}] {}", job.job.job_key, line)?;
+                    }
+                    stdout.flush()?;
+                    log_offsets.insert(job.job.id, logs.len());
+                    changed = true;
+                }
+            }
+        }
+        if let Some(outcome) = ci_wait_outcome(&detail)? {
+            println!(
+                "run #{} finished: {} ({}/{} jobs succeeded)",
+                detail.run.id, detail.run.status, detail.run.passed_jobs, detail.run.job_count
+            );
+            std::io::stdout().flush()?;
+            if outcome.exit_code() != 0 {
+                std::process::exit(outcome.exit_code());
+            }
+            return Ok(());
+        }
+        if changed {
+            std::io::stdout().flush()?;
+        }
+        let now = Instant::now();
+        let sleep_for = match deadline {
+            Some(deadline) => {
+                if now >= deadline {
+                    println!(
+                        "run #{} still {} after {}s (wait timed out)",
+                        detail.run.id,
+                        detail.run.status,
+                        args.timeout.unwrap_or_default()
+                    );
+                    std::io::stdout().flush()?;
+                    std::process::exit(CiWaitOutcome::TimedOut.exit_code());
+                }
+                interval.min(deadline.saturating_duration_since(now))
+            }
+            None => interval,
+        };
+        tokio::time::sleep(sleep_for).await;
     }
 }
 
@@ -3505,6 +3826,15 @@ async fn run_release(client: &ApiClient, args: ReleaseArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ci::store::JobDetail;
+
+    fn parse_ci_command(args: &[&str]) -> CiCommand {
+        let cli = Cli::try_parse_from(args).expect("parse CLI arguments");
+        match cli.command {
+            Command::Ci(CiArgs { command }) => command,
+            other => panic!("expected ci command, got {other:?}"),
+        }
+    }
 
     fn parse_runner_command(args: &[&str]) -> CiRunnerCommand {
         let cli = Cli::try_parse_from(args).expect("parse CLI arguments");
@@ -3579,5 +3909,192 @@ mod tests {
             panic!("expected stop");
         };
         assert!(stop.name.is_none());
+    }
+
+    #[test]
+    fn parses_ci_wait_run_id_and_options() {
+        let CiCommand::Wait(args) = parse_ci_command(&[
+            "grit",
+            "ci",
+            "wait",
+            "--org",
+            "acme",
+            "--repo",
+            "widget",
+            "42",
+            "--interval",
+            "5",
+            "--timeout",
+            "600",
+            "--follow-logs",
+        ]) else {
+            panic!("expected ci wait");
+        };
+        assert_eq!(args.org, "acme");
+        assert_eq!(args.repo, "widget");
+        assert_eq!(args.run_id, Some(42));
+        assert!(args.workflow.is_none());
+        assert!(args.branch.is_none());
+        assert!(args.commit.is_none());
+        assert_eq!(args.interval, 5);
+        assert_eq!(args.timeout, Some(600));
+        assert!(args.follow_logs);
+    }
+
+    #[test]
+    fn parses_ci_wait_latest_run_filters_and_defaults() {
+        let CiCommand::Wait(args) = parse_ci_command(&[
+            "grit",
+            "ci",
+            "wait",
+            "--org",
+            "acme",
+            "--repo",
+            "widget",
+            "--workflow",
+            "ci.yml",
+            "--branch",
+            "main",
+            "--commit",
+            "abcdef1",
+        ]) else {
+            panic!("expected ci wait");
+        };
+        assert_eq!(args.run_id, None);
+        assert_eq!(args.workflow.as_deref(), Some("ci.yml"));
+        assert_eq!(args.branch.as_deref(), Some("main"));
+        assert_eq!(args.commit.as_deref(), Some("abcdef1"));
+        assert_eq!(args.interval, DEFAULT_CI_WAIT_INTERVAL_SECS);
+        assert_eq!(args.timeout, None);
+        assert!(!args.follow_logs);
+    }
+
+    #[test]
+    fn ci_wait_maps_terminal_statuses_to_exit_codes() {
+        assert_eq!(ci_wait_status_outcome("queued").unwrap(), None);
+        assert_eq!(ci_wait_status_outcome("running").unwrap(), None);
+        assert_eq!(
+            ci_wait_status_outcome("success")
+                .unwrap()
+                .unwrap()
+                .exit_code(),
+            0
+        );
+        assert_eq!(
+            ci_wait_status_outcome("skipped")
+                .unwrap()
+                .unwrap()
+                .exit_code(),
+            0
+        );
+        assert_eq!(
+            ci_wait_status_outcome("failure")
+                .unwrap()
+                .unwrap()
+                .exit_code(),
+            CI_WAIT_EXIT_FAILURE
+        );
+        assert_eq!(
+            ci_wait_status_outcome("cancelled")
+                .unwrap()
+                .unwrap()
+                .exit_code(),
+            CI_WAIT_EXIT_CANCELLED
+        );
+        assert_eq!(
+            ci_wait_status_outcome("timed_out")
+                .unwrap()
+                .unwrap()
+                .exit_code(),
+            CI_WAIT_EXIT_TIMED_OUT
+        );
+        assert!(ci_wait_status_outcome("mystery").is_err());
+    }
+
+    fn run_detail_with_jobs(run_status: &str, job_statuses: &[&str]) -> RunDetail {
+        RunDetail {
+            run: RunRecord {
+                status: run_status.to_string(),
+                ..Default::default()
+            },
+            jobs: job_statuses
+                .iter()
+                .enumerate()
+                .map(|(index, status)| JobDetail {
+                    job: crate::ci::store::JobRecord {
+                        id: index as i64 + 1,
+                        status: (*status).to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn ci_wait_waits_for_all_jobs_to_reach_terminal_state() {
+        let running = run_detail_with_jobs("running", &["success", "running"]);
+        assert_eq!(ci_wait_outcome(&running).unwrap(), None);
+
+        let failed = run_detail_with_jobs("running", &["success", "failure"]);
+        assert_eq!(
+            ci_wait_outcome(&failed).unwrap(),
+            Some(CiWaitOutcome::Failure)
+        );
+
+        let cancelled = run_detail_with_jobs("running", &["success", "cancelled"]);
+        assert_eq!(
+            ci_wait_outcome(&cancelled).unwrap(),
+            Some(CiWaitOutcome::Cancelled)
+        );
+
+        let succeeded = run_detail_with_jobs("running", &["success", "skipped"]);
+        assert_eq!(
+            ci_wait_outcome(&succeeded).unwrap(),
+            Some(CiWaitOutcome::Success)
+        );
+
+        let terminal = run_detail_with_jobs("failure", &["failure"]);
+        assert_eq!(
+            ci_wait_outcome(&terminal).unwrap(),
+            Some(CiWaitOutcome::Failure)
+        );
+        let unknown = run_detail_with_jobs("running", &["mystery"]);
+        assert!(ci_wait_outcome(&unknown).is_err());
+    }
+
+    #[test]
+    fn ci_wait_selects_latest_run_matching_commit_prefix() {
+        let runs = vec![
+            RunRecord {
+                id: 10,
+                run_number: 1,
+                commit_sha: "aaaa000000000000000000000000000000000000".to_string(),
+                ..Default::default()
+            },
+            RunRecord {
+                id: 11,
+                run_number: 2,
+                commit_sha: "bbbb000000000000000000000000000000000000".to_string(),
+                ..Default::default()
+            },
+            RunRecord {
+                id: 12,
+                run_number: 3,
+                commit_sha: "aaaa111111111111111111111111111111111111".to_string(),
+                ..Default::default()
+            },
+        ];
+        let latest = select_latest_ci_run(runs.clone(), None).expect("latest run");
+        assert_eq!(latest.id, 12);
+        let by_commit = select_latest_ci_run(runs.clone(), Some("AAAA")).expect("by commit");
+        assert_eq!(by_commit.id, 12);
+        let by_short_commit =
+            select_latest_ci_run(runs.clone(), Some("bbbb0000")).expect("by short commit");
+        assert_eq!(by_short_commit.id, 11);
+        assert!(select_latest_ci_run(runs, Some("cccc")).is_none());
+        assert_eq!(short_commit_sha("abcdef0123456789"), "abcdef0");
+        assert_eq!(short_commit_sha("abc"), "abc");
     }
 }

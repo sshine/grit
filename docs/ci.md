@@ -614,12 +614,25 @@ grit ci view --org acme --repo widget <run>
 grit ci logs --org acme --repo widget <run> [--job <id>]
 grit ci cancel --org acme --repo widget <run>
 grit ci rerun --org acme --repo widget <run>
+grit ci wait --org acme --repo widget [<run>] [--workflow <workflow>] [--branch <ref>] [--commit <sha>] [--interval 2] [--timeout <seconds>] [--follow-logs]
 grit ci runner start [--name <name>] [--label <label>]... [--capacity 1] [--cpu <n>] [--background]
 grit ci runner status [--name <name>]
 grit ci runner stop [--name <name>]
 grit actions validate [--pin .grit/actions.pin] [--format human|json]
 grit actions plan [WORKFLOW] [--job JOB] [--pin FILE] [--format human|json]
 ```
+
+`grit ci wait` blocks until every job in a workflow run reaches a terminal
+state and exits with a status scripts can branch on: `0` for success or
+skipped, `1` for failure (and API/usage errors), `2` for cancellation and `3`
+for a timeout (the run's status is `timed_out`, or `--timeout` elapsed while
+the run was still queued/running). Give an explicit `<run>` id positionally or
+omit it to select the newest run matching `--workflow` (path, name or file
+stem), `--branch` (short branch or full ref) and `--commit` (SHA or prefix).
+It polls every `--interval` seconds (default 2), prints the run header and each
+job status transition, and ends with a summary line. `--follow-logs` streams new
+job log lines prefixed with the job key as they arrive. The command only needs
+`contents:read`.
 
 `grit actions validate` checks the pin file's version/tag/digest triple
 bindings, blocklist and composite closure. `grit actions plan` dry-runs a raw

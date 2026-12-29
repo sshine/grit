@@ -1477,3 +1477,155 @@ async fn background_runner_cli_writes_state_reports_status_and_stops() -> Result
     server.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_wait_cli_streams_status_logs_and_maps_exit_codes() -> Result<()> {
+    use std::process::Command as ProcessCommand;
+
+    fn detail(id: i64, run_status: &str, job_status: &str) -> ci_store::RunDetail {
+        ci_store::RunDetail {
+            run: ci_store::RunRecord {
+                id,
+                run_number: id,
+                workflow_path: ".grit/workflows/ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                ref_name: "refs/heads/main".to_string(),
+                ref_short: "main".to_string(),
+                commit_sha: "a".repeat(40),
+                status: run_status.to_string(),
+                job_count: 1,
+                passed_jobs: 0,
+                ..Default::default()
+            },
+            jobs: vec![ci_store::JobDetail {
+                job: ci_store::JobRecord {
+                    id: id * 10,
+                    run_id: id,
+                    job_key: "build".to_string(),
+                    name: "Build".to_string(),
+                    status: job_status.to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        }
+    }
+
+    let failed = serde_json::to_value(detail(7, "failure", "failure"))?;
+    let running = serde_json::to_value(detail(8, "running", "running"))?;
+    let logs = json!({
+        "logs": [{ "step_index": 0, "stream": "stdout", "line": "hello from job", "ts": 1 }]
+    });
+    let failed_route = failed.clone();
+    let running_route = running.clone();
+    let logs_route = logs.clone();
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/orgs/acme/repos/widget/runs/{run_id}",
+            axum::routing::get(
+                move |axum::extract::Path(run_id): axum::extract::Path<i64>| {
+                    let body = if run_id == 7 {
+                        failed_route.clone()
+                    } else {
+                        running_route.clone()
+                    };
+                    async move { axum::Json(body) }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/orgs/acme/repos/widget/runs/{run_id}/jobs/{job_id}/logs",
+            axum::routing::get(move || {
+                let logs = logs_route.clone();
+                async move { axum::Json(logs) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir()?;
+    let token_store = dir.path().join("tokens.json");
+    let sessions = json!({
+        "https://idp.test": {
+            "issuer": "https://idp.test",
+            "client_id": "grit-cli",
+            "audience": "grit",
+            "access_token": "mock-token",
+            "refresh_token": null,
+            "expires_at": 4_102_444_800u64,
+            "token_endpoint": "http://127.0.0.1:1/token",
+            "revocation_endpoint": null,
+            "scopes": ["org:read"]
+        }
+    });
+    std::fs::write(&token_store, serde_json::to_vec_pretty(&sessions)?)?;
+    let server_url = format!("http://{address}");
+    let grit = env!("CARGO_BIN_EXE_grit");
+
+    let failed_output = ProcessCommand::new(grit)
+        .args([
+            "--server",
+            &server_url,
+            "ci",
+            "wait",
+            "--org",
+            "acme",
+            "--repo",
+            "widget",
+            "7",
+            "--follow-logs",
+        ])
+        .env("GRIT_TOKEN_STORE", &token_store)
+        .output()?;
+    assert_eq!(
+        failed_output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&failed_output.stdout),
+        String::from_utf8_lossy(&failed_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&failed_output.stdout);
+    assert!(
+        stdout.contains("job build (Build) [70]: failure"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[build] hello from job"), "{stdout}");
+    assert!(
+        stdout.contains("run #7 finished: failure (0/1 jobs succeeded)"),
+        "{stdout}"
+    );
+
+    let timeout_output = ProcessCommand::new(grit)
+        .args([
+            "--server",
+            &server_url,
+            "ci",
+            "wait",
+            "--org",
+            "acme",
+            "--repo",
+            "widget",
+            "8",
+            "--interval",
+            "1",
+            "--timeout",
+            "1",
+        ])
+        .env("GRIT_TOKEN_STORE", &token_store)
+        .output()?;
+    assert_eq!(
+        timeout_output.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&timeout_output.stdout),
+        String::from_utf8_lossy(&timeout_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&timeout_output.stdout);
+    assert!(stdout.contains("run #8 still running after 1s"), "{stdout}");
+
+    server.abort();
+    Ok(())
+}
