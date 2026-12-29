@@ -987,7 +987,6 @@ button.copy-button:hover {
 }
 
 .repo-header-controls {
-  margin-left: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1017,12 +1016,6 @@ button.copy-button:hover {
   margin-left: -1px;
   border-radius: 0 var(--control-radius) var(--control-radius) 0;
   font-size: var(--control-font-size);
-}
-
-.repo-header-controls .commit-count {
-  color: var(--fg-muted);
-  font-size: 13px;
-  white-space: nowrap;
 }
 
 .repo-title {
@@ -1066,6 +1059,10 @@ button.copy-button:hover {
 
 .repo-subnav-row {
   margin-bottom: 16px;
+}
+
+.repo-subnav-row .repo-tabs {
+  flex: 0 1 auto;
 }
 
 .repo-tabs {

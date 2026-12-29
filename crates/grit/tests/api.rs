@@ -1308,9 +1308,9 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert_eq!(repo_page.status, StatusCode::OK);
     let repo_html = repo_page.text();
     assert!(repo_html.contains("/r/acme/widget/commits?ref=refs/heads/main"));
-    assert_eq!(repo_html.matches("Recent commits").count(), 1);
+    assert!(!repo_html.contains("Recent commits"));
     assert!(!repo_html.contains("class=\"commit-list\""));
-    assert!(repo_html.contains("class=\"commit-count\""));
+    assert!(!repo_html.contains("class=\"commit-count\""));
     assert!(repo_html.contains("href=\"/r/acme/widget/branches\""));
     assert!(repo_html.contains("href=\"/r/acme/widget/tags\""));
     assert!(repo_html.contains("Branches <span class=\"counter\">2</span>"));
