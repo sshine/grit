@@ -609,6 +609,9 @@ grit ci runner stop --name laptop
   cancellation, and cancellation removes the container with `podman rm -f`
   and deletes the temporary workspace.
 
+See [ci-local-runner.md](ci-local-runner.md) for a worked recipe against the
+live instance.
+
 ## CLI
 
 ```
