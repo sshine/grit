@@ -8203,7 +8203,7 @@ mod tests {
         assert!(html.contains("class=\"relative-time\""));
         assert!(html.contains("data-relative-time"));
         assert!(html.contains("data-timestamp=\"1700000000\""));
-        assert!(html.contains("title=\"2023-11-14 22:13 UTC+0\""));
+        assert!(html.contains("title=\"2023-11-14 22:13:20 UTC+0\""));
         assert_eq!(relative_time_html(None), "recently");
     }
 
