@@ -1,6 +1,10 @@
 (function () {
   const STORAGE_THEME = "grit-theme";
   const STORAGE_MODE = "grit-theme-mode";
+  const COPY_ICON =
+    '<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25v-7.5Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25v-7.5Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25h-7.5Z"/></svg>';
+  const CHECK_ICON =
+    '<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>';
 
   function storedTheme() {
     try {
@@ -110,10 +114,13 @@
       }
       const button = document.createElement("button");
       button.type = "button";
-      button.className = "copy-button";
-      button.textContent = "Copy";
+      button.className = "copy-button copy-icon-button";
+      button.innerHTML = COPY_ICON;
+      button.setAttribute("data-tooltip", "Copy code to clipboard");
+      button.setAttribute("aria-label", "Copy code to clipboard");
       button.addEventListener("click", function () {
-        const text = pre.innerText || "";
+        const code = pre.querySelector("code");
+        const text = (code || pre).innerText || "";
         copyText(text, button);
       });
       pre.appendChild(button);
@@ -234,23 +241,37 @@
     label.textContent = text;
   }
 
-  function resetCopyLabel(button, original) {
-    setCopyLabel(button, original);
+  function setCopyIconState(button, copied) {
+    if (!button.classList.contains("copy-icon-button")) {
+      return false;
+    }
+    button.innerHTML = copied ? CHECK_ICON : COPY_ICON;
+    const tooltip = copied ? "Copied!" : "Copy code to clipboard";
+    button.setAttribute("data-tooltip", tooltip);
+    button.setAttribute("aria-label", tooltip);
+    button.classList.toggle("is-copied", copied);
+    return true;
+  }
+
+  function markCopied(button) {
     window.clearTimeout(button._copyResetTimer);
+    if (setCopyIconState(button, true)) {
+      button._copyResetTimer = window.setTimeout(function () {
+        setCopyIconState(button, false);
+      }, 1400);
+      return;
+    }
+    const original = button.getAttribute("data-label") || button.textContent.trim();
+    button.setAttribute("data-label", original);
+    setCopyLabel(button, "Copied");
     button._copyResetTimer = window.setTimeout(function () {
       setCopyLabel(button, original);
     }, 1400);
   }
 
   function copyText(text, button) {
-    const original = button.getAttribute("data-label") || button.textContent.trim();
-    button.setAttribute("data-label", original);
     const done = function () {
-      setCopyLabel(button, "Copied");
-      window.clearTimeout(button._copyResetTimer);
-      button._copyResetTimer = window.setTimeout(function () {
-        setCopyLabel(button, original);
-      }, 1400);
+      markCopied(button);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done).catch(function () {
@@ -270,9 +291,7 @@
     textarea.select();
     try {
       document.execCommand("copy");
-      const original = button.getAttribute("data-label") || button.textContent.trim();
-      setCopyLabel(button, "Copied");
-      resetCopyLabel(button, original);
+      markCopied(button);
     } catch (_) {}
     document.body.removeChild(textarea);
   }

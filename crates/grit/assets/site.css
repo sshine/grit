@@ -708,6 +708,7 @@ html[data-theme="dark_high_contrast"] .gh-logo-img {
 }
 
 button.copy-button {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1901,7 +1902,19 @@ button.readme-tab {
   position: absolute;
   top: 8px;
   right: 8px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
   opacity: 0.85;
+}
+
+.markdown-body pre .copy-button svg {
+  display: block;
+}
+
+.markdown-body pre .copy-button.is-copied {
+  color: var(--success);
 }
 
 .markdown-body pre:hover .copy-button {
@@ -2704,11 +2717,10 @@ textarea.form-control {
   outline-offset: 2px;
 }
 
-.binding-pill-label[data-tooltip]::after {
+.binding-pill-label[data-tooltip]::after,
+.copy-button[data-tooltip]::after {
   content: attr(data-tooltip);
   position: absolute;
-  left: 0;
-  bottom: calc(100% + 8px);
   z-index: 40;
   width: max-content;
   max-width: min(280px, calc(100vw - 48px));
@@ -2727,8 +2739,20 @@ textarea.form-control {
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
-  transform: translateY(2px);
   transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.binding-pill-label[data-tooltip]::after {
+  left: 0;
+  bottom: calc(100% + 8px);
+  transform: translateY(2px);
+}
+
+.copy-button[data-tooltip]::after {
+  right: calc(100% + 8px);
+  top: 50%;
+  white-space: nowrap;
+  transform: translate(2px, -50%);
 }
 
 .binding-pill:hover .binding-pill-label[data-tooltip]::after,
@@ -2738,8 +2762,16 @@ textarea.form-control {
   transform: translateY(0);
 }
 
+.copy-button[data-tooltip]:hover::after,
+.copy-button[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(0, -50%);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .binding-pill-label[data-tooltip]::after {
+  .binding-pill-label[data-tooltip]::after,
+  .copy-button[data-tooltip]::after {
     transition: none;
   }
 }
