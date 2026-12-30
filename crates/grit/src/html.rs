@@ -3415,6 +3415,15 @@ async fn render_config_settings_page(
     )
 }
 
+/// Render a settings card heading with the same hover `#` anchor as rendered Markdown headings.
+fn settings_card_heading_html(id: &str, label: &str) -> String {
+    format!(
+        r##"<h2 id="{id}"><a class="heading-anchor" href="#{id}" aria-label="Link to this heading">#</a>{label}</h2>"##,
+        id = escape(id),
+        label = escape(label),
+    )
+}
+
 fn binding_action_human_label(action: &str) -> String {
     Action::from_str(action.trim())
         .map(|action| action.human_label().to_string())
@@ -3624,14 +3633,16 @@ fn render_org_settings_form(
         "",
     );
     let action = format!("/r/{}/{}/settings", escape_url(&org.name), CONFIG_REPO);
+    let bindings_heading =
+        settings_card_heading_html("organisation-rbac-bindings", "Organisation RBAC bindings");
     format!(
         r#"<form class="settings-form" method="post" action="{action}">
 <input type="hidden" name="base_commit" value="{base_commit}">
 <input type="hidden" name="bindings_present" value="1">
 {org_fields}
 {defaults_fields}
-<section class="creation-card settings-card" id="organisation-rbac-bindings" data-binding-section>
-<h2>Organisation RBAC bindings</h2>
+<section class="creation-card settings-card" data-binding-section>
+{heading}
 <p class="field-hint">Bindings apply to the whole organisation. Subjects group their actions; ref patterns only narrow ref-scoped actions, and leaving a ref pattern empty allows all refs.</p>
 <div class="binding-groups" data-binding-groups>{binding_groups}</div>
 <template data-new-subject-template>{template_group}</template>
@@ -3647,6 +3658,7 @@ fn render_org_settings_form(
         binding_groups = binding_groups,
         template_group = template_group,
         add_icon = icon("plus"),
+        heading = bindings_heading,
     )
 }
 
@@ -3793,12 +3805,13 @@ fn render_repo_settings_form(
         bindings: values.bindings.clone(),
     };
     let fields = repo_file.render_fields("", !can_edit, &code_url);
+    let bindings_heading = settings_card_heading_html("repository-bindings", "Repository bindings");
     format!(
         r#"<form class="settings-form" method="post" action="{action}">
 <input type="hidden" name="base_commit" value="{base_commit}">
 {fields}
-<section class="creation-card settings-card" id="repository-bindings">
-<h2>Repository bindings</h2>
+<section class="creation-card settings-card">
+{heading}
 <div class="wizard-pending"><strong>Not yet editable in this form — edit as code:</strong> repository bindings. <a href="{code_url}">Edit <code>{repo_file_path}</code></a></div>
 </section>
 <div class="form-actions"><button type="submit" class="btn btn-primary"{disabled}>Save settings</button></div>
@@ -3809,6 +3822,7 @@ fn render_repo_settings_form(
         code_url = escape(&code_url),
         repo_file_path = escape(&config_files::repo_file_path(&repo.name)),
         disabled = disabled,
+        heading = bindings_heading,
     )
 }
 
@@ -4918,9 +4932,10 @@ async fn render_rules_page(
         format!("<div class=\"rule-list\">{cards}</div>")
     };
     let create_html = if can_manage {
+        let heading = settings_card_heading_html("create-rule", "Create rule");
         format!(
-            "<section class=\"creation-card settings-card rule-editor\" id=\"create-rule\">\
-             <h2>Create rule</h2>\
+            "<section class=\"creation-card settings-card rule-editor\">\
+             {heading}\
              <form method=\"post\" action=\"{action}\" class=\"settings-form rule-form\">\
              <input type=\"hidden\" name=\"operation\" value=\"create\">\
              <input type=\"hidden\" name=\"base_commit\" value=\"{base_commit}\">\
@@ -4930,6 +4945,7 @@ async fn render_rules_page(
             action = escape(&action),
             base_commit = escape(&doc.base_commit),
             fields = rule_form_fields_html("create", &create_rule),
+            heading = heading,
         )
     } else {
         String::new()

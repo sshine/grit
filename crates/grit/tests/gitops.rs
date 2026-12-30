@@ -3499,7 +3499,8 @@ async fn actions_policy_settings_wizard_round_trips_all_scopes_and_projects() ->
     .await?;
     assert_eq!(root_page.status, StatusCode::OK);
     let root_html = root_page.text();
-    assert!(root_html.contains("<h2>Grit Actions</h2>"));
+    assert!(root_html.contains(r#"<h2 id="grit-actions">"#));
+    assert!(root_html.contains(">Grit Actions</h2>"));
     assert!(root_html.contains(r#"name="actions.mode" value="builtins" checked"#));
     assert!(root_html.contains(r#"name="actions.mode" value="all""#));
     assert!(root_html.contains(r#"name="actions.mode" value="allowlist""#));
@@ -3600,6 +3601,13 @@ async fn actions_policy_settings_wizard_round_trips_all_scopes_and_projects() ->
     ));
     assert!(org_html.contains(
         "class=\"settings-nav-sub\" href=\"#organisation-rbac-bindings\">Organisation RBAC bindings</a>"
+    ));
+    assert!(org_html.contains(r##"<h2 id="general"><a class="heading-anchor" href="#general""##));
+    assert!(org_html.contains(
+        r##"<h2 id="repository-defaults"><a class="heading-anchor" href="#repository-defaults""##
+    ));
+    assert!(org_html.contains(
+        r##"<h2 id="organisation-rbac-bindings"><a class="heading-anchor" href="#organisation-rbac-bindings""##
     ));
     assert!(org_html.contains("id=\"general\""));
     assert!(org_html.contains("id=\"repository-defaults\""));
@@ -3750,6 +3758,10 @@ async fn repo_settings_wizard_rules_and_code_focus() -> Result<()> {
     assert!(html.contains("class=\"settings-nav-sub\" href=\"#repository\">Repository</a>"));
     assert!(html.contains(
         "class=\"settings-nav-sub\" href=\"#repository-bindings\">Repository bindings</a>"
+    ));
+    assert!(html.contains(r##"<h2 id="repository"><a class="heading-anchor" href="#repository""##));
+    assert!(html.contains(
+        r##"<h2 id="repository-bindings"><a class="heading-anchor" href="#repository-bindings""##
     ));
     assert!(html.contains("id=\"repository\""));
     assert!(html.contains("id=\"repository-bindings\""));

@@ -1736,12 +1736,14 @@ button.readme-tab {
 .markdown-body h3,
 .markdown-body h4,
 .markdown-body h5,
-.markdown-body h6 {
+.markdown-body h6,
+.settings-card h2 {
   position: relative;
   scroll-margin-top: 72px;
 }
 
-.markdown-body .heading-anchor {
+.markdown-body .heading-anchor,
+.settings-card .heading-anchor {
   position: absolute;
   top: 0;
   left: calc(-1 * var(--heading-gutter));
@@ -1765,11 +1767,14 @@ button.readme-tab {
 .markdown-body h4:hover .heading-anchor,
 .markdown-body h5:hover .heading-anchor,
 .markdown-body h6:hover .heading-anchor,
-.markdown-body .heading-anchor:focus {
+.markdown-body .heading-anchor:focus,
+.settings-card h2:hover .heading-anchor,
+.settings-card .heading-anchor:focus {
   opacity: 1;
 }
 
-.markdown-body .heading-anchor:hover {
+.markdown-body .heading-anchor:hover,
+.settings-card .heading-anchor:hover {
   text-decoration: none;
   color: var(--fg-muted);
 }
@@ -2034,6 +2039,11 @@ button.readme-tab {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  position: sticky;
+  top: 72px;
+  align-self: start;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
 }
 
 .settings-account {
@@ -2427,12 +2437,12 @@ button.readme-tab {
 
 .creation-card,
 .settings-card {
+  --heading-gutter: 20px;
   margin: 0;
   padding: 20px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
-  scroll-margin-top: 72px;
 }
 
 .creation-card h2,
@@ -2935,6 +2945,7 @@ textarea.form-control {
 
   .creation-card,
   .settings-card {
+    --heading-gutter: 16px;
     padding: 16px;
   }
 
@@ -3707,6 +3718,9 @@ textarea.form-control {
   }
 
   .settings-sidebar {
+    position: static;
+    max-height: none;
+    overflow: visible;
     border-bottom: 1px solid var(--border);
     padding-bottom: 10px;
   }

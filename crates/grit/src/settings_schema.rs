@@ -972,9 +972,10 @@ where
             fields
         } else {
             format!(
-                r#"<section class="creation-card settings-card" id="{}" data-optional-section="{}"><h2>{}</h2>{}</section>"#,
-                section_anchor_id(&self.heading),
+                r##"<section class="creation-card settings-card" data-optional-section="{}"><h2 id="{}"><a class="heading-anchor" href="#{}" aria-label="Link to this heading">#</a>{}</h2>{}</section>"##,
                 escape_html(name),
+                section_anchor_id(&self.heading),
+                section_anchor_id(&self.heading),
                 escape_html(&self.heading),
                 fields,
             )
@@ -1421,7 +1422,8 @@ where
             fields
         } else {
             format!(
-                r#"<section class="creation-card settings-card" id="{}"><h2>{}</h2>{}</section>"#,
+                r##"<section class="creation-card settings-card"><h2 id="{}"><a class="heading-anchor" href="#{}" aria-label="Link to this heading">#</a>{}</h2>{}</section>"##,
+                section_anchor_id(&self.heading),
                 section_anchor_id(&self.heading),
                 escape_html(&self.heading),
                 fields
@@ -1808,9 +1810,13 @@ mod tests {
         assert!(html.contains("wizard-code-only"));
         assert!(html.contains("schema_version"));
         assert!(html.contains("config.toml"));
-        assert!(html.contains("<h2>GitOps</h2>"));
-        assert!(html.contains("<h2>Display</h2>"));
-        assert!(html.contains("<h2>Site</h2>"));
+        assert!(html.contains(r#"<h2 id="gitops">"#));
+        assert!(html.contains(r#"<h2 id="display">"#));
+        assert!(html.contains(r#"<h2 id="site">"#));
+        assert!(html.contains(">GitOps</h2>"));
+        assert!(html.contains(">Display</h2>"));
+        assert!(html.contains(">Site</h2>"));
+        assert!(html.contains(r##"class="heading-anchor" href="#gitops""##));
         assert!(html.contains(r#"data-field="runner""#));
         assert!(html.contains("Code-only setting — edit as code"));
         assert!(html.contains("runner"));
@@ -2309,7 +2315,8 @@ mod tests {
         assert_eq!(blank.visibility, None);
 
         let defaults_file_html = RepoDefaultsFile::default().render_fields("", false, "/code");
-        assert!(defaults_file_html.contains("<h2>Repository defaults</h2>"));
+        assert!(defaults_file_html.contains(r#"<h2 id="repository-defaults">"#));
+        assert!(defaults_file_html.contains(">Repository defaults</h2>"));
         assert!(defaults_file_html.contains(r#"name="repo.visibility""#));
 
         let mut repo = RepoSection {
@@ -2499,7 +2506,8 @@ mod tests {
 
         // Root projection includes the Grit Actions section and controls.
         let root_html = RootConfigFile::default().render_fields("", false, "/code");
-        assert!(root_html.contains("<h2>Grit Actions</h2>"));
+        assert!(root_html.contains(r#"<h2 id="grit-actions">"#));
+        assert!(root_html.contains(">Grit Actions</h2>"));
         assert!(root_html.contains(r#"name="actions.mode""#));
         assert!(root_html.contains(r#"name="actions.allow""#));
         assert!(root_html.contains("data-add-string-row"));
@@ -2513,7 +2521,8 @@ mod tests {
             None
         );
         let html = section.render("repo.actions", &None, false, "/code");
-        assert!(html.contains("<h2>Grit Actions</h2>"));
+        assert!(html.contains(r#"<h2 id="grit-actions">"#));
+        assert!(html.contains(">Grit Actions</h2>"));
         assert!(html.contains(r#"name="repo.actions.mode""#));
         let applied = section
             .apply(
