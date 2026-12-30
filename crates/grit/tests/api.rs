@@ -1284,6 +1284,7 @@ async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<
         entry("README.md", "blob"),
         entry("scripts", "tree"),
         entry("scripts/deploy.sh", "blob"),
+        entry("scripts/test.sh", "blob"),
     ]);
 
     let root = get(&harness.router, "/r/acme/widget", None).await?;
@@ -1292,6 +1293,7 @@ async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<
     assert!(root_html.contains("href=\"/r/acme/widget?ref=refs/heads/main&amp;path=scripts\""));
     assert!(root_html.contains(">scripts/</a>"));
     assert!(!root_html.contains("scripts/deploy.sh"));
+    assert!(!root_html.contains("scripts/test.sh"));
 
     let directory = get(
         &harness.router,
@@ -1593,11 +1595,14 @@ async fn html_repo_page_collapses_single_child_directory_chains() -> Result<()> 
     assert_eq!(root.status, StatusCode::OK);
     let root_html = root.text();
     assert!(
-        root_html.contains("href=\"/r/acme/widget?ref=refs/heads/main&amp;path=nix/modules\""),
-        "single-child directory chain should link straight to nix/modules: {root_html}"
+        root_html.contains(
+            "href=\"/r/acme/widget?ref=refs/heads/main&amp;path=nix/modules/default.nix\""
+        ),
+        "single-child directory chain should link straight to the file: {root_html}"
     );
-    assert!(root_html.contains(">nix/modules/</a>"));
+    assert!(root_html.contains(">nix/modules/default.nix</a>"));
     assert!(!root_html.contains(">nix/</a>"));
+    assert!(!root_html.contains(">nix/modules/</a>"));
     assert!(root_html.contains(">multi/</a>"));
     assert!(!root_html.contains("multi/a.txt"));
 

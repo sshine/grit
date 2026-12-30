@@ -5740,7 +5740,7 @@ async fn resolve_collapsed_entries(
                     .into_iter()
                     .filter(|child| !(child.path == entry.path && child.kind == "tree"))
                     .collect::<Vec<_>>();
-                if children.len() != 1 || children[0].kind != "tree" {
+                if children.len() != 1 {
                     break;
                 }
                 let child = &children[0];
@@ -5757,6 +5757,12 @@ async fn resolve_collapsed_entries(
                 }
                 entry.path = next_path;
                 entry.object_id = child.object_id.clone();
+                if child.kind != "tree" {
+                    entry.kind = child.kind.clone();
+                    entry.file_mode = child.file_mode.clone();
+                    entry.size = child.size;
+                    break;
+                }
             }
         }
         resolved.push(entry);
