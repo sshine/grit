@@ -1220,6 +1220,56 @@ flowchart LR
 }
 
 #[tokio::test]
+async fn html_repo_page_sorts_dirs_before_files_alphabetically() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let entry = |path: &str, kind: &str| grit::enroute::TreeEntryView {
+        path: path.to_string(),
+        kind: kind.to_string(),
+        object_id: "1".repeat(40),
+        file_mode: "regular".to_string(),
+        size: 10,
+    };
+    harness.backend.set_tree_entries(vec![
+        entry("README.md", "blob"),
+        entry("zeta", "tree"),
+        entry("zeta/one.txt", "blob"),
+        entry("zeta/two.txt", "blob"),
+        entry("Cargo.toml", "blob"),
+        entry("alpha", "tree"),
+        entry("alpha/one.txt", "blob"),
+        entry("alpha/two.txt", "blob"),
+        entry("b.txt", "blob"),
+    ]);
+
+    let root = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(root.status, StatusCode::OK);
+    let root_html = root.text();
+
+    let order = [
+        "data-name=\"alpha\"",
+        "data-name=\"zeta\"",
+        "data-name=\"b.txt\"",
+        "data-name=\"Cargo.toml\"",
+        "data-name=\"README.md\"",
+    ];
+    let positions = order
+        .iter()
+        .map(|needle| {
+            root_html
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in {root_html}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        positions.windows(2).all(|window| window[0] < window[1]),
+        "unexpected file order: {positions:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

@@ -5761,6 +5761,18 @@ async fn resolve_collapsed_entries(
         }
         resolved.push(entry);
     }
+    resolved.sort_by(|left, right| {
+        let left_is_dir = left.kind == "tree";
+        let right_is_dir = right.kind == "tree";
+        right_is_dir
+            .cmp(&left_is_dir)
+            .then_with(|| {
+                left.path
+                    .to_ascii_lowercase()
+                    .cmp(&right.path.to_ascii_lowercase())
+            })
+            .then_with(|| left.path.cmp(&right.path))
+    });
     resolved
 }
 
