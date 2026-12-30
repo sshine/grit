@@ -706,6 +706,33 @@
     });
   }
 
+  function initSelectAllFields() {
+    document.querySelectorAll("[data-select-all]").forEach(function (field) {
+      if (field.getAttribute("data-select-all-ready") === "true") {
+        return;
+      }
+      field.setAttribute("data-select-all-ready", "true");
+      let pointerDown = null;
+      field.addEventListener("pointerdown", function (event) {
+        pointerDown = { x: event.clientX, y: event.clientY };
+      });
+      field.addEventListener("click", function (event) {
+        const dragged =
+          pointerDown &&
+          (Math.abs(event.clientX - pointerDown.x) > 4 ||
+            Math.abs(event.clientY - pointerDown.y) > 4);
+        pointerDown = null;
+        if (dragged) {
+          return;
+        }
+        field.select();
+      });
+      field.addEventListener("focus", function () {
+        field.select();
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     applyCurrentPreference();
     initSettings();
@@ -720,6 +747,7 @@
     initBindingGroups();
     initRelativeTimes();
     initDropdowns();
+    initSelectAllFields();
   });
 })();
 

@@ -18,8 +18,8 @@ use crate::config_files::{
     ActionPolicyMode, ActionPolicySettings, BindingSpec, CONFIG_REPO, DEFAULTS_FILE,
     MAX_REPO_DESCRIPTION_CHARS, ORG_FILE, OrgFile, OrgsFile, ROOT_CONFIG_FILE, ROOT_ORG,
     ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE, RepoDefaultsFile, RepoFile,
-    RepoSidebarComponent, RootConfigFile, RunnerDefinition, normalize_branch, repo_file_path,
-    runner_definition_errors, validate_action_policy_target, validate_org_name,
+    RepoSidebarComponent, RepoTab, RootConfigFile, RunnerDefinition, normalize_branch,
+    repo_file_path, runner_definition_errors, validate_action_policy_target, validate_org_name,
     validate_repo_description, validate_repo_name,
 };
 use crate::model::{Action, SubjectRef, VisibilityPreset};
@@ -541,6 +541,7 @@ fn root_stages(files: &BTreeMap<String, String>, diagnostics: &mut Vec<Diagnosti
             diagnostics,
         };
         validate_repo_sidebar(&mut check, display);
+        validate_repo_tabs(&mut check, display);
     }
 
     if let Some(root_config) = &root_config {
@@ -1280,6 +1281,7 @@ fn schema_check_root_config(
                 "hide_underscore_repos",
                 "hide_unauthorized_pages",
                 "repo_sidebar",
+                "repo_tabs",
             ],
             Some("display"),
         );
@@ -1300,6 +1302,7 @@ fn schema_check_root_config(
             None,
         );
         let _ = string_array_field(&mut check, display, "repo_sidebar", false, "display");
+        let _ = string_array_field(&mut check, display, "repo_tabs", false, "display");
     }
     if let Some(site) = table_field(&mut check, table, "site", false, "root", true) {
         check.unknown_fields(site, &["title", "subtitle", "description"], Some("site"));
@@ -3217,6 +3220,64 @@ fn validate_repo_sidebar(check: &mut SemanticCheck<'_>, display: &DeTable<'_>) {
     }
 }
 
+fn validate_repo_tabs(check: &mut SemanticCheck<'_>, display: &DeTable<'_>) {
+    let Some(entry) = display.get("repo_tabs") else {
+        return;
+    };
+    let Some(array) = entry.get_ref().as_array() else {
+        return;
+    };
+    let allowed = RepoTab::ALL
+        .iter()
+        .map(|tab| tab.as_str())
+        .collect::<Vec<_>>();
+    let mut seen: BTreeMap<RepoTab, Range<usize>> = BTreeMap::new();
+    for (index, item) in array.iter().enumerate() {
+        let Some(raw) = item.get_ref().as_str() else {
+            continue;
+        };
+        let range = item.span();
+        match raw.parse::<RepoTab>() {
+            Ok(tab) => {
+                if let Some(first_range) = seen.get(&tab) {
+                    let mut diagnostic = diagnostic_at(
+                        Stage::Semantic,
+                        "config::duplicate-repo-tab",
+                        format!(
+                            "repository tab `{raw}` is listed more than once in `display.repo_tabs`"
+                        ),
+                        check.file,
+                        check.source,
+                        Some(range),
+                    );
+                    diagnostic.help = Some(
+                        "list each repository tab at most once; omit a tab to hide it".to_string(),
+                    );
+                    diagnostic.related.push(RelatedLocation {
+                        location: location_at(check.file, check.source, Some(first_range.clone())),
+                        message: format!("`{raw}` first appears here"),
+                    });
+                    check.diagnostics.push(diagnostic);
+                } else {
+                    seen.insert(tab, range);
+                }
+            }
+            Err(_) => {
+                let help = match nearest(raw, &allowed) {
+                    Some(suggestion) => format!("did you mean `{suggestion}`?"),
+                    None => format!("use one of: {}", allowed.join(", ")),
+                };
+                check.push(
+                    "config::invalid-repo-tab",
+                    format!("`display.repo_tabs[{index}]` has unknown repository tab `{raw}`"),
+                    Some(range),
+                    Some(help),
+                );
+            }
+        }
+    }
+}
+
 fn validate_orgs(check: &mut SemanticCheck<'_>, orgs: &[String], meta: &FileMeta) {
     let mut seen: BTreeMap<String, Option<Range<usize>>> = BTreeMap::new();
     for (index, org) in orgs.iter().enumerate() {
@@ -3581,6 +3642,87 @@ repo_sidebar = "about"
                 && diagnostic.message.contains("repo_sidebar")
         }));
         assert!(!report.is_valid());
+    }
+
+    #[test]
+    fn root_repo_tabs_order_is_validated() {
+        let mut custom = root_files();
+        custom.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_tabs = ["code", "commits", "branches", "tags", "actions", "releases", "settings"]
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &custom);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let mut hidden = root_files();
+        hidden.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\nrepo_tabs = []\n"
+                .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &hidden);
+        assert!(report.is_valid(), "{}", report.render_human());
+
+        let mut invalid = root_files();
+        invalid.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_tabs = ["code", "commitz", "code"]
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &invalid);
+        let unknown = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::invalid-repo-tab")
+            .expect("unknown repository tab");
+        assert_eq!(unknown.stage, Stage::Semantic);
+        assert!(unknown.message.contains("commitz"));
+        assert!(
+            unknown
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("commits"))
+        );
+        let duplicate = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "config::duplicate-repo-tab")
+            .expect("duplicate repository tab");
+        assert_eq!(duplicate.stage, Stage::Semantic);
+        assert!(duplicate.message.contains("code"));
+        assert!(!duplicate.related.is_empty());
+
+        let mut wrong_type = root_files();
+        wrong_type.insert(
+            ROOT_CONFIG_FILE.to_string(),
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_tabs = "code"
+"#
+            .to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &wrong_type);
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "config::wrong-type"
+                && diagnostic.stage == Stage::Schema
+                && diagnostic.message.contains("repo_tabs")
+        }));
     }
 
     #[test]

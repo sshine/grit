@@ -424,6 +424,7 @@ pub struct GitopsSettings {
 #[serde(rename_all = "snake_case")]
 pub enum RepoSidebarComponent {
     About,
+    Clone,
     Contributors,
     Releases,
     Languages,
@@ -431,16 +432,18 @@ pub enum RepoSidebarComponent {
 }
 
 impl RepoSidebarComponent {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::About,
+        Self::Clone,
         Self::Contributors,
         Self::Releases,
         Self::Languages,
         Self::CommandLine,
     ];
 
-    pub const DEFAULT_ORDER: [Self; 5] = [
+    pub const DEFAULT_ORDER: [Self; 6] = [
         Self::About,
+        Self::Clone,
         Self::Contributors,
         Self::Releases,
         Self::Languages,
@@ -450,6 +453,7 @@ impl RepoSidebarComponent {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::About => "about",
+            Self::Clone => "clone",
             Self::Contributors => "contributors",
             Self::Releases => "releases",
             Self::Languages => "languages",
@@ -460,6 +464,7 @@ impl RepoSidebarComponent {
     pub const fn label(self) -> &'static str {
         match self {
             Self::About => "About",
+            Self::Clone => "Clone this repository",
             Self::Contributors => "Contributors",
             Self::Releases => "Releases",
             Self::Languages => "Languages",
@@ -474,6 +479,7 @@ impl FromStr for RepoSidebarComponent {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "about" => Ok(Self::About),
+            "clone" => Ok(Self::Clone),
             "contributors" => Ok(Self::Contributors),
             "releases" => Ok(Self::Releases),
             "languages" => Ok(Self::Languages),
@@ -494,6 +500,96 @@ pub fn default_repo_sidebar() -> Vec<RepoSidebarComponent> {
     RepoSidebarComponent::DEFAULT_ORDER.to_vec()
 }
 
+/// A navigation tab in the repository header.
+///
+/// The `[display] repo_tabs` list in `_root/_config/config.toml` selects which
+/// tabs render and in what order. Omitting a tab hides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoTab {
+    Code,
+    Commits,
+    Branches,
+    Tags,
+    Actions,
+    Releases,
+    Settings,
+}
+
+impl RepoTab {
+    pub const ALL: [Self; 7] = [
+        Self::Code,
+        Self::Commits,
+        Self::Branches,
+        Self::Tags,
+        Self::Actions,
+        Self::Releases,
+        Self::Settings,
+    ];
+
+    pub const DEFAULT_ORDER: [Self; 7] = [
+        Self::Code,
+        Self::Commits,
+        Self::Branches,
+        Self::Tags,
+        Self::Actions,
+        Self::Releases,
+        Self::Settings,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Commits => "commits",
+            Self::Branches => "branches",
+            Self::Tags => "tags",
+            Self::Actions => "actions",
+            Self::Releases => "releases",
+            Self::Settings => "settings",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Code => "Code",
+            Self::Commits => "Commits",
+            Self::Branches => "Branches",
+            Self::Tags => "Tags",
+            Self::Actions => "Actions",
+            Self::Releases => "Releases",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+impl FromStr for RepoTab {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "code" => Ok(Self::Code),
+            "commits" => Ok(Self::Commits),
+            "branches" => Ok(Self::Branches),
+            "tags" => Ok(Self::Tags),
+            "actions" => Ok(Self::Actions),
+            "releases" => Ok(Self::Releases),
+            "settings" => Ok(Self::Settings),
+            other => Err(format!(
+                "unknown repository tab `{other}`; allowed values: {}",
+                Self::ALL
+                    .iter()
+                    .map(|tab| tab.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+}
+
+pub fn default_repo_tabs() -> Vec<RepoTab> {
+    RepoTab::DEFAULT_ORDER.to_vec()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisplaySettings {
@@ -502,6 +598,8 @@ pub struct DisplaySettings {
     pub hide_unauthorized_pages: bool,
     #[serde(default = "default_repo_sidebar")]
     pub repo_sidebar: Vec<RepoSidebarComponent>,
+    #[serde(default = "default_repo_tabs")]
+    pub repo_tabs: Vec<RepoTab>,
 }
 
 fn default_true() -> bool {
@@ -519,6 +617,7 @@ impl Default for RootConfigFile {
                 hide_underscore_repos: true,
                 hide_unauthorized_pages: true,
                 repo_sidebar: default_repo_sidebar(),
+                repo_tabs: default_repo_tabs(),
             },
             site: SiteSettings::default(),
             ci: CiSettings::default(),
@@ -1925,6 +2024,7 @@ workflows = "either"
             parsed.display.repo_sidebar,
             RepoSidebarComponent::DEFAULT_ORDER.to_vec()
         );
+        assert_eq!(parsed.display.repo_tabs, RepoTab::DEFAULT_ORDER.to_vec());
         let rendered = render_root_config(&parsed).expect("render root config");
         assert!(rendered.contains("[site]"));
         assert!(rendered.contains("title = \"grit\""));
@@ -1968,10 +2068,46 @@ repo_sidebar = ["command_line", "about", "languages"]
                 .collect::<Vec<_>>(),
             vec![
                 "about",
+                "clone",
                 "contributors",
                 "releases",
                 "languages",
                 "command_line"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_and_renders_repo_tab_order() {
+        let parsed = parse_root_config(
+            r#"[gitops]
+allow_mutations = true
+
+[display]
+hide_underscore_repos = true
+repo_tabs = ["code", "branches", "commits", "settings"]
+"#,
+        )
+        .expect("custom tab order");
+        assert_eq!(
+            parsed.display.repo_tabs,
+            vec![
+                RepoTab::Code,
+                RepoTab::Branches,
+                RepoTab::Commits,
+                RepoTab::Settings,
+            ]
+        );
+        let rendered = render_root_config(&parsed).expect("render root config");
+        let reparsed = parse_root_config(&rendered).expect("reparse root config");
+        assert_eq!(reparsed.display.repo_tabs, parsed.display.repo_tabs);
+        assert_eq!(
+            RepoTab::DEFAULT_ORDER
+                .iter()
+                .map(|tab| tab.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "code", "commits", "branches", "tags", "actions", "releases", "settings"
             ]
         );
     }
@@ -2006,6 +2142,10 @@ repo_sidebar = ["command_line", "about", "languages"]
         assert_eq!(
             parsed.config.display.repo_sidebar,
             RepoSidebarComponent::DEFAULT_ORDER.to_vec()
+        );
+        assert_eq!(
+            parsed.config.display.repo_tabs,
+            RepoTab::DEFAULT_ORDER.to_vec()
         );
         assert_eq!(parsed.config.site, SiteSettings::default());
         assert_eq!(

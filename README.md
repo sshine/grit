@@ -66,9 +66,11 @@ and applied automatically.
 
 Repository names starting with `_` are hidden from default listings and can be listed with
 `show_hidden=true` or `--show-hidden`; `_root/_config/config.toml` can toggle that default and choose
-which right-hand repository sidebar components appear and in what order through `display.repo_sidebar`
-(default: `about`, `contributors`, `releases`, `languages`, `command_line`; omission hides a
-component). The Helm chart defaults `gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to
+which repository tabs and right-hand repository sidebar components appear and in what order through
+`display.repo_tabs` (default: `code`, `commits`, `branches`, `tags`, `actions`, `releases`,
+`settings`) and `display.repo_sidebar` (default: `about`, `clone`, `contributors`, `releases`,
+`languages`, `command_line`; omission hides an item). The Helm chart defaults
+`gitops.allowConfigMutations` and `gitops.hideUnderscoreRepos` to
 `true` while leaving them commented out in `values.yaml`, and applies a changed value through a
 checksum-named `apply-defaults` Job.
 

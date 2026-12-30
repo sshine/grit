@@ -15,7 +15,7 @@ use crate::ci::store::{
 };
 use crate::config_files::{
     self, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, MAX_REPO_DESCRIPTION_CHARS, ORG_FILE,
-    RepoSidebarComponent, RootConfigFile, SiteSettings,
+    RepoSidebarComponent, RepoTab, RootConfigFile, SiteSettings,
 };
 use crate::enroute::{BackendError, CommitView, CommitsView, RefView, TreeEntryView};
 use crate::gitops::GitOpsError;
@@ -976,6 +976,7 @@ pub async fn repo_page(
             &org,
             &repo,
             &target,
+            &visible_refs,
             "",
             &entries,
             &commits,
@@ -5933,6 +5934,31 @@ fn commits_page_url(org: &OrgRecord, repo: &RepoRecord, reference: &str, page: u
     url
 }
 
+fn ref_dropdown_html(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    target: &RevisionTarget,
+    visible_refs: &[RefView],
+    path: &str,
+) -> String {
+    let mut ref_links = String::new();
+    for reference in visible_refs.iter().take(30) {
+        let url = ref_url(org, repo, &reference.name, path);
+        ref_links.push_str(&format!(
+            "<a href=\"{}\"><code>{}</code></a>",
+            escape(&url),
+            escape(&reference.name)
+        ));
+    }
+    format!(
+        "<details class=\"dropdown ref-dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
+         <div class=\"dropdown-menu\"><h3>Switch ref</h3>{}</div></details>",
+        icon("branch"),
+        escape(&ref_label(target.spec())),
+        ref_links
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repo_header_html(
     state: &AppState,
@@ -5942,7 +5968,7 @@ fn repo_header_html(
     target: &RevisionTarget,
     visible_refs: &[RefView],
     active: &str,
-    path: &str,
+    _path: &str,
 ) -> String {
     let root_url = repo_path_url(org, repo, target, None);
     let commits_url = commits_page_url(org, repo, target.spec(), 1);
@@ -5950,12 +5976,6 @@ fn repo_header_html(
     let tags_url = tags_page_url(org, repo);
     let releases_url = releases_page_url(org, repo);
     let release_count = visible_release_count(state, identity, org, repo);
-    let clone_url = format!(
-        "{}/{}/{}.git",
-        state.public_url.trim_end_matches('/'),
-        org.name,
-        repo.name
-    );
     let branch_count = visible_refs
         .iter()
         .filter(|reference| reference.name.starts_with("refs/heads/"))
@@ -5984,21 +6004,6 @@ fn repo_header_html(
     } else {
         ""
     };
-    let mut ref_links = String::new();
-    for reference in visible_refs.iter().take(30) {
-        let url = if active == "commits" {
-            commits_page_url(org, repo, &reference.name, 1)
-        } else if active == "code" || active == "branches" || active == "tags" {
-            ref_url(org, repo, &reference.name, path)
-        } else {
-            ref_url(org, repo, &reference.name, "")
-        };
-        ref_links.push_str(&format!(
-            "<a href=\"{}\"><code>{}</code></a>",
-            escape(&url),
-            escape(&reference.name)
-        ));
-    }
     let actions_url = actions_page_url(org, repo);
     let action_count = state
         .store
@@ -6006,75 +6011,77 @@ fn repo_header_html(
         .ok()
         .flatten()
         .unwrap_or(0);
-    let mut tabs = format!(
-        "<nav class=\"repo-tabs\" aria-label=\"Repository\">\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Code</a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Actions <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>",
-        code_active,
-        escape(&root_url),
-        icon("code"),
-        actions_active,
-        escape(&actions_url),
-        icon("actions"),
-        action_count,
-        releases_active,
-        escape(&releases_url),
-        icon("tag"),
-        release_count
-    );
     let settings_url = format!(
         "/r/{}/{}/settings",
         escape_url(&org.name),
         escape_url(&repo.name)
     );
-    tabs.push_str(&format!(
-        "<a class=\"repo-tab{settings_active}\" href=\"{}\">{} Settings</a>",
-        escape(&settings_url),
-        icon("settings")
-    ));
-    tabs.push_str("</nav>");
-    let subnav = format!(
-        "<nav class=\"repo-tabs\" aria-label=\"Repository refs\">\
-         <a class=\"repo-tab{}\" href=\"{}\">{} Commits</a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>\
-         <a class=\"repo-tab{}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a></nav>",
-        commits_active,
-        escape(&commits_url),
-        icon("commit"),
-        branches_active,
-        escape(&branches_url),
-        icon("branch"),
-        branch_label,
-        branch_count,
-        tags_active,
-        escape(&tags_url),
-        icon("tag"),
-        tag_label,
-        tag_count
-    );
+    let configured_tabs = state
+        .gitops
+        .repo_tabs()
+        .unwrap_or_else(|_| config_files::default_repo_tabs());
+    let mut seen_tabs = Vec::new();
+    let mut tab_links = String::new();
+    for tab in configured_tabs {
+        if seen_tabs.contains(&tab) {
+            continue;
+        }
+        seen_tabs.push(tab);
+        let link = match tab {
+            RepoTab::Code => format!(
+                "<a class=\"repo-tab{code_active}\" href=\"{}\">{} Code</a>",
+                escape(&root_url),
+                icon("code")
+            ),
+            RepoTab::Commits => format!(
+                "<a class=\"repo-tab{commits_active}\" href=\"{}\">{} Commits</a>",
+                escape(&commits_url),
+                icon("commit")
+            ),
+            RepoTab::Branches => format!(
+                "<a class=\"repo-tab{branches_active}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
+                escape(&branches_url),
+                icon("branch"),
+                branch_label,
+                branch_count
+            ),
+            RepoTab::Tags => format!(
+                "<a class=\"repo-tab{tags_active}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
+                escape(&tags_url),
+                icon("tag"),
+                tag_label,
+                tag_count
+            ),
+            RepoTab::Actions => format!(
+                "<a class=\"repo-tab{actions_active}\" href=\"{}\">{} Actions <span class=\"counter\">{}</span></a>",
+                escape(&actions_url),
+                icon("actions"),
+                action_count
+            ),
+            RepoTab::Releases => format!(
+                "<a class=\"repo-tab{releases_active}\" href=\"{}\">{} Releases <span class=\"counter\">{}</span></a>",
+                escape(&releases_url),
+                icon("tag"),
+                release_count
+            ),
+            RepoTab::Settings => format!(
+                "<a class=\"repo-tab{settings_active}\" href=\"{}\">{} Settings</a>",
+                escape(&settings_url),
+                icon("settings")
+            ),
+        };
+        tab_links.push_str(&link);
+    }
+    let tabs = format!("<nav class=\"repo-tabs\" aria-label=\"Repository\">{tab_links}</nav>");
     format!(
         "<header class=\"repo-header\">\
          <div class=\"repo-title-row\"><div class=\"repo-title\">{}<a href=\"{}\">{}</a>{}</div></div>\
-         <div class=\"repo-tabs-row\">{}</div>\
-         <div class=\"repo-tabs-row repo-subnav-row\">\
-         <details class=\"dropdown\"><summary class=\"btn\">{} <strong>{}</strong></summary>\
-         <div class=\"dropdown-menu\"><h3>Switch ref</h3>{}</div></details>\
-         {}<div class=\"repo-header-controls\">\
-         <div class=\"clone-inline\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\">\
-         <button type=\"button\" class=\"btn btn-primary copy-button\" data-copy=\"#clone-url\">{} Copy</button></div>\
-         </div></div></header>",
+         <div class=\"repo-tabs-row\">{}</div></header>",
         icon("repo"),
         escape(&root_url),
         escape(&repo.name),
         badges,
-        tabs,
-        icon("branch"),
-        escape(&ref_label(target.spec())),
-        ref_links,
-        subnav,
-        escape(&clone_url),
-        icon("copy")
+        tabs
     )
 }
 
@@ -6083,6 +6090,7 @@ fn file_box_html(
     org: &OrgRecord,
     repo: &RepoRecord,
     target: &RevisionTarget,
+    visible_refs: &[RefView],
     path: &str,
     entries: &[TreeEntryView],
     commits: &[CommitView],
@@ -6134,12 +6142,14 @@ fn file_box_html(
         ),
         None => String::new(),
     };
+    let ref_selector = ref_dropdown_html(org, repo, target, visible_refs, path);
     let mut output = format!(
         "<div class=\"file-box directory-box\"><div class=\"file-list-header\">\
-         {}<span class=\"commit-author\">{}</span>{}\
+         {}{}<span class=\"commit-author\">{}</span>{}\
          <span class=\"commit-summary\">{}</span>\
          <span class=\"commit-meta\"><span class=\"commit-sha\">{}</span></span><span class=\"commit-time\">{}</span>\
          </div>",
+        ref_selector,
         avatar_name_html(&header_author, "gh-avatar-sm"),
         escape(&header_author),
         ci_status_html,
@@ -6502,6 +6512,22 @@ fn repo_contributors_card_html(commits: &[CommitView]) -> Option<String> {
     ))
 }
 
+fn repo_clone_card_html(state: &AppState, org: &OrgRecord, repo: &RepoRecord) -> String {
+    let clone_url = format!(
+        "{}/{}/{}.git",
+        state.public_url.trim_end_matches('/'),
+        org.name,
+        repo.name
+    );
+    format!(
+        "<section id=\"clone-repository\" class=\"sidebar-card sidebar-clone\"><h2>Clone this repository</h2>\
+         <div class=\"clone-field\"><input id=\"clone-url\" type=\"text\" readonly aria-label=\"Clone URL\" value=\"{}\" data-select-all>\
+         <button type=\"button\" class=\"btn copy-button\" data-copy=\"#clone-url\">{} Copy</button></div></section>",
+        escape(&clone_url),
+        icon("copy")
+    )
+}
+
 async fn repo_sidebar_html(
     state: &AppState,
     identity: &Identity,
@@ -6524,6 +6550,7 @@ async fn repo_sidebar_html(
         seen.push(component);
         match component {
             RepoSidebarComponent::About => output.push_str(&repo_about_card_html(org, repo)),
+            RepoSidebarComponent::Clone => output.push_str(&repo_clone_card_html(state, org, repo)),
             RepoSidebarComponent::Contributors => {
                 if let Some(card) = repo_contributors_card_html(commits) {
                     output.push_str(&card);
@@ -6570,6 +6597,7 @@ async fn render_path(
                 org,
                 repo,
                 target,
+                &visible_refs,
                 path,
                 &entries,
                 &commits,

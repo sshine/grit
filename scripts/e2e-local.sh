@@ -355,6 +355,9 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
     "http://127.0.0.1:${GRIT_PORT}/r/_root/_config/settings" \
     | grep 'name="display.repo_sidebar__order"' >/dev/null
 curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:${GRIT_PORT}/r/_root/_config/settings" \
+    | grep 'name="display.repo_tabs__order"' >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" \
     "http://127.0.0.1:${GRIT_PORT}/new?org=acme" | grep 'name="template_repo"' >/dev/null
 expect_grit_output '"name": "protect-main"' rules list --org acme --repo widget
 cat >"$DIR/cli-rules.toml" <<'TOML'

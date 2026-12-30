@@ -19,8 +19,8 @@
 //! [`Section`]) uses its own field name as the prefix for its child
 //! projection, so a root `site` section renders inputs named `site.title`.
 //!
-//! Right-hand sidebar `OrderedList` client hook contract (implemented in
-//! `site.js`):
+//! Ordered list controls (right-hand sidebar components and repository tabs)
+//! client hook contract (implemented in `site.js`):
 //! - `[data-ordered-list]` is the list container; each component is a
 //!   `[data-ordered-row]` `<li>`.
 //! - `[data-move-up]` and `[data-move-down]` are `type="button"` controls that
@@ -41,7 +41,7 @@ use std::str::FromStr;
 use crate::config_files::{
     ActionPolicyMode, ActionPolicySettings, DisplaySettings, FastForwardOverride,
     FastForwardPolicy, GitopsSettings, OrgSettings, RepoDefaults, RepoDefaultsFile, RepoSection,
-    RepoSidebarComponent, RootConfigFile, SiteSettings,
+    RepoSidebarComponent, RepoTab, RootConfigFile, SiteSettings,
 };
 
 /// Suggestions offered by the allowlist/override inputs. These are the
@@ -1014,18 +1014,81 @@ impl OrderedListOption {
             label: component.label(),
         }
     }
+
+    pub const fn for_tab(tab: RepoTab) -> Self {
+        Self {
+            value: tab.as_str(),
+            label: tab.label(),
+        }
+    }
 }
 
 /// Known right-hand sidebar components in canonical order.
 pub const REPO_SIDEBAR_OPTIONS: &[OrderedListOption] = &[
     OrderedListOption::for_component(RepoSidebarComponent::About),
+    OrderedListOption::for_component(RepoSidebarComponent::Clone),
     OrderedListOption::for_component(RepoSidebarComponent::Contributors),
     OrderedListOption::for_component(RepoSidebarComponent::Releases),
     OrderedListOption::for_component(RepoSidebarComponent::Languages),
     OrderedListOption::for_component(RepoSidebarComponent::CommandLine),
 ];
 
-/// An ordered, checkable list for `Vec<RepoSidebarComponent>`.
+/// Known repository navigation tabs in canonical order.
+pub const REPO_TABS_OPTIONS: &[OrderedListOption] = &[
+    OrderedListOption::for_tab(RepoTab::Code),
+    OrderedListOption::for_tab(RepoTab::Commits),
+    OrderedListOption::for_tab(RepoTab::Branches),
+    OrderedListOption::for_tab(RepoTab::Tags),
+    OrderedListOption::for_tab(RepoTab::Actions),
+    OrderedListOption::for_tab(RepoTab::Releases),
+    OrderedListOption::for_tab(RepoTab::Settings),
+];
+
+/// A component that can appear in a checkable [`OrderedList`] control.
+pub trait OrderedListComponent: Copy + PartialEq + Eq + 'static {
+    fn all() -> &'static [Self];
+    fn as_str(self) -> &'static str;
+    fn label(self) -> &'static str;
+    fn parse(raw: &str) -> Result<Self, String>;
+}
+
+impl OrderedListComponent for RepoSidebarComponent {
+    fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
+    fn as_str(self) -> &'static str {
+        RepoSidebarComponent::as_str(self)
+    }
+
+    fn label(self) -> &'static str {
+        RepoSidebarComponent::label(self)
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        raw.parse()
+    }
+}
+
+impl OrderedListComponent for RepoTab {
+    fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
+    fn as_str(self) -> &'static str {
+        RepoTab::as_str(self)
+    }
+
+    fn label(self) -> &'static str {
+        RepoTab::label(self)
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        raw.parse()
+    }
+}
+
+/// An ordered, checkable list for a vector of configurable components.
 ///
 /// Every known component gets a row with a hidden `{name}__order` input, a
 /// `{name}` checkbox, and `type="button"` `[data-move-up]`/`[data-move-down]`
@@ -1037,13 +1100,14 @@ pub const REPO_SIDEBAR_OPTIONS: &[OrderedListOption] = &[
 /// `[data-move-down]` button is clicked. DOM order is authoritative because
 /// the hidden `{name}__order` inputs and checkboxes submit in DOM order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OrderedList {
+pub struct OrderedList<T> {
     label: String,
     help: String,
     options: &'static [OrderedListOption],
+    _marker: PhantomData<fn() -> T>,
 }
 
-impl OrderedList {
+impl<T: OrderedListComponent> OrderedList<T> {
     pub fn new(
         label: impl Into<String>,
         help: impl Into<String>,
@@ -1053,10 +1117,11 @@ impl OrderedList {
             label: label.into(),
             help: help.into(),
             options,
+            _marker: PhantomData,
         }
     }
 
-    fn component_label(&self, component: RepoSidebarComponent) -> &'static str {
+    fn component_label(&self, component: T) -> &'static str {
         self.options
             .iter()
             .find(|option| option.value == component.as_str())
@@ -1065,14 +1130,8 @@ impl OrderedList {
     }
 }
 
-impl WizardControl<Vec<RepoSidebarComponent>> for OrderedList {
-    fn render(
-        &self,
-        name: &str,
-        value: &Vec<RepoSidebarComponent>,
-        disabled: bool,
-        _code_base_url: &str,
-    ) -> String {
+impl<T: OrderedListComponent> WizardControl<Vec<T>> for OrderedList<T> {
+    fn render(&self, name: &str, value: &Vec<T>, disabled: bool, _code_base_url: &str) -> String {
         let name_attr = escape_html(name);
         let label = escape_html(&self.label);
         if disabled {
@@ -1128,8 +1187,8 @@ impl WizardControl<Vec<RepoSidebarComponent>> for OrderedList {
         &self,
         form: &[(String, String)],
         name: &str,
-        current: &Vec<RepoSidebarComponent>,
-    ) -> Result<Vec<RepoSidebarComponent>, String> {
+        current: &Vec<T>,
+    ) -> Result<Vec<T>, String> {
         let order_key = format!("{name}__order");
         let mut present = false;
         let mut order = Vec::new();
@@ -1137,15 +1196,13 @@ impl WizardControl<Vec<RepoSidebarComponent>> for OrderedList {
         for (key, raw) in form {
             if key == &order_key {
                 present = true;
-                let component = RepoSidebarComponent::from_str(raw)
-                    .map_err(|error| format!("{name}: {error}"))?;
+                let component = T::parse(raw).map_err(|error| format!("{name}: {error}"))?;
                 if !order.contains(&component) {
                     order.push(component);
                 }
             } else if key == name {
                 present = true;
-                let component = RepoSidebarComponent::from_str(raw)
-                    .map_err(|error| format!("{name}: {error}"))?;
+                let component = T::parse(raw).map_err(|error| format!("{name}: {error}"))?;
                 if !enabled.contains(&component) {
                     enabled.push(component);
                 }
@@ -1161,9 +1218,9 @@ impl WizardControl<Vec<RepoSidebarComponent>> for OrderedList {
                 result.push(component);
             }
         }
-        for component in RepoSidebarComponent::ALL {
-            if enabled.contains(&component) && !result.contains(&component) {
-                result.push(component);
+        for component in T::all() {
+            if enabled.contains(component) && !result.contains(component) {
+                result.push(*component);
             }
         }
         Ok(result)
@@ -1483,6 +1540,11 @@ impl_wizard_projection! {
             "Choose which components appear in the repository sidebar and in what order.",
             REPO_SIDEBAR_OPTIONS,
         ),
+        repo_tabs => OrderedList::new(
+            "Repository navigation tabs",
+            "Choose which repository tabs appear and in what order. Omitting a tab hides it.",
+            REPO_TABS_OPTIONS,
+        ),
     }
 }
 
@@ -1638,7 +1700,7 @@ impl_wizard_projection! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_files::{CURRENT_SCHEMA_VERSION, default_repo_sidebar};
+    use crate::config_files::{CURRENT_SCHEMA_VERSION, default_repo_sidebar, default_repo_tabs};
 
     fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
         entries
@@ -1666,7 +1728,8 @@ mod tests {
             [
                 "hide_underscore_repos",
                 "hide_unauthorized_pages",
-                "repo_sidebar"
+                "repo_sidebar",
+                "repo_tabs"
             ]
         );
         assert_eq!(
@@ -1740,12 +1803,16 @@ mod tests {
         assert!(editable.contains(r#"data-ordered-list-name="display.repo_sidebar""#));
         assert!(editable.contains(r#"name="display.repo_sidebar__order" value="about""#));
         assert!(editable.contains(r#"name="display.repo_sidebar" value="about" checked"#));
+        assert!(editable.contains(r#"data-ordered-list-name="display.repo_tabs""#));
+        assert!(editable.contains(r#"name="display.repo_tabs__order" value="code""#));
+        assert!(editable.contains(r#"name="display.repo_tabs" value="code" checked"#));
         assert!(editable.contains("data-move-up"));
         assert!(editable.contains("data-move-down"));
         assert!(editable.contains(r#"type="button""#));
 
         let labels = [
             "About",
+            "Clone this repository",
             "Contributors",
             "Releases",
             "Languages",
@@ -1756,6 +1823,23 @@ mod tests {
             .map(|label| position(&editable, &format!("<span>{label}</span>")))
             .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let tab_labels = [
+            "Code", "Commits", "Branches", "Tags", "Actions", "Releases", "Settings",
+        ];
+        let tab_positions: Vec<usize> = tab_labels
+            .iter()
+            .map(|label| {
+                let name = label.to_ascii_lowercase();
+                position(
+                    &editable,
+                    &format!(
+                        r#"<input id="display.repo_tabs-{name}" type="checkbox" name="display.repo_tabs" value="{name}" checked><span>{label}</span>"#
+                    ),
+                )
+            })
+            .collect();
+        assert!(tab_positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
@@ -1849,6 +1933,7 @@ mod tests {
                 hide_underscore_repos: true,
                 hide_unauthorized_pages: true,
                 repo_sidebar: default_repo_sidebar(),
+                repo_tabs: default_repo_tabs(),
             },
             ..RootConfigFile::default()
         };

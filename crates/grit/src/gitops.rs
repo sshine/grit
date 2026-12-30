@@ -51,8 +51,22 @@ fn root_config_missing_settings_fields(files: &BTreeMap<String, String>) -> bool
         .is_none_or(|display| {
             !display.contains_key("hide_unauthorized_pages")
                 || !display.contains_key("repo_sidebar")
+                || !display.contains_key("repo_tabs")
         });
     missing_site || missing_display
+}
+
+fn root_config_missing_repo_tabs(files: &BTreeMap<String, String>) -> bool {
+    let Some(text) = files.get(ROOT_CONFIG_FILE) else {
+        return false;
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    !value
+        .get("display")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|display| display.contains_key("repo_tabs"))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +149,15 @@ impl GitOps {
     pub fn repo_sidebar(&self) -> Result<Vec<config_files::RepoSidebarComponent>, GitOpsError> {
         let default = config_files::default_repo_sidebar();
         let raw = self.store.setting_string("repo_sidebar", "")?;
+        if raw.trim().is_empty() {
+            return Ok(default);
+        }
+        Ok(serde_json::from_str(&raw).unwrap_or(default))
+    }
+
+    pub fn repo_tabs(&self) -> Result<Vec<config_files::RepoTab>, GitOpsError> {
+        let default = config_files::default_repo_tabs();
+        let raw = self.store.setting_string("repo_tabs", "")?;
         if raw.trim().is_empty() {
             return Ok(default);
         }
@@ -344,7 +367,30 @@ impl GitOps {
             return Ok(repo);
         }
         if root_config_missing_settings_fields(&files) {
-            let bundle = config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
+            let adding_repo_tabs = root_config_missing_repo_tabs(&files);
+            let mut bundle =
+                config_files::validate_root_files(&files).map_err(GitOpsError::Config)?;
+            if adding_repo_tabs
+                && !bundle.config.display.repo_sidebar.is_empty()
+                && !bundle
+                    .config
+                    .display
+                    .repo_sidebar
+                    .contains(&config_files::RepoSidebarComponent::Clone)
+            {
+                let position = bundle
+                    .config
+                    .display
+                    .repo_sidebar
+                    .iter()
+                    .position(|component| *component == config_files::RepoSidebarComponent::About)
+                    .map_or(0, |index| index + 1);
+                bundle
+                    .config
+                    .display
+                    .repo_sidebar
+                    .insert(position, config_files::RepoSidebarComponent::Clone);
+            }
             let mut updated = files;
             updated.insert(
                 ROOT_CONFIG_FILE.to_string(),
@@ -926,6 +972,9 @@ impl GitOps {
             .map_err(|error| GitOpsError::Config(format!("serialize repo_sidebar: {error}")))?;
         self.store
             .set_setting_string("repo_sidebar", &repo_sidebar)?;
+        let repo_tabs = serde_json::to_string(&bundle.config.display.repo_tabs)
+            .map_err(|error| GitOpsError::Config(format!("serialize repo_tabs: {error}")))?;
+        self.store.set_setting_string("repo_tabs", &repo_tabs)?;
         self.store
             .set_setting_string("site_title", &bundle.config.site.title)?;
         self.store
@@ -1732,6 +1781,13 @@ impl GitOps {
             .is_some();
         if !repo_sidebar_explicit {
             defaults.display.repo_sidebar = current.config.display.repo_sidebar.clone();
+        }
+        let repo_tabs_explicit = defaults_value
+            .get("display")
+            .and_then(|display| display.get("repo_tabs"))
+            .is_some();
+        if !repo_tabs_explicit {
+            defaults.display.repo_tabs = current.config.display.repo_tabs.clone();
         }
         let runner_explicit = defaults_value.get("runner").is_some();
         if !runner_explicit {

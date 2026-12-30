@@ -54,11 +54,17 @@ prefer the canonical term below and treat the other word as a bug.
   is stale. It describes the distribution of tracked code, not test
   **coverage**; "coverage" in Grit means test coverage results.
 - **repository sidebar component** — One of the configurable right-hand bar
-  cards on repository pages: `about`, `contributors`, `releases`, `languages`
-  or `command_line`. `_root/_config/config.toml` lists the visible components
-  and their order in `display.repo_sidebar`; omitting a component hides it, and
-  the list may be empty. The root settings wizard exposes this list as an
-  ordered-list control.
+  cards on repository pages: `about`, `clone`, `contributors`, `releases`,
+  `languages` or `command_line`. `_root/_config/config.toml` lists the visible
+  components and their order in `display.repo_sidebar`; omitting a component
+  hides it, and the list may be empty. The root settings wizard exposes this
+  list as an ordered-list control.
+- **repository tab** — One of the configurable repository header navigation
+  links: `code`, `commits`, `branches`, `tags`, `actions`, `releases` or
+  `settings`. `_root/_config/config.toml` lists the visible tabs and their
+  order in `display.repo_tabs`; omitting a tab hides it, the default order puts
+  commits, branches and tags immediately after code, and the root settings
+  wizard exposes the list as an ordered-list control.
 - **settings projection** — The typed view of a configuration model shared by
   the TOML schema and the server-rendered Settings wizard. Every model field is
   explicitly projected to a wizard control, `WizardPending` (temporarily

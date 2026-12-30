@@ -999,38 +999,6 @@ button.copy-button:hover {
   margin-bottom: 12px;
 }
 
-.repo-header-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.clone-inline {
-  display: inline-flex;
-  align-items: center;
-}
-
-.clone-inline input {
-  width: 280px;
-  height: var(--control-height);
-  padding: 0 var(--control-padding-x-sm);
-  border: 1px solid var(--border);
-  border-radius: var(--control-radius) 0 0 var(--control-radius);
-  background: var(--bg-muted);
-  color: var(--fg);
-  font-family: var(--font-mono);
-  font-size: var(--control-font-size-sm);
-}
-
-.repo-header-controls .clone-inline .copy-button {
-  height: var(--control-height);
-  padding: 0 var(--control-padding-x-sm);
-  margin-left: -1px;
-  border-radius: 0 var(--control-radius) var(--control-radius) 0;
-  font-size: var(--control-font-size);
-}
-
 .repo-title {
   display: inline-flex;
   align-items: center;
@@ -1068,14 +1036,6 @@ button.copy-button:hover {
   gap: 8px 16px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 0;
-}
-
-.repo-subnav-row {
-  margin-bottom: 16px;
-}
-
-.repo-subnav-row .repo-tabs {
-  flex: 0 1 auto;
 }
 
 .repo-tabs {
@@ -1139,28 +1099,11 @@ button.copy-button:hover {
   .repo-tabs-row .repo-tabs {
     flex-basis: 100%;
   }
-
-  .repo-tabs-row .repo-header-controls {
-    width: 100%;
-    margin-left: 0;
-  }
 }
 
 @media (max-width: 760px) {
-  .repo-header-controls {
+  .sidebar-clone .clone-field {
     width: 100%;
-    margin-left: 0;
-  }
-
-  .clone-inline {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .clone-inline input {
-    width: auto;
-    min-width: 0;
-    flex: 1 1 auto;
   }
 }
 
@@ -1255,6 +1198,34 @@ button.copy-button:hover {
   background: var(--bg-muted);
   color: var(--fg);
   font-family: var(--font-mono);
+  font-size: var(--control-font-size-sm);
+}
+
+.sidebar-clone .clone-field {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.sidebar-clone .clone-field input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--control-height);
+  padding: 0 var(--control-padding-x-sm);
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius) 0 0 var(--control-radius);
+  background: var(--bg-muted);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--control-font-size-sm);
+}
+
+.sidebar-clone .clone-field .copy-button {
+  flex: 0 0 auto;
+  height: var(--control-height);
+  padding: 0 var(--control-padding-x-sm);
+  margin-left: -1px;
+  border-radius: 0 var(--control-radius) var(--control-radius) 0;
   font-size: var(--control-font-size-sm);
 }
 
@@ -1436,6 +1407,14 @@ button.copy-button:hover {
   background: var(--bg);
 }
 
+.file-box.directory-box {
+  overflow: visible;
+}
+
+.directory-box .file-list-header {
+  border-radius: 5px 5px 0 0;
+}
+
 .file-list-header {
   display: flex;
   align-items: center;
@@ -1451,6 +1430,15 @@ button.copy-button:hover {
 .file-list-header .commit-author {
   color: var(--fg);
   font-weight: 600;
+}
+
+.file-list-header .ref-dropdown {
+  flex: 0 0 auto;
+  margin-right: 4px;
+}
+
+.file-list-header .ref-dropdown > summary {
+  background: var(--bg);
 }
 
 .file-list-header .commit-summary {

@@ -11,7 +11,8 @@ use common::{
     ref_command,
 };
 use grit::config_files::{
-    self, CONFIG_REPO, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG, RepoSidebarComponent, repo_file_path,
+    self, CONFIG_REPO, ORG_FILE, ROOT_CONFIG_FILE, ROOT_ORG, RepoSidebarComponent, RepoTab,
+    repo_file_path,
 };
 use grit::enroute::{CommitIdentity, ExpectedOld, FileChange, FileMode, GitBackend};
 use grit::model::{Action, VisibilityPreset};
@@ -38,7 +39,10 @@ fn sidebar_fragment(html: &str) -> &str {
     &html[start..end]
 }
 
-async fn set_root_sidebar_order(harness: &Harness, order: Vec<RepoSidebarComponent>) -> Result<()> {
+async fn update_root_config<F>(harness: &Harness, update: F) -> Result<()>
+where
+    F: FnOnce(&mut config_files::RootConfigFile),
+{
     let doc = get(
         &harness.router,
         "/api/v1/orgs/_root/repos/_config/config",
@@ -57,7 +61,7 @@ async fn set_root_sidebar_order(harness: &Harness, order: Vec<RepoSidebarCompone
             .ok_or_else(|| anyhow!("root config content missing"))?,
     )
     .map_err(|error| anyhow!(error))?;
-    root_config.display.repo_sidebar = order;
+    update(&mut root_config);
     let updated = config_files::render_root_config(&root_config).map_err(|error| anyhow!(error))?;
     let put = put_json(
         &harness.router,
@@ -71,6 +75,20 @@ async fn set_root_sidebar_order(harness: &Harness, order: Vec<RepoSidebarCompone
     .await?;
     assert_eq!(put.status, StatusCode::OK);
     Ok(())
+}
+
+async fn set_root_sidebar_order(harness: &Harness, order: Vec<RepoSidebarComponent>) -> Result<()> {
+    update_root_config(harness, move |config| {
+        config.display.repo_sidebar = order;
+    })
+    .await
+}
+
+async fn set_root_tab_order(harness: &Harness, order: Vec<RepoTab>) -> Result<()> {
+    update_root_config(harness, move |config| {
+        config.display.repo_tabs = order;
+    })
+    .await
 }
 
 async fn raw_request(
@@ -977,6 +995,7 @@ async fn repo_sidebar_order_comes_from_root_config_and_preserves_settings() -> R
     let sidebar = sidebar_fragment(&html);
     let default_headings = [
         "<h2>About</h2>",
+        "<h2>Clone this repository</h2>",
         "<h2>Contributors</h2>",
         "<a href=\"/r/acme/widget/releases\">Releases</a>",
         "<h2>Languages</h2>",
@@ -3176,14 +3195,19 @@ async fn root_settings_wizard_reorders_and_hides_sidebar_components() -> Result<
     assert_eq!(page.status, StatusCode::OK);
     let html = page.text();
     assert!(html.contains("Right-hand bar components"));
+    assert!(html.contains("Repository navigation tabs"));
     assert!(html.contains("name=\"display.repo_sidebar__order\""));
     assert!(html.contains("id=\"display.repo_sidebar-about\""));
+    assert!(html.contains("id=\"display.repo_sidebar-clone\""));
     assert!(html.contains("id=\"display.repo_sidebar-contributors\""));
     assert!(html.contains("id=\"display.repo_sidebar-releases\""));
     assert!(html.contains("id=\"display.repo_sidebar-languages\""));
     assert!(html.contains("id=\"display.repo_sidebar-command_line\""));
+    assert!(html.contains("name=\"display.repo_tabs__order\""));
+    assert!(html.contains("id=\"display.repo_tabs-code\""));
     let default_order = [
         "about",
+        "clone",
         "contributors",
         "releases",
         "languages",
@@ -3249,6 +3273,7 @@ async fn root_settings_wizard_reorders_and_hides_sidebar_components() -> Result<
         "command_line",
         "languages",
         "about",
+        "clone",
         "contributors",
         "releases",
     ];
@@ -3285,6 +3310,150 @@ async fn root_settings_wizard_reorders_and_hides_sidebar_components() -> Result<
     .await?;
     assert_eq!(hidden.status, StatusCode::FOUND);
     assert!(harness.state.gitops.repo_sidebar()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn repo_tab_order_comes_from_root_config_and_hides_omitted_tabs() -> Result<()> {
+    let (harness, org) = seeded_harness().await?;
+    harness.state.gitops.initialize(None).await?;
+    let repo = harness.store.create_repo(
+        &org,
+        "widget",
+        "repo-acme-widget",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    let mut files = BTreeMap::new();
+    files.insert("README.md".to_string(), b"# Widget\n".to_vec());
+    harness.backend.set_repo_commits(
+        &repo.storage_key,
+        vec![StoredCommit {
+            id: "a".repeat(40),
+            parent: None,
+            message: "Initial commit".to_string(),
+            author: CommitIdentity {
+                name: "Alice".to_string(),
+                email: "alice@example.test".to_string(),
+            },
+            files,
+            modes: BTreeMap::new(),
+        }],
+    );
+
+    assert_eq!(
+        harness.state.gitops.repo_tabs()?,
+        RepoTab::DEFAULT_ORDER.to_vec()
+    );
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    let nav_start = html
+        .find("<nav class=\"repo-tabs\" aria-label=\"Repository\">")
+        .expect("repo tabs nav");
+    let nav_end = html[nav_start..]
+        .find("</nav>")
+        .ok_or_else(|| anyhow!("repo tabs nav end"))?
+        + nav_start;
+    let nav = &html[nav_start..nav_end];
+    let default_tabs = [
+        "> Code</a>",
+        "> Commits</a>",
+        "Branches <span",
+        "Tags <span",
+        "> Actions <span",
+        "> Releases <span",
+        "> Settings</a>",
+    ];
+    let positions = default_tabs
+        .iter()
+        .map(|tab| nav.find(tab).unwrap_or_else(|| panic!("missing {tab}")))
+        .collect::<Vec<_>>();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{nav}");
+
+    let custom = vec![RepoTab::Tags, RepoTab::Code, RepoTab::Actions];
+    set_root_tab_order(&harness, custom.clone()).await?;
+    assert_eq!(harness.state.gitops.repo_tabs()?, custom);
+    let page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    let nav_start = html
+        .find("<nav class=\"repo-tabs\" aria-label=\"Repository\">")
+        .expect("repo tabs nav");
+    let nav_end = html[nav_start..]
+        .find("</nav>")
+        .ok_or_else(|| anyhow!("repo tabs nav end"))?
+        + nav_start;
+    let nav = &html[nav_start..nav_end];
+    let tags = nav.find("Tags <span").expect("tags tab");
+    let code = nav.find("> Code</a>").expect("code tab");
+    let actions = nav.find("> Actions <span").expect("actions tab");
+    assert!(tags < code && code < actions, "{nav}");
+    assert!(!nav.contains("Commits"));
+    assert!(!nav.contains("Branches"));
+    assert!(!nav.contains("Releases"));
+    assert!(!nav.contains("Settings"));
+
+    // The root settings wizard renders and applies the tab ordering list.
+    let settings = get(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+    )
+    .await?;
+    assert_eq!(settings.status, StatusCode::OK);
+    let settings_html = settings.text();
+    let tab_order = [
+        "tags", "code", "actions", "commits", "branches", "releases", "settings",
+    ];
+    // Restrict to the repo tabs ordered list; sidebar rows use the same attribute.
+    let tabs_list = settings_html
+        .find("data-ordered-list-name=\"display.repo_tabs\"")
+        .expect("repo tabs ordered list");
+    let tabs_list_html = &settings_html[tabs_list..];
+    let tabs_list_end = tabs_list_html
+        .find("</ol>")
+        .expect("repo tabs ordered list end");
+    let tabs_list_html = &tabs_list_html[..tabs_list_end];
+    let positions = tab_order
+        .iter()
+        .map(|tab| {
+            tabs_list_html
+                .find(&format!("data-component=\"{tab}\""))
+                .unwrap_or_else(|| panic!("missing tab row {tab}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let root_repo = harness
+        .store
+        .find_repo(ROOT_ORG, CONFIG_REPO)?
+        .ok_or_else(|| anyhow!("root config missing"))?;
+    let (head, _) = harness.state.gitops.load_files(&root_repo).await?;
+    let head = head.ok_or_else(|| anyhow!("root head missing"))?;
+    let saved = post_form(
+        &harness.router,
+        "/r/_root/_config/settings",
+        Some("alice-owner"),
+        &form_body(&[
+            ("base_commit", &head),
+            ("display.repo_tabs__order", "settings"),
+            ("display.repo_tabs__order", "actions"),
+            ("display.repo_tabs__order", "code"),
+            ("display.repo_tabs__order", "commits"),
+            ("display.repo_tabs__order", "branches"),
+            ("display.repo_tabs__order", "tags"),
+            ("display.repo_tabs__order", "releases"),
+            ("display.repo_tabs", "settings"),
+            ("display.repo_tabs", "code"),
+        ]),
+    )
+    .await?;
+    assert_eq!(saved.status, StatusCode::FOUND);
+    assert_eq!(
+        harness.state.gitops.repo_tabs()?,
+        vec![RepoTab::Settings, RepoTab::Code]
+    );
     Ok(())
 }
 

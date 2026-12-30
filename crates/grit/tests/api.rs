@@ -1253,8 +1253,9 @@ async fn html_repo_page_lists_subdirectories_and_navigates_to_blobs() -> Result<
     let directory_html = directory.text();
     assert!(directory_html.contains("class=\"breadcrumb\""));
     assert!(directory_html.contains("class=\"file-row\""));
-    assert!(directory_html.contains("class=\"repo-header-controls\""));
-    assert!(directory_html.contains("class=\"clone-inline\""));
+    assert!(directory_html.contains("id=\"clone-repository\""));
+    assert!(directory_html.contains("<h2>Clone this repository</h2>"));
+    assert!(directory_html.contains("data-select-all"));
     assert!(!directory_html.contains("Go to file"));
     assert!(
         directory_html
@@ -1315,9 +1316,33 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert!(repo_html.contains("href=\"/r/acme/widget/tags\""));
     assert!(repo_html.contains("Branches <span class=\"counter\">2</span>"));
     assert!(repo_html.contains("Tags <span class=\"counter\">1</span>"));
-    assert!(repo_html.contains("class=\"clone-inline\""));
+    assert!(repo_html.contains("id=\"clone-repository\""));
+    assert!(repo_html.contains("<h2>Clone this repository</h2>"));
+    assert!(repo_html.contains("data-select-all"));
     assert!(repo_html.contains("aria-label=\"Clone URL\""));
     assert!(repo_html.contains("<div class=\"dropdown-menu\"><h3>Switch ref</h3>"));
+    let default_tabs = [
+        "> Code</a>",
+        "> Commits</a>",
+        "Branches <span class=\"counter\">2</span>",
+        "Tags <span class=\"counter\">1</span>",
+        "> Actions <span class=\"counter\">0</span>",
+        "> Releases <span class=\"counter\">0</span>",
+        "> Settings</a>",
+    ];
+    let tab_positions = default_tabs
+        .iter()
+        .map(|tab| {
+            repo_html
+                .find(tab)
+                .unwrap_or_else(|| panic!("missing tab {tab}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        tab_positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "default repo tab order incorrect"
+    );
+    assert!(!repo_html.contains("aria-label=\"Repository refs\""));
     assert!(!repo_html.contains("Go to file"));
     assert!(!repo_html.contains("Branches and tags"));
     assert!(!repo_html.contains("1 1 Branches"));
