@@ -1007,7 +1007,8 @@ pub async fn repo_page(
             &visible_refs,
             "code",
             "",
-        ),
+        )
+        .await,
         main,
         sidebar
     );
@@ -1253,7 +1254,8 @@ pub async fn commits_page(
             &visible_refs,
             "commits",
             "",
-        ),
+        )
+        .await,
         main,
         sidebar
     );
@@ -1433,7 +1435,8 @@ async fn refs_overview_page(
             &visible_refs,
             kind,
             "",
-        ),
+        )
+        .await,
         main,
         sidebar
     );
@@ -1580,7 +1583,8 @@ async fn releases_page_response(
             &visible_refs,
             "releases",
             "",
-        ),
+        )
+        .await,
         main,
         sidebar
     );
@@ -2080,7 +2084,8 @@ pub async fn commit_page(
             &visible_refs,
             "commits",
             "",
-        ),
+        )
+        .await,
         main,
         sidebar
     );
@@ -2249,7 +2254,8 @@ pub async fn repo_settings_code_page(
         &visible_refs,
         "settings",
         "",
-    );
+    )
+    .await;
     let sidebar = repo_settings_sidebar_html(&org, &display_repo, "code", &[]);
     let main = format!(
         "<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\" data-initial-file=\"{}\"></div>\
@@ -3321,7 +3327,8 @@ async fn render_config_settings_page(
         &visible_refs,
         "settings",
         "",
-    );
+    )
+    .await;
     let is_root = org.name == config_files::ROOT_ORG;
     let heading = if is_root {
         "Instance settings"
@@ -3861,7 +3868,8 @@ async fn render_repo_settings_page(
         &visible_refs,
         "settings",
         "",
-    );
+    )
+    .await;
     let subsections: &[(&str, &str)] = if values.config_from.is_some() {
         &[]
     } else {
@@ -4849,7 +4857,8 @@ async fn render_rules_page(
         &visible_refs,
         "rules",
         "",
-    );
+    )
+    .await;
     let inherited_from = doc.config_from.as_deref();
     let can_manage = doc.can_manage && inherited_from.is_none();
     let action = format!(
@@ -6038,8 +6047,50 @@ fn ref_dropdown_html(
     )
 }
 
+/// Count commits reachable from the target revision, caching by the resolved
+/// head commit so repeated page renders do not re-walk the history.
+async fn commit_count_for(state: &AppState, repo: &RepoRecord, target: &RevisionTarget) -> u64 {
+    let head = match state
+        .backend
+        .list_commits(&repo.storage_key, target.spec(), 1, None, None)
+        .await
+    {
+        Ok(view) => view.commits.into_iter().next(),
+        Err(_) => return 0,
+    };
+    let Some(head) = head else {
+        return 0;
+    };
+    if let Some(count) = state.commit_counts.get(&repo.storage_key, &head.id) {
+        return count;
+    }
+    let mut total = 0u64;
+    let mut token: Option<String> = None;
+    loop {
+        let page = match state
+            .backend
+            .list_commits(&repo.storage_key, target.spec(), 0, None, token.as_deref())
+            .await
+        {
+            Ok(page) => page,
+            Err(_) => break,
+        };
+        total = total.saturating_add(page.commits.len() as u64);
+        if page.next_page_token.is_empty()
+            || token.as_deref() == Some(page.next_page_token.as_str())
+        {
+            break;
+        }
+        token = Some(page.next_page_token);
+    }
+    state
+        .commit_counts
+        .insert(&repo.storage_key, &head.id, total);
+    total
+}
+
 #[allow(clippy::too_many_arguments)]
-fn repo_header_html(
+async fn repo_header_html(
     state: &AppState,
     identity: &Identity,
     org: &OrgRecord,
@@ -6055,6 +6106,7 @@ fn repo_header_html(
     let tags_url = tags_page_url(org, repo);
     let releases_url = releases_page_url(org, repo);
     let release_count = visible_release_count(state, identity, org, repo);
+    let commit_count = commit_count_for(state, repo, target).await;
     let branch_count = visible_refs
         .iter()
         .filter(|reference| reference.name.starts_with("refs/heads/"))
@@ -6113,9 +6165,10 @@ fn repo_header_html(
                 icon("code")
             ),
             RepoTab::Commits => format!(
-                "<a class=\"repo-tab{commits_active}\" href=\"{}\">{} Commits</a>",
+                "<a class=\"repo-tab{commits_active}\" href=\"{}\">{} Commits <span class=\"counter\">{}</span></a>",
                 escape(&commits_url),
-                icon("commit")
+                icon("commit"),
+                commit_count
             ),
             RepoTab::Branches => format!(
                 "<a class=\"repo-tab{branches_active}\" href=\"{}\">{} {} <span class=\"counter\">{}</span></a>",
@@ -6698,7 +6751,8 @@ async fn render_path(
                     &visible_refs,
                     "code",
                     path
-                ),
+                )
+                .await,
                 main,
                 sidebar
             );
@@ -6877,7 +6931,8 @@ async fn render_blob(
                     &visible_refs,
                     "code",
                     path
-                ),
+                )
+                .await,
                 breadcrumb_html(org, repo, target, path, false),
                 icon("file"),
                 escape(filename),
@@ -7434,7 +7489,8 @@ pub async fn actions_page(
             &visible_refs,
             "actions",
             "",
-        ),
+        )
+        .await,
         main
     );
     html_response(
@@ -7622,7 +7678,8 @@ pub async fn workflow_run_page(
         &visible_refs,
         "actions",
         "",
-    );
+    )
+    .await;
     let body = format!(
         "{header}<div class=\"ci-run-page\">{page_head}{refresh_html}<div class=\"ci-run-layout\">{sidebar}{main}</div></div>{CI_LOG_FILTER_SCRIPT}{action_script}"
     );

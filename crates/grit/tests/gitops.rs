@@ -3366,7 +3366,7 @@ async fn repo_tab_order_comes_from_root_config_and_hides_omitted_tabs() -> Resul
     let nav = &html[nav_start..nav_end];
     let default_tabs = [
         "> Code</a>",
-        "> Commits</a>",
+        "Commits <span",
         "Branches <span",
         "Tags <span",
         "> Actions <span",

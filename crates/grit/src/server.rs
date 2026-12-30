@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aide::OperationOutput;
@@ -67,6 +67,28 @@ pub struct OidcPublicConfig {
     pub audience: String,
 }
 
+#[derive(Clone, Default)]
+pub struct CommitCounts {
+    entries: Arc<Mutex<HashMap<(String, String), u64>>>,
+}
+
+impl CommitCounts {
+    pub fn get(&self, storage_key: &str, head_id: &str) -> Option<u64> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&(storage_key.to_string(), head_id.to_string()))
+            .copied()
+    }
+
+    pub fn insert(&self, storage_key: &str, head_id: &str, count: u64) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert((storage_key.to_string(), head_id.to_string()), count);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
@@ -85,6 +107,7 @@ pub struct AppState {
     pub assets: AssetStore,
     pub cache: CacheStore,
     pub language_scans: crate::languages::LanguageScans,
+    pub commit_counts: CommitCounts,
     /// Optional Whittle-backed issuer used when a local runner claims work.
     pub job_tokens: Option<Arc<dyn JobTokenIssuer>>,
 }
@@ -141,6 +164,7 @@ impl AppState {
             assets,
             cache,
             language_scans: crate::languages::LanguageScans::default(),
+            commit_counts: CommitCounts::default(),
             job_tokens: None,
         })
     }

@@ -1366,6 +1366,7 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert!(!repo_html.contains("class=\"commit-count\""));
     assert!(repo_html.contains("href=\"/r/acme/widget/branches\""));
     assert!(repo_html.contains("href=\"/r/acme/widget/tags\""));
+    assert!(repo_html.contains("Commits <span class=\"counter\">45</span>"));
     assert!(repo_html.contains("Branches <span class=\"counter\">2</span>"));
     assert!(repo_html.contains("Tags <span class=\"counter\">1</span>"));
     assert!(repo_html.contains("id=\"clone-repository\""));
@@ -1375,7 +1376,7 @@ async fn html_commits_page_is_separate_and_pageable_and_uses_grit_logo() -> Resu
     assert!(repo_html.contains("<div class=\"dropdown-menu\"><h3>Switch ref</h3>"));
     let default_tabs = [
         "> Code</a>",
-        "> Commits</a>",
+        "Commits <span class=\"counter\">45</span>",
         "Branches <span class=\"counter\">2</span>",
         "Tags <span class=\"counter\">1</span>",
         "> Actions <span class=\"counter\">0</span>",
