@@ -1436,6 +1436,7 @@ button.copy-button:hover {
 .file-list-header .ref-dropdown {
   flex: 0 0 auto;
   margin-right: 4px;
+  margin-left: -8px;
 }
 
 .file-list-header .ref-dropdown > summary {
@@ -1449,6 +1450,18 @@ button.copy-button:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.file-list-header .commit-summary a,
+.file-list-header .commit-sha a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.file-list-header .commit-summary a:hover,
+.file-list-header .commit-sha a:hover {
+  color: var(--accent);
+  text-decoration: underline;
 }
 
 .file-list-header .commit-ci {
