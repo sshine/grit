@@ -83,18 +83,6 @@ echo "==> building grit CLI for aarch64-linux (cross)"
 arm_out="$(nix_build .#packages.x86_64-linux.grit-aarch64-linux)"
 stage_cli "$arm_out" aarch64-linux
 
-echo "==> packaging Grit Helm chart"
-helm package charts/grit --destination "$dist" >/dev/null
-chart_src="$dist/grit-${version}.tgz"
-[ -f "$chart_src" ] || die "helm package did not create grit-${version}.tgz"
-mv "$chart_src" "$dist/grit-${version}-chart.tgz"
-
-echo "==> packaging Whittle Helm chart"
-helm package charts/whittle --destination "$dist" >/dev/null
-whittle_chart_src="$dist/whittle-${version}.tgz"
-[ -f "$whittle_chart_src" ] || die "helm package did not create whittle-${version}.tgz"
-mv "$whittle_chart_src" "$dist/whittle-${version}-chart.tgz"
-
 echo "==> building container image archive for x86_64-linux"
 x86_image_out="$(nix_build .#packages.x86_64-linux.grit-image)"
 [ -f "$x86_image_out" ] || die "image build did not produce a tar.gz file at $x86_image_out"
@@ -108,8 +96,6 @@ cp "$arm_image_out" "$dist/grit-${version}-aarch64-linux-image.tar.gz"
 artifacts=(
   "$dist/grit-${version}-x86_64-linux.tar.gz"
   "$dist/grit-${version}-aarch64-linux.tar.gz"
-  "$dist/grit-${version}-chart.tgz"
-  "$dist/whittle-${version}-chart.tgz"
   "$dist/grit-${version}-x86_64-linux-image.tar.gz"
   "$dist/grit-${version}-aarch64-linux-image.tar.gz"
 )
