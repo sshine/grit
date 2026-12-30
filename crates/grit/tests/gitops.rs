@@ -2992,6 +2992,14 @@ async fn root_settings_wizard_commits_applies_and_gates_mutations() -> Result<()
     let html = page.text();
     assert!(html.contains("class=\"repo-tab active\" href=\"/r/_root/_config/settings\""));
     assert!(html.contains("Instance settings"));
+    assert!(html.contains("class=\"settings-nav-sub\" href=\"#gitops\">GitOps</a>"));
+    assert!(html.contains("class=\"settings-nav-sub\" href=\"#display\">Display</a>"));
+    assert!(html.contains("class=\"settings-nav-sub\" href=\"#site\">Site</a>"));
+    assert!(html.contains("class=\"settings-nav-sub\" href=\"#grit-actions\">Grit Actions</a>"));
+    assert!(html.contains("id=\"gitops\""));
+    assert!(html.contains("id=\"display\""));
+    assert!(html.contains("id=\"site\""));
+    assert!(html.contains("id=\"grit-actions\""));
     assert!(html.contains("name=\"site.title\""));
     assert!(html.contains("name=\"site.subtitle\""));
     assert!(html.contains("name=\"site.description\""));
@@ -3586,6 +3594,16 @@ async fn actions_policy_settings_wizard_round_trips_all_scopes_and_projects() ->
     assert!(org_html.contains(r#"name="repo.actions.allow""#));
     assert!(org_html.contains(r#"name="repo.actions.fast_forward""#));
     assert!(org_html.contains(r#"name="repo.actions.fast_forward_override__action""#));
+    assert!(org_html.contains("class=\"settings-nav-sub\" href=\"#general\">General</a>"));
+    assert!(org_html.contains(
+        "class=\"settings-nav-sub\" href=\"#repository-defaults\">Repository defaults</a>"
+    ));
+    assert!(org_html.contains(
+        "class=\"settings-nav-sub\" href=\"#organisation-rbac-bindings\">Organisation RBAC bindings</a>"
+    ));
+    assert!(org_html.contains("id=\"general\""));
+    assert!(org_html.contains("id=\"repository-defaults\""));
+    assert!(org_html.contains("id=\"organisation-rbac-bindings\""));
 
     let org_readonly = get(
         &harness.router,
@@ -3729,6 +3747,12 @@ async fn repo_settings_wizard_rules_and_code_focus() -> Result<()> {
     assert!(html.contains("class=\"repo-tab active\" href=\"/r/acme/widget/settings\""));
     assert!(html.contains("href=\"/r/acme/widget/settings/rules\""));
     assert!(html.contains("href=\"/r/acme/widget/settings/code?file=repos/widget.toml\""));
+    assert!(html.contains("class=\"settings-nav-sub\" href=\"#repository\">Repository</a>"));
+    assert!(html.contains(
+        "class=\"settings-nav-sub\" href=\"#repository-bindings\">Repository bindings</a>"
+    ));
+    assert!(html.contains("id=\"repository\""));
+    assert!(html.contains("id=\"repository-bindings\""));
     assert!(html.contains("name=\"repo.description\""));
     assert!(html.contains("name=\"repo.visibility\""));
     assert!(html.contains("name=\"repo.default_branch\""));

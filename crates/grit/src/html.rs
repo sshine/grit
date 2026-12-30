@@ -2250,7 +2250,7 @@ pub async fn repo_settings_code_page(
         "settings",
         "",
     );
-    let sidebar = repo_settings_sidebar_html(&org, &display_repo, "code");
+    let sidebar = repo_settings_sidebar_html(&org, &display_repo, "code", &[]);
     let main = format!(
         "<div id=\"grit-config-app\" data-org=\"{}\" data-repo=\"{}\" data-initial-file=\"{}\"></div>\
          <script type=\"module\" src=\"/ui/app.js\"></script>",
@@ -3232,7 +3232,12 @@ fn repo_settings_code_url(org: &OrgRecord, repo: &RepoRecord) -> String {
     format!("{}?file={}", base, escape_url(&file))
 }
 
-fn repo_settings_sidebar_html(org: &OrgRecord, repo: &RepoRecord, active: &str) -> String {
+fn repo_settings_sidebar_html(
+    org: &OrgRecord,
+    repo: &RepoRecord,
+    active: &str,
+    subsections: &[(&str, &str)],
+) -> String {
     let base = format!("/r/{}/{}", escape_url(&org.name), escape_url(&repo.name));
     let settings_class = if active == "settings" { "active" } else { "" };
     let rules_class = if active == "rules" { "active" } else { "" };
@@ -3246,10 +3251,24 @@ fn repo_settings_sidebar_html(org: &OrgRecord, repo: &RepoRecord, active: &str) 
     } else {
         "General"
     };
+    let subsection_html = if subsections.is_empty() {
+        String::new()
+    } else {
+        let mut links = String::new();
+        for (anchor, label) in subsections {
+            links.push_str(&format!(
+                "<a class=\"settings-nav-sub\" href=\"#{}\">{}</a>",
+                escape(anchor),
+                escape(label)
+            ));
+        }
+        format!("<div class=\"settings-nav-group\">{links}</div>")
+    };
     format!(
         "<aside class=\"settings-sidebar\">\
          <nav class=\"settings-nav\" aria-label=\"Repository settings\">\
          <a class=\"{settings_class}\" href=\"{base}/settings\">{} {general_label}</a>\
+         {subsection_html}\
          <a class=\"{rules_class}\" href=\"{base}/settings/rules\">{} Rules <span class=\"counter\">{}</span></a>\
          <a class=\"{code_class}\" href=\"{code_url}\">{} Edit as code</a>\
          </nav></aside>",
@@ -3349,7 +3368,25 @@ async fn render_config_settings_page(
             base_commit,
         } => render_root_settings_form(org, config, base_commit, can_edit),
     };
-    let sidebar = repo_settings_sidebar_html(org, repo, "settings");
+    let sidebar = repo_settings_sidebar_html(
+        org,
+        repo,
+        "settings",
+        if is_root {
+            &[
+                ("gitops", "GitOps"),
+                ("display", "Display"),
+                ("site", "Site"),
+                ("grit-actions", "Grit Actions"),
+            ]
+        } else {
+            &[
+                ("general", "General"),
+                ("repository-defaults", "Repository defaults"),
+                ("organisation-rbac-bindings", "Organisation RBAC bindings"),
+            ]
+        },
+    );
     let main = format!(
         "<div class=\"config-settings\">{}<h1>{}</h1>{}{}</div>",
         banner,
@@ -3593,7 +3630,7 @@ fn render_org_settings_form(
 <input type="hidden" name="bindings_present" value="1">
 {org_fields}
 {defaults_fields}
-<section class="creation-card settings-card" data-binding-section>
+<section class="creation-card settings-card" id="organisation-rbac-bindings" data-binding-section>
 <h2>Organisation RBAC bindings</h2>
 <p class="field-hint">Bindings apply to the whole organisation. Subjects group their actions; ref patterns only narrow ref-scoped actions, and leaving a ref pattern empty allows all refs.</p>
 <div class="binding-groups" data-binding-groups>{binding_groups}</div>
@@ -3760,7 +3797,7 @@ fn render_repo_settings_form(
         r#"<form class="settings-form" method="post" action="{action}">
 <input type="hidden" name="base_commit" value="{base_commit}">
 {fields}
-<section class="creation-card settings-card">
+<section class="creation-card settings-card" id="repository-bindings">
 <h2>Repository bindings</h2>
 <div class="wizard-pending"><strong>Not yet editable in this form — edit as code:</strong> repository bindings. <a href="{code_url}">Edit <code>{repo_file_path}</code></a></div>
 </section>
@@ -3811,7 +3848,15 @@ async fn render_repo_settings_page(
         "settings",
         "",
     );
-    let sidebar = repo_settings_sidebar_html(org, repo, "settings");
+    let subsections: &[(&str, &str)] = if values.config_from.is_some() {
+        &[]
+    } else {
+        &[
+            ("repository", "Repository"),
+            ("repository-bindings", "Repository bindings"),
+        ]
+    };
+    let sidebar = repo_settings_sidebar_html(org, repo, "settings", subsections);
     let error_html = error
         .as_ref()
         .map(|(_, message)| {
@@ -4889,7 +4934,7 @@ async fn render_rules_page(
     } else {
         String::new()
     };
-    let sidebar = repo_settings_sidebar_html(org, repo, "rules");
+    let sidebar = repo_settings_sidebar_html(org, repo, "rules", &[]);
     let main = format!(
         "<div class=\"config-settings rules-page\">\
          {}<h1>Rules</h1>\

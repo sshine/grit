@@ -972,7 +972,8 @@ where
             fields
         } else {
             format!(
-                r#"<section class="creation-card settings-card" data-optional-section="{}"><h2>{}</h2>{}</section>"#,
+                r#"<section class="creation-card settings-card" id="{}" data-optional-section="{}"><h2>{}</h2>{}</section>"#,
+                section_anchor_id(&self.heading),
                 escape_html(name),
                 escape_html(&self.heading),
                 fields,
@@ -1372,6 +1373,25 @@ impl<T: Clone> WizardControl<T> for CodeOnly {
     }
 }
 
+/// Turn a section heading into a stable URL fragment for settings anchor links.
+fn section_anchor_id(heading: &str) -> String {
+    let mut id = String::with_capacity(heading.len());
+    let mut previous_dash = false;
+    for character in heading.chars() {
+        if character.is_ascii_alphanumeric() {
+            id.push(character.to_ascii_lowercase());
+            previous_dash = false;
+        } else if !id.is_empty()
+            && !previous_dash
+            && (character.is_whitespace() || character == '-')
+        {
+            id.push('-');
+            previous_dash = true;
+        }
+    }
+    id.trim_end_matches('-').to_string()
+}
+
 /// A nested settings section. Renders its heading and child fields, using the
 /// nested field's name as the prefix for child field names.
 pub struct Nested<M> {
@@ -1401,7 +1421,8 @@ where
             fields
         } else {
             format!(
-                r#"<section class="creation-card settings-card"><h2>{}</h2>{}</section>"#,
+                r#"<section class="creation-card settings-card" id="{}"><h2>{}</h2>{}</section>"#,
+                section_anchor_id(&self.heading),
                 escape_html(&self.heading),
                 fields
             )

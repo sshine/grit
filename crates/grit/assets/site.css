@@ -2432,6 +2432,7 @@ button.readme-tab {
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
+  scroll-margin-top: 72px;
 }
 
 .creation-card h2,
