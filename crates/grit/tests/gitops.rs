@@ -913,12 +913,12 @@ async fn root_config_site_branding_drives_landing_page() -> Result<()> {
     let landing = get(&harness.router, "/", None).await?;
     assert_eq!(landing.status, StatusCode::OK);
     let html = landing.text();
-    assert!(html.contains("<title>Repositories · Gritty Forge</title>"));
+    assert!(html.contains("<title>Organizations · Gritty Forge</title>"));
     assert!(html.contains("<a class=\"gh-brand\" href=\"/\">Gritty Forge</a>"));
     assert!(html.contains("<h1 class=\"profile-name\">Gritty Forge</h1>"));
     assert!(html.contains("<div class=\"profile-handle\">Git home</div>"));
     assert!(html.contains("<p class=\"profile-bio\">A custom configured forge description.</p>"));
-    assert!(html.contains("Find a repository"));
+    assert!(html.contains("Find an organization"));
     assert!(!html.contains("Search repositories"));
     assert!(!html.contains("class=\"gh-search\""));
     assert!(!html.contains("A minimal OIDC-first Git forge built on Enroute"));

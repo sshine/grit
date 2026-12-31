@@ -994,11 +994,13 @@ async fn html_repo_page_escapes_blob_content_and_respects_visibility() -> Result
     let homepage = get(&harness.router, "/", None).await?;
     assert_eq!(homepage.status, StatusCode::OK);
     let homepage_html = homepage.text();
-    assert!(homepage_html.contains("/r/acme/widget"));
+    assert!(homepage_html.contains("/orgs/acme"));
+    assert!(homepage_html.contains("data-org-card"));
+    assert!(!homepage_html.contains("/r/acme/widget"));
     assert!(!homepage_html.contains("/r/acme/secret"));
     assert!(homepage_html.contains("class=\"profile-layout\""));
-    assert!(homepage_html.contains("data-repo-row"));
-    assert!(homepage_html.contains("Repositories"));
+    assert!(homepage_html.contains("org-card-stats"));
+    assert!(homepage_html.contains("Organizations"));
     assert!(!homepage_html.contains("Search repositories"));
     assert!(!homepage_html.contains("class=\"gh-search\""));
     assert!(!homepage_html.contains("class=\"repo-row-actions\""));
@@ -1638,6 +1640,69 @@ async fn html_commit_page_shows_message_and_diff() -> Result<()> {
     assert!(html.contains("hello from grit"));
     assert!(html.contains("1 changed file"));
     assert!(html.contains("<span class=\"diff-num\">1</span>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_landing_lists_organization_cards_with_stats() -> Result<()> {
+    let harness = Harness::new()?;
+    let acme = harness.store.ensure_org("acme")?;
+    let beta = harness.store.ensure_org("beta")?;
+    harness.store.set_org_description(acme.id, "Alpha forge")?;
+    harness.store.set_org_description(beta.id, "Beta tools")?;
+    let widget = harness.store.create_repo(
+        &acme,
+        "widget",
+        "repo-acme-widget",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    let _public = harness.store.create_repo(
+        &acme,
+        "gadget",
+        "repo-acme-gadget",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    let _private = harness.store.create_repo(
+        &acme,
+        "secret",
+        "repo-acme-secret",
+        "refs/heads/main",
+        &VisibilityPreset::Private,
+    )?;
+    let _tool = harness.store.create_repo(
+        &beta,
+        "tool",
+        "repo-beta-tool",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    harness
+        .store
+        .set_repo_description(widget.id, "Acme widget")?;
+
+    let page = get(&harness.router, "/", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(html.contains("class=\"org-grid\""));
+    assert!(html.contains("data-org-card data-name=\"acme\""));
+    assert!(html.contains("data-org-card data-name=\"beta\""));
+    assert!(html.contains("<a href=\"/orgs/acme\">acme</a>"));
+    assert!(html.contains("<a href=\"/orgs/beta\">beta</a>"));
+    assert!(html.contains("Alpha forge"));
+    assert!(html.contains("Repositories</dt><dd>2</dd>"));
+    assert!(html.contains("Public</dt><dd>2</dd>"));
+    assert!(html.contains("Repositories</dt><dd>1</dd>"));
+    assert!(!html.contains("secret"));
+    assert!(!html.contains("/r/acme/widget"));
+
+    let filtered = get(&harness.router, "/?q=beta", None).await?;
+    assert_eq!(filtered.status, StatusCode::OK);
+    let filtered_html = filtered.text();
+    assert!(!filtered_html.contains("data-org-card data-name=\"acme\""));
+    assert!(filtered_html.contains("data-org-card data-name=\"beta\""));
+
     Ok(())
 }
 

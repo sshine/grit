@@ -254,7 +254,7 @@ pub async fn landing(
         .map(str::trim)
         .unwrap_or_default()
         .to_lowercase();
-    let mut repositories = Vec::new();
+    let mut organizations: Vec<(OrgRecord, Vec<RepoRecord>)> = Vec::new();
     for org in &orgs {
         if org.name == crate::config_files::ROOT_ORG && !show_hidden {
             continue;
@@ -273,6 +273,7 @@ pub async fn landing(
                 );
             }
         };
+        let mut visible = Vec::new();
         for repo in repos {
             if repo.hidden && hide_underscores && !show_hidden {
                 continue;
@@ -289,25 +290,20 @@ pub async fn landing(
             {
                 continue;
             }
-            let description = if !repo.description.trim().is_empty() {
-                repo.description.trim().to_string()
-            } else {
-                org.description.trim().to_string()
-            };
-            if !search.is_empty() {
-                let haystack = format!(
-                    "{}/{} {} {}",
-                    org.name, repo.name, description, repo.default_branch
-                )
-                .to_lowercase();
-                if !haystack.contains(&search) {
-                    continue;
-                }
-            }
-            repositories.push((org.clone(), repo, description));
+            visible.push(repo);
         }
+        if visible.is_empty() {
+            continue;
+        }
+        if !search.is_empty() {
+            let haystack = format!("{} {}", org.name, org.description).to_lowercase();
+            if !haystack.contains(&search) {
+                continue;
+            }
+        }
+        organizations.push((org.clone(), visible));
     }
-    let total = repositories.len();
+    let total = organizations.len();
     let site = site_settings(&state);
     let profile_name = if identity.anonymous {
         site.title.clone()
@@ -329,51 +325,52 @@ pub async fn landing(
     } else {
         "<a class=\"btn btn-sm\" href=\"/?show_hidden=true\">Show hidden repositories</a>"
     };
-    let mut rows = String::new();
-    for (org, repo, description) in &repositories {
+    let mut cards = String::new();
+    for (org, repos) in &organizations {
+        let description = org.description.trim();
         let description_html = if description.is_empty() {
             "No description provided.".to_string()
         } else {
             escape(description)
         };
-        let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
-        if repo.hidden {
-            badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
-        }
-        if repo.archived {
-            badges.push_str("<span class=\"badge\">Archived</span>");
-        }
-        rows.push_str(&format!(
-            "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
-             <div class=\"repo-row-main\">\
-             <h2 class=\"repo-row-title\"><a href=\"/orgs/{}\">{}</a><span class=\"repo-title-sep\">/</span><a href=\"/r/{}/{}\">{}</a>{}</h2>\
-             <p class=\"repo-row-desc\">{}</p>\
-             <div class=\"repo-row-meta\">\
-             <span class=\"repo-meta-item\"><span class=\"dot\"></span>{}</span>\
-             <span class=\"repo-meta-item\">{}<code>{}</code></span>\
+        let public_count = repos
+            .iter()
+            .filter(|repo| repo.visibility == "public")
+            .count();
+        let release_count = repos
+            .iter()
+            .map(|repo| visible_release_count(&state, &identity, org, repo))
+            .sum::<usize>();
+        cards.push_str(&format!(
+            "<article class=\"org-card\" data-org-card data-name=\"{}\" data-desc=\"{}\">\
+             <div class=\"org-card-head\">\
+             <span class=\"gh-avatar gh-avatar-md\" aria-hidden=\"true\">{}</span>\
+             <div class=\"org-card-heading\">\
+             <h2 class=\"org-card-name\"><a href=\"/orgs/{}\">{}</a></h2>\
+             <p class=\"org-card-desc\">{}</p>\
              </div></div>\
-             </article>",
+             <dl class=\"org-card-stats\">\
+             <div class=\"org-stat\"><dt>Repositories</dt><dd>{}</dd></div>\
+             <div class=\"org-stat\"><dt>Public</dt><dd>{}</dd></div>\
+             <div class=\"org-stat\"><dt>Releases</dt><dd>{}</dd></div>\
+             </dl></article>",
             escape(&org.name),
-            escape(&repo.name),
             escape(description),
+            escape(&initial_from_name(&org.name)),
             escape_url(&org.name),
             escape(&org.name),
-            escape_url(&org.name),
-            escape_url(&repo.name),
-            escape(&repo.name),
-            badges,
             description_html,
-            escape(&repo.visibility),
-            icon("branch"),
-            escape(&repo.default_branch)
+            repos.len(),
+            public_count,
+            release_count
         ));
     }
-    let list_html = if rows.is_empty() {
-        "<div class=\"empty-state\">No repositories to show.</div>".to_string()
+    let list_html = if cards.is_empty() {
+        "<div class=\"empty-state\">No organizations to show.</div>".to_string()
     } else {
         format!(
-            "<div class=\"repo-list\">{}<div class=\"empty-state\" data-repo-empty style=\"display:none\">No repositories match this search.</div></div>",
-            rows
+            "<div class=\"org-overview\"><div class=\"org-grid\">{}</div><div class=\"empty-state\" data-org-empty style=\"display:none\">No organizations match this search.</div></div>",
+            cards
         )
     };
     let profile_avatar = if identity.anonymous {
@@ -395,10 +392,10 @@ pub async fn landing(
          <div class=\"profile-main\">\
          <div class=\"profile-tabs-row\">\
          <nav class=\"profile-tabs\" aria-label=\"Profile\">\
-         <a class=\"profile-tab active\" href=\"/\">Repositories <span class=\"counter\">{}</span></a>\
+         <a class=\"profile-tab active\" href=\"/\">Organizations <span class=\"counter\">{}</span></a>\
          </nav></div>\
          <div class=\"repo-list-toolbar\">\
-         <input type=\"search\" data-repo-filter placeholder=\"Find a repository...\" aria-label=\"Find a repository\" value=\"{}\">\
+         <input type=\"search\" data-org-filter placeholder=\"Find an organization...\" aria-label=\"Find an organization\" value=\"{}\">\
          {}</div>\
          {}\
          </div></div>",
@@ -411,7 +408,7 @@ pub async fn landing(
         hidden_toggle,
         list_html
     );
-    let title = format!("Repositories · {}", site.title);
+    let title = format!("Organizations · {}", site.title);
     html_response(
         StatusCode::OK,
         &document_page(&state, &title, &identity, None, &body),

@@ -349,6 +349,34 @@
     });
   }
 
+  function initOrgFilter() {
+    const input = document.querySelector("[data-org-filter]");
+    if (!input) {
+      return;
+    }
+    const cards = Array.from(document.querySelectorAll("[data-org-card]"));
+    const empty = document.querySelector("[data-org-empty]");
+    input.addEventListener("input", function () {
+      const needle = input.value.trim().toLowerCase();
+      let visible = 0;
+      cards.forEach(function (card) {
+        const haystack = (
+          (card.getAttribute("data-name") || "") +
+          " " +
+          (card.getAttribute("data-desc") || "")
+        ).toLowerCase();
+        const match = !needle || haystack.indexOf(needle) !== -1;
+        card.hidden = !match;
+        if (match) {
+          visible += 1;
+        }
+      });
+      if (empty) {
+        empty.style.display = visible === 0 ? "block" : "none";
+      }
+    });
+  }
+
   function initReleaseFilter() {
     const input = document.querySelector("[data-release-filter]");
     if (!input) {
@@ -759,6 +787,7 @@
     initMermaidDiagrams();
     initFileFilter();
     initRepoFilter();
+    initOrgFilter();
     initReleaseFilter();
     initDocTabs();
     initBlobViews();
