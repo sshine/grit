@@ -864,7 +864,7 @@ button.copy-button:hover {
 .org-card-stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
   margin: auto 0 0;
   padding-top: 12px;
   border-top: 1px solid var(--border-muted);
@@ -876,9 +876,9 @@ button.copy-button:hover {
 
 .org-stat dt {
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 500;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
   white-space: nowrap;
 }
