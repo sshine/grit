@@ -22,7 +22,7 @@ SQLite tables in Grit:
 - `release_assets` — release id, name, label, content type, size, SHA-256, internal storage file name, download count and timestamps. Asset bytes live in an `assets/` directory beside the SQLite database (`GRIT_DATABASE` parent) and are streamed on upload/download; deleting a repository, release or asset removes its files.
 - `audit_events` — issuer, subject, client id, scopes, `jti`, delegator, resource, action, refname, decision and reason.
 - `workflow_runs`, `workflow_jobs`, `workflow_steps` and `workflow_logs` — CI workflow runs, their jobs/steps and streamed log lines. Job rows retain the job-token `jti` so the `grit-ci` daemon can revoke short-lived Whittle tokens when jobs finish or are cancelled.
-- `repo_languages` — latest cached language distribution per repository with the scanned commit id, JSON counts and code-line percentages. Reads render this cache immediately and refresh stale snapshots with one background `clocr` scan per repository.
+- `repo_languages` — latest cached language distribution per repository with the scanned commit id, JSON counts and code-line percentages. Reads render this cache immediately and refresh stale snapshots through a background per-repository `clocr` scan queue with bounded concurrency.
 
 ## Whittle and capability tokens
 

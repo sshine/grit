@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use clocr::{LanguageRegistry, count_lines, decode_text};
 use futures_util::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::enroute::{BackendError, TreeEntryView};
 use crate::model::{LanguageStat, RepoRecord};
@@ -15,12 +16,23 @@ const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 /// Extensionless files may be scripts, so read small ones to check their shebang.
 const MAX_SHEBANG_BYTES: u64 = 1024 * 1024;
 const FETCH_CONCURRENCY: usize = 16;
+/// Bounds how many repository scans run at once so opening a page that lists
+/// many repositories does not fan out an unbounded number of `clocr` scans.
+const MAX_CONCURRENT_SCANS: usize = 2;
 
 /// Tracks background language scans so repeated page loads do not dispatch
-/// duplicate work while a repository scan is already in flight.
-#[derive(Clone, Default)]
+/// duplicate work while a repository scan is already in flight, and queues
+/// scan work behind a bounded number of concurrent slots.
+#[derive(Clone)]
 pub struct LanguageScans {
     in_flight: Arc<Mutex<HashSet<i64>>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for LanguageScans {
+    fn default() -> Self {
+        Self::new(MAX_CONCURRENT_SCANS)
+    }
 }
 
 pub struct LanguageScanGuard {
@@ -29,6 +41,13 @@ pub struct LanguageScanGuard {
 }
 
 impl LanguageScans {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            slots: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
+    }
+
     fn try_begin(&self, repo_id: i64) -> Option<LanguageScanGuard> {
         let mut in_flight = self
             .in_flight
@@ -41,6 +60,10 @@ impl LanguageScans {
             scans: self.clone(),
             repo_id,
         })
+    }
+
+    async fn acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.slots.clone().acquire_owned().await.ok()
     }
 }
 
@@ -56,12 +79,13 @@ impl Drop for LanguageScanGuard {
 }
 
 /// Return the latest cached language distribution for a repository and
-/// dispatch a background scan when the cache is stale for `commit_id`.
+/// enqueue a background scan when the cache is stale for `commit_id`.
 ///
 /// Rendering never waits for `clocr`. A scan reads the tree and blobs from
 /// Enroute and counts languages with `clocr`'s in-memory language registry and
 /// line counter; when it completes, it replaces the repository's cached row.
-/// At most one scan per repository is in flight at a time.
+/// At most one scan per repository is in flight at a time, and the scan queue
+/// runs only a bounded number of repositories concurrently.
 pub fn repository_languages(
     state: &AppState,
     repo: &RepoRecord,
@@ -84,6 +108,76 @@ pub fn repository_languages(
     cached.map(|(_, languages)| languages).unwrap_or_default()
 }
 
+/// Return the cached language distribution without resolving a commit or
+/// dispatching a scan.
+pub fn cached_repository_languages(
+    state: &AppState,
+    repo: &RepoRecord,
+) -> Option<Vec<LanguageStat>> {
+    match state.store.latest_repo_languages(repo.id) {
+        Ok(cached) => cached.map(|(_, languages)| languages),
+        Err(error) => {
+            tracing::warn!(%error, repo = %repo.path(), "failed to read cached language distribution");
+            None
+        }
+    }
+}
+
+/// Return the cached language distribution for a repository row and enqueue a
+/// background freshness check against its default branch.
+pub fn listed_repository_languages(
+    state: &AppState,
+    repo: &RepoRecord,
+) -> Option<Vec<LanguageStat>> {
+    let cached = cached_repository_languages(state, repo);
+    queue_repository_languages(state, repo);
+    cached
+}
+
+/// Enqueue a background freshness check for `repo`'s default branch. The
+/// queued worker resolves the branch tip and only scans when the cached
+/// distribution is missing or stale, so listing many repositories does not
+/// start an unbounded number of commit lookups or `clocr` scans.
+pub fn queue_repository_languages(state: &AppState, repo: &RepoRecord) {
+    let Some(guard) = state.language_scans.try_begin(repo.id) else {
+        return;
+    };
+    let state = state.clone();
+    let repo = repo.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let Some(_slot) = state.language_scans.acquire_slot().await else {
+            return;
+        };
+        let commits = match state
+            .backend
+            .list_commits(&repo.storage_key, &repo.default_branch, 1, None, None)
+            .await
+        {
+            Ok(commits) => commits,
+            Err(error) => {
+                tracing::warn!(%error, repo = %repo.path(), "failed to resolve default branch for language scan");
+                return;
+            }
+        };
+        let Some(commit) = commits.commits.first() else {
+            return;
+        };
+        let commit_id = commit.id.clone();
+        let fresh = match state.store.latest_repo_languages(repo.id) {
+            Ok(Some((cached_commit, _))) => cached_commit == commit_id,
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(%error, repo = %repo.path(), "failed to read cached language distribution");
+                false
+            }
+        };
+        if !fresh {
+            scan_and_store(&state, &repo, &commit_id).await;
+        }
+    });
+}
+
 fn dispatch_scan(state: &AppState, repo: &RepoRecord, commit_id: &str) {
     let Some(guard) = state.language_scans.try_begin(repo.id) else {
         return;
@@ -93,20 +187,27 @@ fn dispatch_scan(state: &AppState, repo: &RepoRecord, commit_id: &str) {
     let commit_id = commit_id.to_string();
     tokio::spawn(async move {
         let _guard = guard;
-        match scan_commit(&state, &repo, &commit_id).await {
-            Ok(languages) => {
-                if let Err(error) = state
-                    .store
-                    .set_repo_languages(repo.id, &commit_id, &languages)
-                {
-                    tracing::warn!(%error, repo = %repo.path(), "failed to cache language distribution");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, repo = %repo.path(), commit_id = %commit_id, "language distribution scan failed");
+        let Some(_slot) = state.language_scans.acquire_slot().await else {
+            return;
+        };
+        scan_and_store(&state, &repo, &commit_id).await;
+    });
+}
+
+async fn scan_and_store(state: &AppState, repo: &RepoRecord, commit_id: &str) {
+    match scan_commit(state, repo, commit_id).await {
+        Ok(languages) => {
+            if let Err(error) = state
+                .store
+                .set_repo_languages(repo.id, commit_id, &languages)
+            {
+                tracing::warn!(%error, repo = %repo.path(), "failed to cache language distribution");
             }
         }
-    });
+        Err(error) => {
+            tracing::warn!(%error, repo = %repo.path(), commit_id = %commit_id, "language distribution scan failed");
+        }
+    }
 }
 
 async fn scan_commit(
@@ -221,6 +322,24 @@ mod tests {
         drop(first);
         assert!(scans.try_begin(1).is_some());
         drop(other);
+    }
+
+    #[tokio::test]
+    async fn scan_slots_limit_concurrent_work() {
+        let scans = LanguageScans::new(1);
+        let first = scans.acquire_slot().await.expect("first scan slot");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), scans.acquire_slot())
+                .await
+                .is_err(),
+            "a second scan must wait while the only slot is occupied"
+        );
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), scans.acquire_slot())
+            .await
+            .expect("slot is released")
+            .expect("second scan slot");
+        drop(second);
     }
 
     #[test]

@@ -50,9 +50,10 @@ prefer the canonical term below and treat the other word as a bug.
 - **language distribution** — A derived per-repository view of code lines by
   language for a commit snapshot, counted with the embedded `clocr` scanner and
   cached per repository commit in SQLite (`repo_languages`). Requests render the
-  latest cached snapshot and dispatch one background scan per repository when it
-  is stale. It describes the distribution of tracked code, not test
-  **coverage**; "coverage" in Grit means test coverage results.
+  latest cached snapshot and enqueue one background scan per stale repository;
+  the queue bounds how many scans run concurrently. It describes the distribution
+  of tracked code, not test **coverage**; "coverage" in Grit means test coverage
+  results.
 - **repository sidebar component** — One of the configurable right-hand bar
   cards on repository pages: `about`, `clone`, `contributors`, `releases`,
   `languages` or `command_line`. `_root/_config/config.toml` lists the visible
