@@ -9,6 +9,29 @@ with implementation notes from the Enroute investigation. Terminology follows
 applies to refs via **targets**, and the action to manage rules is
 `rule:manage`.
 
+## Organization overview metrics
+
+The forge landing page shows organisation cards with accessible repository
+count, public repository count and visible release count. Further aggregate
+metrics are deferred until they can be served from cheap scoped aggregates:
+
+- **Last activity / last pushed** — needs the latest ref timestamp from Enroute
+  for every repository in the organisation, which would fan out one backend
+  lookup per repository; a cached per-repository last-pushed projection could
+  power cards and sorting.
+- **Contributor counts and commit totals** — require walking commit history
+  beyond the current bounded first-page summaries; cache per-repository totals
+  when they are computed.
+- **Repository storage size** — requires aggregating object or pack sizes for
+  each repository through the backend.
+- **CI run activity** — stored workflow runs can be aggregated per organisation,
+  but counts must respect repository access and filters; defer until the page
+  can issue one scoped aggregate query.
+- **Organisation-wide language distribution** — can aggregate existing
+  `repo_languages` rows, but should show how many repositories have been scanned
+  and reuse the bounded scan queue rather than triggering scans for every
+  repository on the landing page.
+
 ## Require linear history
 
 Reject pushes to targeted refs that introduce merge commits.
