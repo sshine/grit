@@ -1055,6 +1055,94 @@ button.copy-button:hover {
   flex: 0 0 auto;
 }
 
+.repo-language {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 1;
+}
+
+.repo-language-name {
+  color: var(--fg-muted);
+}
+
+.repo-language-percent {
+  color: var(--fg-muted);
+  opacity: 0.85;
+}
+
+.repo-language-pending {
+  color: var(--fg-muted);
+  font-style: italic;
+}
+
+.repo-compact-list {
+  border-top: 1px solid var(--border-muted);
+}
+
+.repo-compact-row {
+  display: grid;
+  grid-template-columns: 18px 220px minmax(0, 1fr) auto;
+  grid-template-areas: "icon name desc meta";
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.repo-compact-icon {
+  grid-area: icon;
+  display: flex;
+  color: var(--fg-muted);
+}
+
+.repo-compact-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.repo-compact-name-wrap {
+  grid-area: name;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.repo-compact-name {
+  overflow: hidden;
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-compact-desc {
+  grid-area: desc;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-compact-meta {
+  grid-area: meta;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.repo-list-toolbar .repo-view-toggle {
+  flex: 0 0 auto;
+}
+
 .empty-state {
   padding: 32px 16px;
   color: var(--fg-muted);
@@ -3030,6 +3118,18 @@ textarea.form-control {
   .profile-repo-row {
     flex-direction: column;
     gap: 12px;
+  }
+
+  .repo-compact-row {
+    grid-template-columns: 18px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "icon name meta"
+      ". desc desc";
+    row-gap: 4px;
+  }
+
+  .repo-compact-desc {
+    white-space: normal;
   }
 
   .org-grid {

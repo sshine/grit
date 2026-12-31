@@ -1728,6 +1728,89 @@ async fn html_org_overview_lists_readable_repositories() -> Result<()> {
 }
 
 #[tokio::test]
+async fn html_org_overview_has_compact_view_and_queued_languages() -> Result<()> {
+    let harness = Harness::new()?;
+    let (_org, widget) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let (_org, gadget) = make_simple_repo(&harness.store, "gadget", VisibilityPreset::Public)?;
+    let widget_commit = "a".repeat(40);
+    let gadget_commit = "b".repeat(40);
+    let mut widget_files = BTreeMap::new();
+    widget_files.insert(
+        "src/main.rs".to_string(),
+        b"fn main() {\n    println!(\"hi\");\n}\n".to_vec(),
+    );
+    harness.backend.set_repo_commits(
+        &widget.storage_key,
+        vec![StoredCommit {
+            id: widget_commit.clone(),
+            parent: None,
+            message: "Initial widget".to_string(),
+            author: grit::enroute::CommitIdentity {
+                name: "Alice".to_string(),
+                email: "alice@example.test".to_string(),
+            },
+            files: widget_files,
+            modes: BTreeMap::new(),
+        }],
+    );
+    let mut gadget_files = BTreeMap::new();
+    gadget_files.insert("tool.py".to_string(), b"print(1)\nprint(2)\n".to_vec());
+    harness.backend.set_repo_commits(
+        &gadget.storage_key,
+        vec![StoredCommit {
+            id: gadget_commit.clone(),
+            parent: None,
+            message: "Initial gadget".to_string(),
+            author: grit::enroute::CommitIdentity {
+                name: "Alice".to_string(),
+                email: "alice@example.test".to_string(),
+            },
+            files: gadget_files,
+            modes: BTreeMap::new(),
+        }],
+    );
+
+    let initial = get(&harness.router, "/orgs/acme", None).await?;
+    assert_eq!(initial.status, StatusCode::OK);
+    let initial_html = initial.text();
+    assert!(initial_html.contains("class=\"profile-repo-row\""));
+    assert!(initial_html.contains("view=compact"));
+    assert!(initial_html.contains("Calculating…"));
+
+    let widget_languages = wait_for_repo_languages(&harness, widget.id, &widget_commit).await?;
+    assert_eq!(widget_languages[0].name, "Rust");
+    let gadget_languages = wait_for_repo_languages(&harness, gadget.id, &gadget_commit).await?;
+    assert_eq!(gadget_languages[0].name, "Python");
+
+    let list = get(&harness.router, "/orgs/acme", None).await?;
+    assert_eq!(list.status, StatusCode::OK);
+    let list_html = list.text();
+    assert!(list_html.contains("class=\"profile-repo-row\""));
+    assert!(list_html.contains("repo-language-name\">Rust</span>"));
+    assert!(list_html.contains("repo-language-name\">Python</span>"));
+    assert!(list_html.contains("100.0%"));
+
+    let compact = get(&harness.router, "/orgs/acme?view=compact", None).await?;
+    assert_eq!(compact.status, StatusCode::OK);
+    let compact_html = compact.text();
+    assert!(compact_html.contains("class=\"repo-compact-row\""));
+    assert!(!compact_html.contains("profile-repo-row"));
+    assert!(compact_html.contains("class=\"repo-compact-desc\""));
+    assert!(compact_html.contains("repo-language-name\">Rust</span>"));
+    assert!(compact_html.contains("repo-language-name\">Python</span>"));
+    assert!(compact_html.contains("/orgs/acme?view=compact"));
+
+    let filtered = get(&harness.router, "/orgs/acme?view=compact&q=wid", None).await?;
+    assert_eq!(filtered.status, StatusCode::OK);
+    let filtered_html = filtered.text();
+    assert!(filtered_html.contains("repo-compact-name\" href=\"/r/acme/widget\">widget</a>"));
+    assert!(!filtered_html.contains("repo-compact-name\" href=\"/r/acme/gadget\">gadget</a>"));
+    assert!(filtered_html.contains("show_hidden=true&amp;q=wid&amp;view=compact"));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn html_renders_cached_oidc_avatar_and_serves_it() -> Result<()> {
     let harness = Harness::new()?;
     let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

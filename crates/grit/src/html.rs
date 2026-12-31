@@ -196,6 +196,8 @@ pub struct LandingQuery {
     show_hidden_dash: Option<bool>,
     #[serde(default)]
     q: Option<String>,
+    #[serde(default)]
+    view: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -505,57 +507,134 @@ pub async fn org_page(
         return not_found_response(&state, &identity);
     }
     let total = repositories.len();
+    let view = RepoListView::from_query(query.view.as_deref());
+    let raw_query = query.q.as_deref().unwrap_or_default();
     let org_path = format!("/orgs/{}", escape_url(&org.name));
     let hidden_toggle = if show_hidden {
         format!(
             "<a class=\"btn btn-sm\" href=\"{}\">Hide hidden repositories</a>",
-            escape(&org_path)
+            escape(&org_page_url(&org.name, raw_query, false, view))
         )
     } else {
         format!(
-            "<a class=\"btn btn-sm\" href=\"{}?show_hidden=true\">Show hidden repositories</a>",
-            escape(&org_path)
+            "<a class=\"btn btn-sm\" href=\"{}\">Show hidden repositories</a>",
+            escape(&org_page_url(&org.name, raw_query, true, view))
         )
     };
+    let view_toggle = format!(
+        "<div class=\"blob-view-toggle repo-view-toggle\" role=\"group\" aria-label=\"Repository view\">\
+         <a class=\"btn btn-sm{}\" href=\"{}\"{} title=\"Show repository details\">List</a>\
+         <a class=\"btn btn-sm{}\" href=\"{}\"{} title=\"Show a condensed repository list\">Compact</a>\
+         </div>",
+        if view == RepoListView::List {
+            " active"
+        } else {
+            ""
+        },
+        escape(&org_page_url(
+            &org.name,
+            raw_query,
+            show_hidden,
+            RepoListView::List
+        )),
+        if view == RepoListView::List {
+            " aria-current=\"page\""
+        } else {
+            ""
+        },
+        if view == RepoListView::Compact {
+            " active"
+        } else {
+            ""
+        },
+        escape(&org_page_url(
+            &org.name,
+            raw_query,
+            show_hidden,
+            RepoListView::Compact
+        )),
+        if view == RepoListView::Compact {
+            " aria-current=\"page\""
+        } else {
+            ""
+        }
+    );
+    let mut languages_by_repo: BTreeMap<i64, Option<Vec<LanguageStat>>> = BTreeMap::new();
+    for (repo, _) in &repositories {
+        let languages = crate::languages::listed_repository_languages(&state, repo);
+        languages_by_repo.insert(repo.id, languages);
+    }
     let mut rows = String::new();
     for (repo, description) in &repositories {
+        let languages = languages_by_repo
+            .get(&repo.id)
+            .and_then(|languages| languages.as_deref());
         let description_html = if description.is_empty() {
             "No description provided.".to_string()
         } else {
             escape(description)
         };
-        let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
-        if repo.hidden {
-            badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
+        let badges = repo_badges_html(repo);
+        if view == RepoListView::Compact {
+            let language_html = repo_language_html(languages);
+            rows.push_str(&format!(
+                "<article class=\"repo-compact-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
+                 <span class=\"repo-compact-icon\">{}</span>\
+                 <span class=\"repo-compact-name-wrap\"><a class=\"repo-compact-name\" href=\"/r/{}/{}\">{}</a></span>\
+                 <span class=\"repo-compact-desc\">{}</span>\
+                 <span class=\"repo-compact-meta\">{}{}</span>\
+                 </article>",
+                escape(&org.name),
+                escape(&repo.name),
+                escape(description),
+                icon("repo"),
+                escape_url(&org.name),
+                escape_url(&repo.name),
+                escape(&repo.name),
+                description_html,
+                language_html,
+                badges
+            ));
+        } else {
+            let language_html = repo_language_html(languages);
+            let language_meta = if language_html.is_empty() {
+                String::new()
+            } else {
+                format!("<span class=\"repo-meta-item\">{language_html}</span>")
+            };
+            rows.push_str(&format!(
+                "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
+                 <div class=\"repo-row-main\">\
+                 <h2 class=\"repo-row-title\"><a href=\"/r/{}/{}\">{}</a>{}</h2>\
+                 <p class=\"repo-row-desc\">{}</p>\
+                 <div class=\"repo-row-meta\">\
+                 <span class=\"repo-meta-item\"><span class=\"dot\"></span>{}</span>\
+                 <span class=\"repo-meta-item\">{}<code>{}</code></span>\
+                 {}\
+                 </div></div>\
+                 </article>",
+                escape(&org.name),
+                escape(&repo.name),
+                escape(description),
+                escape_url(&org.name),
+                escape_url(&repo.name),
+                escape(&repo.name),
+                badges,
+                description_html,
+                escape(&repo.visibility),
+                icon("branch"),
+                escape(&repo.default_branch),
+                language_meta
+            ));
         }
-        if repo.archived {
-            badges.push_str("<span class=\"badge\">Archived</span>");
-        }
-        rows.push_str(&format!(
-            "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
-             <div class=\"repo-row-main\">\
-             <h2 class=\"repo-row-title\"><a href=\"/r/{}/{}\">{}</a>{}</h2>\
-             <p class=\"repo-row-desc\">{}</p>\
-             <div class=\"repo-row-meta\">\
-             <span class=\"repo-meta-item\"><span class=\"dot\"></span>{}</span>\
-             <span class=\"repo-meta-item\">{}<code>{}</code></span>\
-             </div></div>\
-             </article>",
-            escape(&org.name),
-            escape(&repo.name),
-            escape(description),
-            escape_url(&org.name),
-            escape_url(&repo.name),
-            escape(&repo.name),
-            badges,
-            description_html,
-            escape(&repo.visibility),
-            icon("branch"),
-            escape(&repo.default_branch)
-        ));
     }
     let list_html = if rows.is_empty() {
         "<div class=\"empty-state\">No repositories to show.</div>".to_string()
+    } else if view == RepoListView::Compact {
+        format!(
+            "<div class=\"repo-compact-list\">{}<div class=\"empty-state\" data-repo-empty style=\"display:none\">No repositories match this search.</div></div>",
+            rows
+        )
     } else {
         format!(
             "<div class=\"repo-list\">{}<div class=\"empty-state\" data-repo-empty style=\"display:none\">No repositories match this search.</div></div>",
@@ -586,7 +665,7 @@ pub async fn org_page(
          </nav></div>\
          <div class=\"repo-list-toolbar\">\
          <input type=\"search\" data-repo-filter placeholder=\"Find a repository...\" aria-label=\"Find a repository\" value=\"{}\">\
-         {}</div>\
+         {}{}</div>\
          {}\
          </div></div>",
         org_avatar,
@@ -594,8 +673,9 @@ pub async fn org_page(
         org_description,
         escape(&org_path),
         total,
-        escape(query.q.as_deref().unwrap_or_default()),
+        escape(raw_query),
         hidden_toggle,
+        view_toggle,
         list_html
     );
     let site = site_settings(&state);
@@ -608,6 +688,68 @@ pub async fn org_page(
             Some(PageContext::Plain(&org.name)),
             &body,
         ),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepoListView {
+    List,
+    Compact,
+}
+
+impl RepoListView {
+    fn from_query(value: Option<&str>) -> Self {
+        match value {
+            Some("compact") => Self::Compact,
+            _ => Self::List,
+        }
+    }
+}
+
+fn org_page_url(org_name: &str, q: &str, show_hidden: bool, view: RepoListView) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    if show_hidden {
+        query.append_pair("show_hidden", "true");
+    }
+    if !q.is_empty() {
+        query.append_pair("q", q);
+    }
+    if view == RepoListView::Compact {
+        query.append_pair("view", "compact");
+    }
+    let query = query.finish();
+    let path = format!("/orgs/{}", escape_url(org_name));
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+fn repo_badges_html(repo: &RepoRecord) -> String {
+    let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
+    if repo.hidden {
+        badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
+    }
+    if repo.archived {
+        badges.push_str("<span class=\"badge\">Archived</span>");
+    }
+    badges
+}
+
+fn repo_language_html(languages: Option<&[LanguageStat]>) -> String {
+    let Some(languages) = languages else {
+        return "<span class=\"repo-language repo-language-pending\">Calculating…</span>"
+            .to_string();
+    };
+    let Some(top) = languages.iter().find(|stat| stat.code > 0) else {
+        return String::new();
+    };
+    let color = language_color(&top.name);
+    format!(
+        "<span class=\"repo-language\"><span class=\"language-dot\" style=\"background-color: {color}\"></span><span class=\"repo-language-name\">{}</span><span class=\"repo-language-percent\">{}</span></span>",
+        escape(&top.name),
+        escape(&format_language_percentage(top.percentage))
     )
 }
 
