@@ -1084,14 +1084,45 @@ fn activity_paths(graph: &ActivityGraph, width: f64, height: f64) -> Option<(Str
     Some((line, area))
 }
 
-fn activity_svg(graph: &ActivityGraph, width: u32, height: u32, class: &str) -> String {
+fn activity_points_json(graph: &ActivityGraph) -> String {
+    let visible = graph
+        .window
+        .visible_bucket_count()
+        .min(graph.buckets.len())
+        .max(1);
+    let bucket = graph.window.bucket_seconds();
+    let points = (0..visible)
+        .map(|index| {
+            let count = graph.buckets.get(index).copied().unwrap_or(0);
+            let label = activity_point_label(&graph.window, index, bucket);
+            serde_json::json!({ "label": label, "count": count })
+        })
+        .collect::<Vec<_>>();
+    serde_json::Value::Array(points).to_string()
+}
+
+fn activity_svg(
+    graph: &ActivityGraph,
+    width: u32,
+    height: u32,
+    class: &str,
+    interactive: bool,
+) -> String {
     let Some((line, area)) = activity_paths(graph, width as f64, height as f64) else {
         return "<span class=\"activity-empty\" aria-label=\"No commits recorded\">—</span>"
             .to_string();
     };
     let label = format!("{} commits over {}", graph.total, graph.window.label());
+    let points_attr = if interactive {
+        format!(
+            " data-activity-points=\"{}\"",
+            escape(&activity_points_json(graph))
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<svg class=\"activity-svg {}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\"><title>{}</title><path class=\"activity-area\" d=\"{}\"/><path class=\"activity-line\" d=\"{}\"/></svg>",
+        "<svg class=\"activity-svg {}\" viewBox=\"0 0 {width} {height}\"{points_attr} role=\"img\" aria-label=\"{}\"><title>{}</title><path class=\"activity-area\" d=\"{}\"/><path class=\"activity-line\" d=\"{}\"/></svg>",
         class,
         escape(&label),
         escape(&label),
@@ -1101,24 +1132,54 @@ fn activity_svg(graph: &ActivityGraph, width: u32, height: u32, class: &str) -> 
 }
 
 fn activity_sparkline_svg(graph: &ActivityGraph) -> String {
-    activity_svg(graph, 112, 32, "activity-sparkline")
+    activity_svg(graph, 112, 32, "activity-sparkline", false)
 }
 
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 fn format_short_date(timestamp: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let days = timestamp.div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     format!(
         "{} {}, {}",
-        MONTHS
+        SHORT_MONTHS
             .get(month.saturating_sub(1) as usize)
             .copied()
             .unwrap_or("?"),
         day,
         year
     )
+}
+
+fn activity_point_label(window: &ActivityWindow, index: usize, bucket_seconds: i64) -> String {
+    let timestamp = window.start + index as i64 * bucket_seconds;
+    if bucket_seconds >= 86_400 {
+        if bucket_seconds > 86_400 {
+            let last_day = timestamp + bucket_seconds - 86_400;
+            format!(
+                "{} – {}",
+                format_short_date(timestamp),
+                format_short_date(last_day)
+            )
+        } else {
+            format_short_date(timestamp)
+        }
+    } else {
+        let (year, month, day, hour, minute, _) = utc_time_parts(timestamp);
+        format!(
+            "{} {}, {} {:02}:{:02}",
+            SHORT_MONTHS
+                .get(month.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("?"),
+            day,
+            year,
+            hour,
+            minute
+        )
+    }
 }
 
 fn activity_axis_html(window: &ActivityWindow) -> String {
@@ -1147,7 +1208,7 @@ fn activity_panel_html(title: &str, graph: &ActivityGraph) -> String {
         escape(title),
         graph.total,
         escape(graph.window.label()),
-        activity_svg(graph, 520, 96, "activity-chart-svg"),
+        activity_svg(graph, 520, 96, "activity-chart-svg", true),
         activity_axis_html(&graph.window)
     )
 }
@@ -7258,7 +7319,7 @@ fn repo_activity_card_html(graph: &ActivityGraph) -> String {
         "<section class=\"sidebar-card repo-activity-card\"><h2>Activity</h2><p class=\"activity-summary\">{} commits · {}</p><div class=\"activity-chart\">{}</div>{}</section>",
         graph.total,
         escape(graph.window.label()),
-        activity_svg(graph, 260, 72, "activity-chart-svg"),
+        activity_svg(graph, 260, 72, "activity-chart-svg", true),
         activity_axis_html(&graph.window)
     )
 }

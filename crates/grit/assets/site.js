@@ -467,6 +467,90 @@
     });
   }
 
+  function initActivityCharts() {
+    document.querySelectorAll("svg[data-activity-points]").forEach(function (svg) {
+      if (svg.getAttribute("data-activity-ready") === "true") {
+        return;
+      }
+      svg.setAttribute("data-activity-ready", "true");
+      const chart = svg.closest(".activity-chart");
+      if (!chart) {
+        return;
+      }
+      let points;
+      try {
+        points = JSON.parse(svg.getAttribute("data-activity-points") || "[]");
+      } catch (_) {
+        return;
+      }
+      if (!Array.isArray(points) || !points.length) {
+        return;
+      }
+      const viewBox = svg.viewBox && svg.viewBox.baseVal;
+      const width = (viewBox && viewBox.width) || 520;
+      const height = (viewBox && viewBox.height) || 96;
+      const maxCount = Math.max.apply(
+        null,
+        points
+          .map(function (point) {
+            return Number(point.count) || 0;
+          })
+          .concat([1])
+      );
+      const ns = "http://www.w3.org/2000/svg";
+      const line = document.createElementNS(ns, "line");
+      line.setAttribute("class", "activity-hover-line");
+      line.setAttribute("y1", "0");
+      line.setAttribute("y2", String(height));
+      line.setAttribute("visibility", "hidden");
+      const dot = document.createElementNS(ns, "circle");
+      dot.setAttribute("class", "activity-hover-dot");
+      dot.setAttribute("r", "3.5");
+      dot.setAttribute("visibility", "hidden");
+      svg.appendChild(line);
+      svg.appendChild(dot);
+      const tooltip = document.createElement("div");
+      tooltip.className = "activity-tooltip";
+      tooltip.hidden = true;
+      chart.appendChild(tooltip);
+      function hide() {
+        line.setAttribute("visibility", "hidden");
+        dot.setAttribute("visibility", "hidden");
+        tooltip.hidden = true;
+      }
+      function show(event) {
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) {
+          return;
+        }
+        const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+        const index = points.length <= 1 ? 0 : Math.round(ratio * (points.length - 1));
+        const point = points[index] || {};
+        const count = Number(point.count) || 0;
+        const x = points.length <= 1 ? width / 2 : (index / (points.length - 1)) * width;
+        const y = height - 2 - (count / maxCount) * (height - 4);
+        line.setAttribute("x1", x.toFixed(2));
+        line.setAttribute("x2", x.toFixed(2));
+        line.setAttribute("visibility", "visible");
+        dot.setAttribute("cx", x.toFixed(2));
+        dot.setAttribute("cy", y.toFixed(2));
+        dot.setAttribute("visibility", "visible");
+        tooltip.textContent =
+          (point.label || "") + " · " + count + (count === 1 ? " commit" : " commits");
+        tooltip.hidden = false;
+        const chartRect = chart.getBoundingClientRect();
+        const pointerX = event.clientX - chartRect.left;
+        const tooltipWidth = tooltip.offsetWidth;
+        const maxLeft = Math.max(0, chartRect.width - tooltipWidth);
+        const left = Math.min(Math.max(0, pointerX - tooltipWidth / 2), maxLeft);
+        tooltip.style.left = left + "px";
+        tooltip.style.top = "4px";
+      }
+      chart.addEventListener("pointermove", show);
+      chart.addEventListener("pointerleave", hide);
+    });
+  }
+
   function initCharCounters() {
     document.querySelectorAll("[data-char-input]").forEach(function (input) {
       const key = input.getAttribute("data-char-input");
@@ -791,6 +875,7 @@
     initReleaseFilter();
     initDocTabs();
     initBlobViews();
+    initActivityCharts();
     initCharCounters();
     initBindingGroups();
     initRelativeTimes();

@@ -2010,6 +2010,7 @@ async fn repository_activity_backfills_and_renders_graphs() -> Result<()> {
     assert!(org_html.contains("class=\"activity-panel\""));
     assert!(org_html.contains("class=\"activity-svg activity-sparkline\""));
     assert!(org_html.contains("activity-axis"));
+    assert!(org_html.contains("data-activity-points="));
     Ok(())
 }
 
