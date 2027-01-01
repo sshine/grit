@@ -2598,7 +2598,7 @@ fn releases_sidebar_html(
             )
         };
         items.push_str(&format!(
-            "<li class=\"release-toc-item{}\" data-release-toc data-name=\"{}\"><a href=\"{}\">{}<span class=\"release-toc-title\">{}</span>{}</a></li>",
+            "<li class=\"release-toc-item{}\" data-release-toc data-name=\"{}\"><a href=\"{}\"><span class=\"release-toc-text\">{}<span class=\"release-toc-title\">{}</span></span>{}</a></li>",
             active,
             escape(&format!("{} {}", release.tag_name, title).to_lowercase()),
             escape(&href),

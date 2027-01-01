@@ -612,6 +612,10 @@ async fn release_notes_html_releases_toc_storage_usage_and_date_grouped_commits(
     assert!(releases_html.contains("data-release-filter"));
     assert!(releases_html.contains("data-release-section"));
     assert!(releases_html.contains("data-release-toc"));
+    assert!(releases_html.contains("class=\"release-toc-text\""));
+    assert!(releases_html.contains(
+        "<span class=\"release-toc-title\">v1.0.0</span></span><span class=\"badge release-badge-latest\">Latest</span>"
+    ));
     assert!(releases_html.contains(&format!("id=\"release-{first_id}\"")));
     assert!(releases_html.contains(&format!("id=\"release-{second_id}\"")));
     assert!(releases_html.contains("Version 2"));
