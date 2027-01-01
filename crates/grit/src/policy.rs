@@ -412,6 +412,7 @@ mod tests {
             hidden: false,
             archived: false,
             immutable_releases: false,
+            last_pushed_at: None,
             rules: Vec::new(),
         }
     }

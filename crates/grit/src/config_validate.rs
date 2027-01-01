@@ -1239,6 +1239,7 @@ fn schema_check_root_config(
             "display",
             "site",
             "ci",
+            "activity",
             "actions",
             "runner",
         ],
@@ -1313,6 +1314,17 @@ fn schema_check_root_config(
     if let Some(ci) = table_field(&mut check, table, "ci", false, "root", true) {
         check.unknown_fields(ci, &["workflows"], Some("ci"));
         let _ = string_field(&mut check, ci, "workflows", false, "ci", None);
+    }
+    if let Some(activity) = table_field(&mut check, table, "activity", false, "root", true) {
+        check.unknown_fields(activity, &["retain_force_pushed"], Some("activity"));
+        let _ = bool_field(
+            &mut check,
+            activity,
+            "retain_force_pushed",
+            false,
+            "activity",
+            None,
+        );
     }
     if let Some(actions) = table_field(&mut check, table, "actions", false, "root", true) {
         schema_check_action_policy(&mut check, actions, "actions");

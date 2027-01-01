@@ -39,9 +39,9 @@ use std::marker::PhantomData;
 use std::str::FromStr;
 
 use crate::config_files::{
-    ActionPolicyMode, ActionPolicySettings, DisplaySettings, FastForwardOverride,
-    FastForwardPolicy, GitopsSettings, OrgSettings, RepoDefaults, RepoDefaultsFile, RepoSection,
-    RepoSidebarComponent, RepoTab, RootConfigFile, SiteSettings,
+    ActionPolicyMode, ActionPolicySettings, ActivitySettings, CiSettings, DisplaySettings,
+    FastForwardOverride, FastForwardPolicy, GitopsSettings, OrgSettings, RepoDefaults,
+    RepoDefaultsFile, RepoSection, RepoSidebarComponent, RepoTab, RootConfigFile, SiteSettings,
 };
 
 /// Suggestions offered by the allowlist/override inputs. These are the
@@ -1032,6 +1032,7 @@ pub const REPO_SIDEBAR_OPTIONS: &[OrderedListOption] = &[
     OrderedListOption::for_component(RepoSidebarComponent::Contributors),
     OrderedListOption::for_component(RepoSidebarComponent::Releases),
     OrderedListOption::for_component(RepoSidebarComponent::Languages),
+    OrderedListOption::for_component(RepoSidebarComponent::Activity),
     OrderedListOption::for_component(RepoSidebarComponent::CommandLine),
 ];
 
@@ -1595,6 +1596,26 @@ impl_wizard_projection! {
 }
 
 impl_wizard_projection! {
+    CiSettings, "config.toml", {
+        workflows => CodeOnly::new(
+            "Workflows",
+            "Default workflow directory selection: grit, github, forgejo or either.",
+            "config.toml",
+            "ci.workflows",
+        ),
+    }
+}
+
+impl_wizard_projection! {
+    ActivitySettings, "config.toml", {
+        retain_force_pushed => Checkbox::new(
+            "Retain force-pushed activity",
+            "Keep commit activity from commits discarded by force pushes or branch deletions. When disabled, force pushes recompute the repository graph from the branches that currently exist.",
+        ),
+    }
+}
+
+impl_wizard_projection! {
     RootConfigFile, "config.toml", {
         schema_version => CodeOnly::new(
             "Schema version",
@@ -1611,6 +1632,7 @@ impl_wizard_projection! {
             "config.toml",
             "ci",
         ),
+        activity => Section::<ActivitySettings>::new("Activity"),
         actions => Section::<ActionPolicySettings>::new("Grit Actions"),
         runner => CodeOnly::new(
             "Runner definitions",
@@ -1767,10 +1789,12 @@ mod tests {
                 "display",
                 "site",
                 "ci",
+                "activity",
                 "actions",
                 "runner"
             ]
         );
+        assert_eq!(ActivitySettings::TOML_FIELDS, ["retain_force_pushed"]);
         assert_eq!(OrgSettings::TOML_FIELDS, ["description"]);
         assert_eq!(RepoDefaults::TOML_FILE, "defaults.toml");
         assert_eq!(

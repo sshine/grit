@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod activity;
 pub mod auth;
 pub mod cache;
 pub mod ci;

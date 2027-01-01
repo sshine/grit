@@ -107,6 +107,7 @@ pub struct AppState {
     pub assets: AssetStore,
     pub cache: CacheStore,
     pub language_scans: crate::languages::LanguageScans,
+    pub activity: crate::activity::ActivityQueue,
     pub commit_counts: CommitCounts,
     /// Optional Whittle-backed issuer used when a local runner claims work.
     pub job_tokens: Option<Arc<dyn JobTokenIssuer>>,
@@ -164,6 +165,7 @@ impl AppState {
             assets,
             cache,
             language_scans: crate::languages::LanguageScans::default(),
+            activity: crate::activity::ActivityQueue::default(),
             commit_counts: CommitCounts::default(),
             job_tokens: None,
         })
@@ -5755,6 +5757,23 @@ async fn handle_post_receive(
         return hook::PostReceiveResponse { messages };
     };
     if repo.name != CONFIG_REPO {
+        let mut activity_pushed = false;
+        let mut force_or_delete = false;
+        for command in &request.commands {
+            if command.refname.starts_with("refs/heads/") {
+                activity_pushed = true;
+                if command.new_object_id.is_none() || command.force {
+                    force_or_delete = true;
+                }
+            }
+        }
+        if activity_pushed {
+            let now = unix_now();
+            if let Err(error) = state.store.set_repo_last_pushed(repo.id, now) {
+                tracing::warn!(%error, repo = %repo.path(), "failed to record last pushed time");
+            }
+            crate::activity::enqueue_push_activity(state, &repo, force_or_delete);
+        }
         let identity = context_identity(&request.context).unwrap_or_else(|error| {
             tracing::warn!(%error, "post_receive context has no identity; not triggering workflows");
             Identity::anonymous()

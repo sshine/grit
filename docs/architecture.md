@@ -23,6 +23,8 @@ SQLite tables in Grit:
 - `audit_events` — issuer, subject, client id, scopes, `jti`, delegator, resource, action, refname, decision and reason.
 - `workflow_runs`, `workflow_jobs`, `workflow_steps` and `workflow_logs` — CI workflow runs, their jobs/steps and streamed log lines. Job rows retain the job-token `jti` so the `grit-ci` daemon can revoke short-lived Whittle tokens when jobs finish or are cancelled.
 - `repo_languages` — latest cached language distribution per repository with the scanned commit id, JSON counts and code-line percentages. Reads render this cache immediately and refresh stale snapshots through a background per-repository `clocr` scan queue with bounded concurrency.
+- `repo_commits` — unique commits per repository with their commit timestamp, deduplicating commits pushed again or seen on multiple branches. `repo_activity_daily` stores per-day commit totals for fast graph queries and combined organisation graphs; `repos.last_pushed_at` stores the latest observed push time for sorting.
+- Root `[activity]` settings live in `_root/_config/config.toml`. `retain_force_pushed` defaults to `false`; when false, force pushes and branch deletions recompute repository activity from the branches that currently exist, and when true previously counted commits stay in the graph.
 
 ## Whittle and capability tokens
 

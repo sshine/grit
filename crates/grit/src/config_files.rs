@@ -104,6 +104,16 @@ pub struct CiSettings {
     pub workflows: WorkflowSource,
 }
 
+/// Instance-wide repository activity aggregation settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActivitySettings {
+    /// Keep commit activity from commits discarded by force pushes or branch
+    /// deletions. Disabled by default, so those events recompute the
+    /// repository graph from the branches that currently exist.
+    pub retain_force_pushed: bool,
+}
+
 /// Which Grit action references may be resolved and executed.
 ///
 /// `Builtins` allows only the curated actions shipped with Grit (the default),
@@ -259,6 +269,9 @@ pub struct RootConfigFile {
     pub site: SiteSettings,
     #[serde(default)]
     pub ci: CiSettings,
+    /// Instance-wide repository activity aggregation settings.
+    #[serde(default)]
+    pub activity: ActivitySettings,
     /// Instance-wide Grit Actions policy. Missing values keep built-ins only.
     #[serde(default)]
     pub actions: ActionPolicySettings,
@@ -428,25 +441,28 @@ pub enum RepoSidebarComponent {
     Contributors,
     Releases,
     Languages,
+    Activity,
     CommandLine,
 }
 
 impl RepoSidebarComponent {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::About,
         Self::Clone,
         Self::Contributors,
         Self::Releases,
         Self::Languages,
+        Self::Activity,
         Self::CommandLine,
     ];
 
-    pub const DEFAULT_ORDER: [Self; 6] = [
+    pub const DEFAULT_ORDER: [Self; 7] = [
         Self::About,
         Self::Clone,
         Self::Contributors,
         Self::Releases,
         Self::Languages,
+        Self::Activity,
         Self::CommandLine,
     ];
 
@@ -457,6 +473,7 @@ impl RepoSidebarComponent {
             Self::Contributors => "contributors",
             Self::Releases => "releases",
             Self::Languages => "languages",
+            Self::Activity => "activity",
             Self::CommandLine => "command_line",
         }
     }
@@ -468,6 +485,7 @@ impl RepoSidebarComponent {
             Self::Contributors => "Contributors",
             Self::Releases => "Releases",
             Self::Languages => "Languages",
+            Self::Activity => "Activity",
             Self::CommandLine => "Command line",
         }
     }
@@ -483,6 +501,7 @@ impl FromStr for RepoSidebarComponent {
             "contributors" => Ok(Self::Contributors),
             "releases" => Ok(Self::Releases),
             "languages" => Ok(Self::Languages),
+            "activity" => Ok(Self::Activity),
             "command_line" => Ok(Self::CommandLine),
             other => Err(format!(
                 "unknown right-hand bar component `{other}`; allowed values: {}",
@@ -621,6 +640,7 @@ impl Default for RootConfigFile {
             },
             site: SiteSettings::default(),
             ci: CiSettings::default(),
+            activity: ActivitySettings::default(),
             actions: ActionPolicySettings::default(),
             runner: Vec::new(),
         }
@@ -2012,6 +2032,24 @@ workflows = "either"
     }
 
     #[test]
+    fn activity_retain_force_pushed_defaults_false_and_roundtrips() {
+        let parsed = parse_root_config(
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
+        )
+        .expect("old root config");
+        assert!(!parsed.activity.retain_force_pushed);
+
+        let enabled = parse_root_config(
+            "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n\n[activity]\nretain_force_pushed = true\n",
+        )
+        .expect("root config with activity setting");
+        assert!(enabled.activity.retain_force_pushed);
+        let rendered = render_root_config(&enabled).expect("render root config");
+        assert!(rendered.contains("[activity]"));
+        assert!(rendered.contains("retain_force_pushed = true"));
+    }
+
+    #[test]
     fn old_root_config_without_site_section_uses_site_defaults() {
         let parsed = parse_root_config(
             "[gitops]\nallow_mutations = true\n\n[display]\nhide_underscore_repos = true\n",
@@ -2072,6 +2110,7 @@ repo_sidebar = ["command_line", "about", "languages"]
                 "contributors",
                 "releases",
                 "languages",
+                "activity",
                 "command_line"
             ]
         );

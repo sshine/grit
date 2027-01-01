@@ -146,6 +146,12 @@ impl GitOps {
         Ok(self.store.setting_bool("hide_unauthorized_pages", true)?)
     }
 
+    pub fn retain_force_pushed_activity(&self) -> Result<bool, GitOpsError> {
+        Ok(self
+            .store
+            .setting_bool("activity_retain_force_pushed", false)?)
+    }
+
     pub fn repo_sidebar(&self) -> Result<Vec<config_files::RepoSidebarComponent>, GitOpsError> {
         let default = config_files::default_repo_sidebar();
         let raw = self.store.setting_string("repo_sidebar", "")?;
@@ -990,6 +996,10 @@ impl GitOps {
         self.store
             .set_setting_string("workflow_source", workflow_source)?;
         self.store.set_default_workflow_source(workflow_source)?;
+        self.store.set_setting_bool(
+            "activity_retain_force_pushed",
+            bundle.config.activity.retain_force_pushed,
+        )?;
         let action_policy = serde_json::to_string(&bundle.config.actions)
             .map_err(|error| GitOpsError::Config(format!("serialize action policy: {error}")))?;
         self.store
@@ -1797,6 +1807,10 @@ impl GitOps {
         if !ci_explicit {
             defaults.ci = current.config.ci.clone();
         }
+        let activity_explicit = defaults_value.get("activity").is_some();
+        if !activity_explicit {
+            defaults.activity = current.config.activity.clone();
+        }
         let actions_explicit = defaults_value.get("actions").is_some();
         if !actions_explicit {
             defaults.actions = current.config.actions.clone();
@@ -1810,6 +1824,7 @@ impl GitOps {
                     display: defaults.display,
                     site: current.config.site,
                     ci: defaults.ci,
+                    activity: defaults.activity,
                     actions: defaults.actions,
                     runner: defaults.runner,
                 })

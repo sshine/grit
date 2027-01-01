@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -274,6 +275,20 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS cache_entries_repo_scope
                 ON cache_entries(repo_id, scope);
+            CREATE TABLE IF NOT EXISTS repo_commits (
+                repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                commit_id TEXT NOT NULL,
+                committed_at INTEGER NOT NULL,
+                PRIMARY KEY (repo_id, commit_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS repo_commits_repo_time
+                ON repo_commits(repo_id, committed_at);
+            CREATE TABLE IF NOT EXISTS repo_activity_daily (
+                repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                day INTEGER NOT NULL,
+                commits INTEGER NOT NULL,
+                PRIMARY KEY (repo_id, day)
+            ) WITHOUT ROWID;
             ",
         )?;
         ensure_column(
@@ -316,6 +331,8 @@ impl Store {
         ensure_column(&connection, "repos", "workflow_count", "INTEGER")?;
         ensure_column(&connection, "repos", "action_policy", "TEXT")?;
         ensure_column(&connection, "repos", "action_policy_override", "TEXT")?;
+        ensure_column(&connection, "repos", "last_pushed_at", "INTEGER")?;
+        ensure_column(&connection, "repos", "activity_synced_at", "INTEGER")?;
         Ok(())
     }
 
@@ -649,6 +666,7 @@ impl Store {
             hidden: name.starts_with('_'),
             archived: false,
             immutable_releases: false,
+            last_pushed_at: None,
             rules: Vec::new(),
         };
         Ok(record)
@@ -662,7 +680,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json, r.last_pushed_at
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE o.name = ?1 AND r.name = ?2",
                 params![org_name, repo_name],
@@ -676,7 +694,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json, r.last_pushed_at
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.storage_key = ?1",
                 params![storage_key],
@@ -690,7 +708,7 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json, r.last_pushed_at
                  FROM repos r JOIN orgs o ON o.id = r.org_id
                  WHERE r.id = ?1",
                 params![repo_id],
@@ -703,7 +721,7 @@ impl Store {
     pub fn list_repos(&self, org_id: i64) -> Result<Vec<RepoRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json
+            "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json, r.last_pushed_at
              FROM repos r JOIN orgs o ON o.id = r.org_id
              WHERE r.org_id = ?1 ORDER BY r.name",
         )?;
@@ -1088,6 +1106,195 @@ impl Store {
             params![repo_id, commit_id, json],
         )?;
         Ok(())
+    }
+
+    pub fn repo_activity_synced_at(&self, repo_id: i64) -> Result<Option<i64>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT activity_synced_at FROM repos WHERE id = ?1",
+                params![repo_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(StoreError::from)
+    }
+
+    pub fn repo_commit_ids(&self, repo_id: i64) -> Result<HashSet<String>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement =
+            connection.prepare("SELECT commit_id FROM repo_commits WHERE repo_id = ?1")?;
+        let rows = statement.query_map(params![repo_id], |row| row.get(0))?;
+        rows.collect::<Result<HashSet<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_repo_last_pushed(&self, repo_id: i64, timestamp: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE repos SET last_pushed_at = CASE
+                WHEN last_pushed_at IS NULL OR last_pushed_at < ?1 THEN ?1
+                ELSE last_pushed_at END
+             WHERE id = ?2",
+            params![timestamp, repo_id],
+        )?;
+        Ok(())
+    }
+
+    fn write_activity_rows(
+        transaction: &rusqlite::Transaction<'_>,
+        repo_id: i64,
+        commits: &[(String, i64)],
+        replace: bool,
+    ) -> Result<(), StoreError> {
+        if replace {
+            transaction.execute(
+                "DELETE FROM repo_commits WHERE repo_id = ?1",
+                params![repo_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM repo_activity_daily WHERE repo_id = ?1",
+                params![repo_id],
+            )?;
+        }
+        let mut daily = BTreeMap::<i64, i64>::new();
+        {
+            let mut insert_commit = transaction.prepare(
+                "INSERT OR IGNORE INTO repo_commits(repo_id, commit_id, committed_at)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (commit_id, committed_at) in commits {
+                let inserted = insert_commit.execute(params![repo_id, commit_id, committed_at])?;
+                if inserted > 0 {
+                    *daily.entry(committed_at.div_euclid(86_400)).or_default() += 1;
+                }
+            }
+        }
+        {
+            let mut insert_day = if replace {
+                transaction.prepare(
+                    "INSERT INTO repo_activity_daily(repo_id, day, commits) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(repo_id, day) DO UPDATE SET commits = excluded.commits",
+                )?
+            } else {
+                transaction.prepare(
+                    "INSERT INTO repo_activity_daily(repo_id, day, commits) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(repo_id, day) DO UPDATE SET commits = commits + excluded.commits",
+                )?
+            };
+            for (day, count) in daily {
+                insert_day.execute(params![repo_id, day, count])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn replace_repo_activity(
+        &self,
+        repo_id: i64,
+        commits: &[(String, i64)],
+        last_pushed_at: Option<i64>,
+        synced_at: i64,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        Self::write_activity_rows(&transaction, repo_id, commits, true)?;
+        transaction.execute(
+            "UPDATE repos SET activity_synced_at = ?1,
+                last_pushed_at = CASE
+                    WHEN ?2 IS NULL THEN last_pushed_at
+                    WHEN last_pushed_at IS NULL OR last_pushed_at < ?2 THEN ?2
+                    ELSE last_pushed_at END
+             WHERE id = ?3",
+            params![synced_at, last_pushed_at, repo_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_repo_activity(
+        &self,
+        repo_id: i64,
+        commits: &[(String, i64)],
+        last_pushed_at: Option<i64>,
+        synced_at: i64,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        Self::write_activity_rows(&transaction, repo_id, commits, false)?;
+        transaction.execute(
+            "UPDATE repos SET activity_synced_at = ?1,
+                last_pushed_at = CASE
+                    WHEN ?2 IS NULL THEN last_pushed_at
+                    WHEN last_pushed_at IS NULL OR last_pushed_at < ?2 THEN ?2
+                    ELSE last_pushed_at END
+             WHERE id = ?3",
+            params![synced_at, last_pushed_at, repo_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn activity_oldest_commit(&self, repo_ids: &[i64]) -> Result<Option<i64>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement =
+            connection.prepare("SELECT MIN(committed_at) FROM repo_commits WHERE repo_id = ?1")?;
+        let mut oldest: Option<i64> = None;
+        for repo_id in repo_ids {
+            let found: Option<i64> = statement
+                .query_row(params![repo_id], |row| row.get(0))
+                .optional()?
+                .flatten();
+            if let Some(found) = found {
+                oldest = Some(oldest.map_or(found, |current| current.min(found)));
+            }
+        }
+        Ok(oldest)
+    }
+
+    pub fn activity_timestamps_between(
+        &self,
+        repo_ids: &[i64],
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT committed_at FROM repo_commits
+             WHERE repo_id = ?1 AND committed_at >= ?2 AND committed_at <= ?3",
+        )?;
+        let mut timestamps = Vec::new();
+        for repo_id in repo_ids {
+            let rows = statement.query_map(params![repo_id, start, end], |row| row.get(0))?;
+            for row in rows {
+                timestamps.push(row?);
+            }
+        }
+        Ok(timestamps)
+    }
+
+    pub fn activity_daily_between(
+        &self,
+        repo_ids: &[i64],
+        start_day: i64,
+        end_day: i64,
+    ) -> Result<Vec<(i64, i64)>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT day, commits FROM repo_activity_daily
+             WHERE repo_id = ?1 AND day >= ?2 AND day <= ?3",
+        )?;
+        let mut rows_out = Vec::new();
+        for repo_id in repo_ids {
+            let rows = statement.query_map(params![repo_id, start_day, end_day], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            for row in rows {
+                rows_out.push(row?);
+            }
+        }
+        Ok(rows_out)
     }
 
     pub fn delete_repo(&self, org_id: i64, repo_id: i64) -> Result<Option<RepoRecord>, StoreError> {
@@ -1689,6 +1896,7 @@ fn map_repo(row: &rusqlite::Row<'_>) -> Result<RepoRecord, rusqlite::Error> {
             let raw: String = row.get(10)?;
             serde_json::from_str(&raw).unwrap_or_default()
         },
+        last_pushed_at: row.get(11)?,
     })
 }
 

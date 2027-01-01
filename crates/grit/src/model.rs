@@ -416,6 +416,9 @@ pub struct RepoRecord {
     /// Whether published releases are immutable.
     #[serde(default)]
     pub immutable_releases: bool,
+    /// Unix timestamp of the latest push observed for this repository.
+    #[serde(default)]
+    pub last_pushed_at: Option<i64>,
     /// Rules projected from `rules/<name>.toml`.
     #[serde(default)]
     pub rules: Vec<crate::rules::RuleSpec>,
