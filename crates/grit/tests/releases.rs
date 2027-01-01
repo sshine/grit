@@ -643,10 +643,21 @@ async fn release_notes_html_releases_toc_storage_usage_and_date_grouped_commits(
                 .find("<h3>What's changed</h3>")
                 .expect("changes heading")
     );
-    assert!(releases_html.contains("<span class=\"release-toc-tag\"><code>v2.0.0</code></span>"));
-    assert!(!releases_html.contains("<span class=\"release-toc-tag\"><code>v1.0.0</code></span>"));
+    assert!(releases_html.contains("class=\"release-toc-tag\"><code>v2.0.0</code></span>"));
+    assert!(!releases_html.contains("class=\"release-toc-tag\"><code>v1.0.0</code></span>"));
+    assert!(releases_html.contains("class=\"release-commit-link\""));
+    assert!(releases_html.contains("href=\"/r/acme/widget/commit/bbbbbbb\""));
     assert!(releases_html.contains("data-relative-time"));
     assert!(releases_html.contains("data-timestamp="));
+
+    let short_commit = get(&harness.router, "/r/acme/widget/commit/bbbbbbb", None).await?;
+    assert_eq!(
+        short_commit.status,
+        StatusCode::OK,
+        "{}",
+        short_commit.text()
+    );
+    assert!(short_commit.text().contains(&"b".repeat(40)));
 
     let alice_releases = get(
         &harness.router,

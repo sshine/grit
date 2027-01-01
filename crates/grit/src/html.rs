@@ -2402,6 +2402,62 @@ fn release_badges_html(release: &ReleaseRecord, immutable: bool) -> String {
     badges
 }
 
+fn is_commit_reference(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Link inline-code commit hashes in rendered release notes to their commit
+/// pages without touching code spans already wrapped in a link.
+fn linkify_release_commit_refs(html: &str, org: &str, repo: &str) -> String {
+    const CODE_OPEN: &str = "<code>";
+    const CODE_CLOSE: &str = "</code>";
+    let mut output = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    let mut in_anchor = false;
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            output.push_str(rest);
+            break;
+        };
+        output.push_str(&rest[..lt]);
+        rest = &rest[lt..];
+        if rest.starts_with("<a ") || rest.starts_with("<a>") {
+            in_anchor = true;
+        } else if rest.starts_with("</a>") {
+            in_anchor = false;
+        } else if !in_anchor
+            && rest.starts_with(CODE_OPEN)
+            && let Some(end_rel) = rest[CODE_OPEN.len()..].find(CODE_CLOSE)
+        {
+            let content_start = CODE_OPEN.len();
+            let content_end = content_start + end_rel;
+            let content = &rest[content_start..content_end];
+            if is_commit_reference(content) {
+                let url = format!(
+                    "/r/{}/{}/commit/{}",
+                    escape_url(org),
+                    escape_url(repo),
+                    escape_url(content)
+                );
+                output.push_str(&format!(
+                    "<a class=\"release-commit-link\" href=\"{}\"><code>{}</code></a>",
+                    escape(&url),
+                    escape(content)
+                ));
+                rest = &rest[content_end + CODE_CLOSE.len()..];
+                continue;
+            }
+        }
+        let Some(gt) = rest.find('>') else {
+            output.push_str(rest);
+            break;
+        };
+        output.push_str(&rest[..=gt]);
+        rest = &rest[gt + 1..];
+    }
+    output
+}
+
 fn release_title_equals_tag(release: &ReleaseRecord) -> bool {
     release_display_title(release).trim() == release.tag_name.trim()
 }
@@ -2467,10 +2523,9 @@ fn release_section_html(
     let body_html = if body_markdown.trim().is_empty() {
         String::new()
     } else {
-        format!(
-            "<div class=\"markdown-body release-body\">{}</div>",
-            render_markdown(body_markdown)
-        )
+        let rendered = render_markdown(body_markdown);
+        let linked = linkify_release_commit_refs(&rendered, &org.name, &repo.name);
+        format!("<div class=\"markdown-body release-body\">{linked}</div>")
     };
     let changelog_url = commits_page_url(org, repo, &tag_ref, 1);
     let changelog_html = format!(
@@ -2646,6 +2701,73 @@ fn releases_sidebar_html(
     )
 }
 
+async fn resolve_commit_for_page(
+    state: &AppState,
+    repo: &RepoRecord,
+    requested: &str,
+) -> Result<Option<CommitView>, BackendError> {
+    if let Ok(view) = state
+        .backend
+        .list_commits(&repo.storage_key, requested, 1, None, None)
+        .await
+        && let Some(commit) = view
+            .commits
+            .into_iter()
+            .find(|commit| commit.id == requested)
+    {
+        return Ok(Some(commit));
+    }
+    if !(4..40).contains(&requested.len())
+        || !requested.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
+    let refs = state.backend.list_refs(&repo.storage_key).await?;
+    let mut matched_id: Option<String> = None;
+    let mut matched_commit: Option<CommitView> = None;
+    for reference in refs.refs {
+        if !(reference.name.starts_with("refs/heads/") || reference.name.starts_with("refs/tags/"))
+        {
+            continue;
+        }
+        let mut page_token: Option<String> = None;
+        loop {
+            let page = state
+                .backend
+                .list_commits(
+                    &repo.storage_key,
+                    &reference.name,
+                    100,
+                    None,
+                    page_token.as_deref(),
+                )
+                .await?;
+            for commit in page.commits {
+                if commit.id == requested {
+                    return Ok(Some(commit));
+                }
+                if commit.id.starts_with(requested) {
+                    if let Some(existing) = &matched_id {
+                        if existing != &commit.id {
+                            return Ok(None);
+                        }
+                    } else {
+                        matched_id = Some(commit.id.clone());
+                        matched_commit = Some(commit);
+                    }
+                }
+            }
+            if page.next_page_token.is_empty()
+                || page_token.as_deref() == Some(page.next_page_token.as_str())
+            {
+                break;
+            }
+            page_token = Some(page.next_page_token);
+        }
+    }
+    Ok(matched_commit)
+}
+
 pub async fn commit_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2678,15 +2800,9 @@ pub async fn commit_page(
     let visible_refs = visible_refs_for(&state, &identity, &org, &repo)
         .await
         .unwrap_or_default();
-    let commit = match state
-        .backend
-        .list_commits(&repo.storage_key, &commit_id, 1, None, None)
-        .await
-    {
-        Ok(view) => view
-            .commits
-            .into_iter()
-            .find(|commit| commit.id == commit_id),
+    let commit = match resolve_commit_for_page(&state, &repo, &commit_id).await {
+        Ok(Some(commit)) => commit,
+        Ok(None) => return not_found_response(&state, &identity),
         Err(error) => {
             return html_response(
                 StatusCode::BAD_GATEWAY,
@@ -2699,12 +2815,11 @@ pub async fn commit_page(
             );
         }
     };
-    let Some(commit) = commit else {
-        return not_found_response(&state, &identity);
-    };
+    let resolved_commit_id = commit.id.clone();
+    let target = RevisionTarget::Other(resolved_commit_id.clone());
     let diff = match state
         .backend
-        .diff_commit(&repo.storage_key, &commit_id)
+        .diff_commit(&repo.storage_key, &resolved_commit_id)
         .await
     {
         Ok(diff) => diff,
@@ -2755,7 +2870,7 @@ pub async fn commit_page(
             Some(String::new())
         };
         let new_text = if change.new_object_id.is_some() {
-            match load_diff_blob(&state, &repo, Some(&commit_id), &change.path).await {
+            match load_diff_blob(&state, &repo, Some(&resolved_commit_id), &change.path).await {
                 DiffBlob::Text(text) => Some(text),
                 DiffBlob::Binary => None,
                 DiffBlob::Missing => Some(String::new()),
