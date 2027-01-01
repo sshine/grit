@@ -1,0 +1,69 @@
+name: Rust Cache
+description: Restore and save Cargo registry, git and target caches keyed by lockfile and runner platform.
+inputs:
+  key:
+    description: Optional extra key prefix mixed into the derived cache key.
+    type: string
+    default: ""
+  workspaces:
+    description: Newline-separated workspace roots whose Cargo.lock and Cargo.toml files feed the key.
+    type: string
+    default: "."
+  path:
+    description: Newline-separated paths to cache relative to the workspace.
+    type: string
+    default: |
+      target
+      ~/.cargo/registry/index
+      ~/.cargo/registry/cache
+      ~/.cargo/git/db
+  cache-on-failure:
+    description: Accepted for compatibility; Grit saves caches at the end of successful jobs.
+    type: boolean
+    default: "false"
+outputs:
+  cache-hit:
+    description: Whether the exact derived cache key was restored.
+    type: boolean
+    value: ${{ steps.cache.outputs.cache-hit }}
+  cache-key:
+    description: Derived primary cache key.
+    type: string
+    value: ${{ steps.prepare.outputs.cache-key }}
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      name: Derive Cargo cache key
+      shell: sh
+      run: |
+        os=$(uname -s | tr '[:upper:]' '[:lower:]')
+        arch=$(uname -m)
+        hash=""
+        if command -v sha256sum >/dev/null 2>&1; then
+          files=""
+          printf '%s\n' "${INPUT_WORKSPACES:-.}" | while read -r workspace; do
+            [ -n "$workspace" ] || continue
+            for name in Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml; do
+              candidate="$workspace/$name"
+              [ -f "$candidate" ] && printf '%s\n' "$candidate"
+            done
+          done > /tmp/grit-rust-cache-files.$$
+          if [ -s /tmp/grit-rust-cache-files.$$ ]; then
+            hash=$(xargs sha256sum < /tmp/grit-rust-cache-files.$$ | sha256sum | cut -d' ' -f1 | cut -c1-16)
+          fi
+          rm -f /tmp/grit-rust-cache-files.$$
+        elif command -v shasum >/dev/null 2>&1; then
+          hash=$(find . -maxdepth 2 \( -name Cargo.lock -o -name Cargo.toml \) -type f 2>/dev/null | sort | xargs shasum -a 256 2>/dev/null | shasum -a 256 | cut -d' ' -f1 | cut -c1-16)
+        fi
+        [ -n "$hash" ] || hash=0000000000000000
+        prefix="${INPUT_KEY:+${INPUT_KEY}-}"
+        key="rust-${prefix}${os}-${arch}-${hash}"
+        printf 'cache-key=%s\nrestore-prefix=rust-%s%s-%s-\n' "$key" "${INPUT_KEY:+${INPUT_KEY}-}" "$os" "$arch" >> "$GITHUB_OUTPUT"
+    - id: cache
+      name: Restore Cargo cache
+      uses: actions/cache@v4
+      with:
+        key: ${{ steps.prepare.outputs.cache-key }}
+        restore-keys: ${{ steps.prepare.outputs.restore-prefix }}
+        path: ${{ inputs.path }}

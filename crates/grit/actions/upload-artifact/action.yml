@@ -1,0 +1,49 @@
+name: Upload Artifact
+description: Package files from the workspace as a workflow artifact shared across jobs in the same run.
+inputs:
+  name:
+    description: Artifact name; defaults to `artifact`.
+    type: string
+    default: "artifact"
+  path:
+    description: Newline-separated files, directories or simple glob patterns to upload.
+    type: string
+    required: true
+  if-no-files-found:
+    description: What to do when the path matches no files (warn, error or ignore).
+    type: string
+    default: "warn"
+  overwrite:
+    description: Replace an existing artifact with the same name in this run.
+    type: boolean
+    default: "false"
+  retention-days:
+    description: Accepted for GitHub workflow compatibility; artifacts currently follow the workflow run lifetime.
+    type: number
+    required: false
+  include-hidden-files:
+    description: Accepted for GitHub workflow compatibility; hidden files are always packed.
+    type: boolean
+    default: "false"
+  compression-level:
+    description: Accepted for GitHub workflow compatibility; Grit archives are deterministic and uncompressed.
+    type: number
+    default: "6"
+outputs:
+  artifact-id:
+    description: Server-assigned artifact identifier.
+    type: string
+    value: ${{ outputs.artifact-id }}
+  artifact-url:
+    description: Runner API path for downloading the artifact.
+    type: string
+    value: ${{ outputs.artifact-url }}
+  artifact-digest:
+    description: SHA-256 digest of the packed archive.
+    type: string
+    value: ${{ outputs.artifact-digest }}
+permissions:
+  contents: read
+runs:
+  using: builtin
+  builtin: upload-artifact

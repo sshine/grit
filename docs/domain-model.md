@@ -182,9 +182,11 @@ prefer the canonical term below and treat the other word as a bug.
   outputs, optional `permissions`, a `privileged` flag defaulting to `false`,
   and a `runs:` block that is either an embedded `builtin` or a `composite`
   sequence of steps. **Built-in CI actions** are vendored in lockstep with Grit
-  and embedded in the binary; the `actions/` and `grit/` namespaces resolve to
-  built-ins (with `actions/checkout@*` and `grit/checkout@*` canonicalized to
-  `grit/checkout@v1`). Custom CI actions are resolved from manifests in the
+  and embedded in the binary from `crates/grit/actions/`; the `actions/` and
+  `grit/` namespaces resolve to built-ins (with `actions/checkout@*` and
+  `grit/checkout@*` canonicalized to `grit/checkout@v1`, and every
+  `grit/<name>@*` accepted as an alias for `actions/<name>@*`). Custom CI
+  actions are resolved from manifests in the
   triggering repository at the triggering commit; Grit never fetches actions
   over the network. Use **CI action** (or **built-in action**, **composite
   action**, **action manifest**) for this entity, not bare "action", which in
@@ -226,6 +228,13 @@ prefer the canonical term below and treat the other word as a bug.
   The built-in `cache` and `nix-cache` CI actions read and write cache entries
   through the repository cache API. Use **cache entry** for these archives,
   not "cache asset" or "cache blob".
+- **workflow artifact** — A named archive attached to one **workflow run** and
+  stored beside cache entries, with metadata in the `workflow_artifacts`
+  table. Artifacts pass files between jobs in the same run; they are not
+  reusable caches and not release assets. The built-in `upload-artifact` and
+  `download-artifact` CI actions create and restore workflow artifacts. Prefer
+  **workflow artifact** over "artifact" when a release **asset** could be
+  confused with it.
 
 ## Grit Actions core entities
 

@@ -322,19 +322,20 @@ impl CacheRuntime {
     }
 
     /// Execute one resolved built-in cache action step (`cache` or `nix-cache`)
-    /// with already-interpolated inputs.
-    pub async fn execute_builtin_step(
+    /// with already-interpolated inputs, returning its declared outputs.
+    pub async fn execute_builtin_step_outputs(
         &mut self,
         index: usize,
         builtin: &str,
         with: &BTreeMap<String, String>,
         workspace: &Path,
         logger: &dyn ActionLogger,
-    ) -> Result<Option<i32>> {
+    ) -> Result<(Option<i32>, BTreeMap<String, String>)> {
         match builtin {
             "cache" => {
                 let inputs = parse_cache_inputs(with).map_err(anyhow::Error::msg)?;
-                self.restore_generic(index, &inputs, workspace, logger)
+                let cache_hit = self
+                    .restore_generic(index, &inputs, workspace, logger)
                     .await?;
                 self.pending.push(PendingSave::Generic {
                     index,
@@ -342,7 +343,10 @@ impl CacheRuntime {
                     key: inputs.key,
                     paths: inputs.paths,
                 });
-                Ok(Some(0))
+                Ok((
+                    Some(0),
+                    BTreeMap::from([("cache-hit".to_string(), cache_hit.to_string())]),
+                ))
             }
             "nix-cache" => {
                 let inputs =
@@ -366,10 +370,27 @@ impl CacheRuntime {
                     store_paths: inputs.store_paths,
                     prune: inputs.prune,
                 });
-                Ok(Some(0))
+                Ok((
+                    Some(0),
+                    BTreeMap::from([("cache-hit".to_string(), hit.to_string())]),
+                ))
             }
             other => bail!("unsupported built-in cache action `{other}`"),
         }
+    }
+
+    /// Execute one resolved built-in cache action step, discarding outputs.
+    pub async fn execute_builtin_step(
+        &mut self,
+        index: usize,
+        builtin: &str,
+        with: &BTreeMap<String, String>,
+        workspace: &Path,
+        logger: &dyn ActionLogger,
+    ) -> Result<Option<i32>> {
+        self.execute_builtin_step_outputs(index, builtin, with, workspace, logger)
+            .await
+            .map(|(status, _)| status)
     }
 
     async fn restore_generic(
@@ -378,7 +399,7 @@ impl CacheRuntime {
         inputs: &CacheInputs,
         workspace: &Path,
         logger: &dyn ActionLogger,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let temp = TempFile::new("cache-restore");
         let restored = self
             .transport
@@ -407,8 +428,9 @@ impl CacheRuntime {
                     inputs.scope
                 );
             }
-            return Ok(());
+            return Ok(false);
         };
+        let exact = restored.key == inputs.key;
         let file = fs::File::open(temp.path())
             .with_context(|| format!("open downloaded cache archive {}", temp.path().display()))?;
         let mut reader = std::io::BufReader::new(file);
@@ -422,7 +444,7 @@ impl CacheRuntime {
                 ),
             )
             .await;
-        Ok(())
+        Ok(exact)
     }
 
     async fn restore_nix(

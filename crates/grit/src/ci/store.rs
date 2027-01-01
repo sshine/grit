@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::ci::actions::ResolvedAction;
+use crate::ci::artifacts::ArtifactRecord;
 use crate::ci::protocol::{JobAssignment, JobStatus, ResolvedStep, RunStatus, StepStatus};
 use crate::store::{Store, StoreError};
 
@@ -540,6 +541,144 @@ pub fn latest_ci_status(
 }
 
 /// Fetch one run scoped to its repository.
+/// Stored artifact row including its private storage name.
+#[derive(Clone, Debug)]
+pub struct StoredArtifact {
+    pub record: ArtifactRecord,
+    pub storage_name: String,
+}
+
+/// List artifacts attached to one workflow run, ordered by name.
+pub fn list_artifacts(store: &Store, run_id: i64) -> Result<Vec<ArtifactRecord>, StoreError> {
+    let connection = store.lock()?;
+    let mut statement = connection.prepare(
+        "SELECT id, run_id, name, size, sha256, created_at
+         FROM workflow_artifacts WHERE run_id = ?1 ORDER BY name ASC",
+    )?;
+    let rows = statement.query_map(params![run_id], |row| {
+        Ok(ArtifactRecord {
+            id: row.get(0)?,
+            run_id: row.get(1)?,
+            name: row.get(2)?,
+            size: row.get::<_, i64>(3)? as u64,
+            sha256: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
+}
+
+/// Find one artifact by workflow run and name.
+pub fn find_artifact(
+    store: &Store,
+    run_id: i64,
+    name: &str,
+) -> Result<Option<StoredArtifact>, StoreError> {
+    let connection = store.lock()?;
+    connection
+        .query_row(
+            "SELECT id, run_id, name, size, sha256, created_at, storage_name
+             FROM workflow_artifacts WHERE run_id = ?1 AND name = ?2",
+            params![run_id, name],
+            |row| {
+                Ok(StoredArtifact {
+                    record: ArtifactRecord {
+                        id: row.get(0)?,
+                        run_id: row.get(1)?,
+                        name: row.get(2)?,
+                        size: row.get::<_, i64>(3)? as u64,
+                        sha256: row.get(4)?,
+                        created_at: row.get(5)?,
+                    },
+                    storage_name: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+}
+
+/// Insert or replace an artifact and return the record plus the previous
+/// storage name when an upload replaced an existing artifact.
+pub fn put_artifact(
+    store: &Store,
+    run_id: i64,
+    name: &str,
+    size: u64,
+    sha256: &str,
+    storage_name: &str,
+    now: i64,
+) -> Result<(ArtifactRecord, Option<String>), StoreError> {
+    let connection = store.lock()?;
+    let old_storage: Option<String> = connection
+        .query_row(
+            "SELECT storage_name FROM workflow_artifacts WHERE run_id = ?1 AND name = ?2",
+            params![run_id, name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    connection.execute(
+        "INSERT INTO workflow_artifacts(run_id, name, size, sha256, storage_name, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(run_id, name) DO UPDATE SET
+            size = excluded.size,
+            sha256 = excluded.sha256,
+            storage_name = excluded.storage_name,
+            created_at = excluded.created_at",
+        params![run_id, name, size as i64, sha256, storage_name, now],
+    )?;
+    let record = connection.query_row(
+        "SELECT id, run_id, name, size, sha256, created_at
+         FROM workflow_artifacts WHERE run_id = ?1 AND name = ?2",
+        params![run_id, name],
+        |row| {
+            Ok(ArtifactRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                name: row.get(2)?,
+                size: row.get::<_, i64>(3)? as u64,
+                sha256: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        },
+    )?;
+    Ok((record, old_storage))
+}
+
+/// Storage names of all artifacts attached to a repository's runs.
+pub fn artifact_storage_names_for_repo(
+    store: &Store,
+    repo_id: i64,
+) -> Result<Vec<String>, StoreError> {
+    let connection = store.lock()?;
+    let mut statement = connection.prepare(
+        "SELECT a.storage_name FROM workflow_artifacts a
+         JOIN workflow_runs r ON r.id = a.run_id
+         WHERE r.repo_id = ?1",
+    )?;
+    let rows = statement.query_map(params![repo_id], |row| row.get(0))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
+}
+
+/// Storage names of all artifacts attached to an organisation's runs.
+pub fn artifact_storage_names_for_org(
+    store: &Store,
+    org_id: i64,
+) -> Result<Vec<String>, StoreError> {
+    let connection = store.lock()?;
+    let mut statement = connection.prepare(
+        "SELECT a.storage_name FROM workflow_artifacts a
+         JOIN workflow_runs r ON r.id = a.run_id
+         JOIN repos p ON p.id = r.repo_id
+         WHERE p.org_id = ?1",
+    )?;
+    let rows = statement.query_map(params![org_id], |row| row.get(0))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
+}
+
 pub fn get_run(store: &Store, repo_id: i64, run_id: i64) -> Result<Option<RunRecord>, StoreError> {
     let connection = store.lock()?;
     let sql = format!("{RUN_SELECT} WHERE r.repo_id = ?1 AND r.id = ?2");

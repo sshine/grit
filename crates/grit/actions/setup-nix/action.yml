@@ -1,0 +1,96 @@
+name: Setup Nix
+description: Locate or install Nix and make its CLI available to later steps using standard paths and symlinks.
+inputs:
+  install:
+    description: Install Nix when it is not already present.
+    type: boolean
+    default: "true"
+  installer:
+    description: Installer to use when installing Nix (`official` or `determinate`).
+    type: string
+    default: "official"
+  extra-conf:
+    description: Optional lines appended to the user's Nix configuration file.
+    type: string
+    default: ""
+outputs:
+  nix-path:
+    description: Directory containing the selected nix executable.
+    type: string
+    value: ${{ steps.setup.outputs.nix-path }}
+  version:
+    description: Version reported by nix --version.
+    type: string
+    value: ${{ steps.setup.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: setup
+      name: Resolve Nix
+      shell: sh
+      run: |
+        nix_bin=""
+        for candidate in "$HOME/.nix-profile/bin/nix" "/nix/var/nix/profiles/default/bin/nix"; do
+          if [ -x "$candidate" ]; then
+            nix_bin="$candidate"
+            break
+          fi
+        done
+        if [ -z "$nix_bin" ] && command -v nix >/dev/null 2>&1; then
+          nix_bin=$(command -v nix)
+        fi
+        if [ -z "$nix_bin" ]; then
+          if [ "${INPUT_INSTALL:-true}" != "true" ]; then
+            echo "setup-nix: nix was not found and install is false" >&2
+            exit 1
+          fi
+          installer="${INPUT_INSTALLER:-official}"
+          case "$installer" in
+            determinate)
+              curl --proto '=https' --tlsv1.2 -fsSL https://install.determinate.systems/nix | sh -s -- install --no-confirm
+              ;;
+            official)
+              if [ "$(id -u)" = "0" ]; then
+                curl -fsSL https://nixos.org/nix/install | sh
+              else
+                curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon
+              fi
+              ;;
+            *)
+              echo "setup-nix: unsupported installer \`${installer}\` (use official or determinate)" >&2
+              exit 1
+              ;;
+          esac
+          for candidate in "$HOME/.nix-profile/bin/nix" "/nix/var/nix/profiles/default/bin/nix"; do
+            if [ -x "$candidate" ]; then
+              nix_bin="$candidate"
+              break
+            fi
+          done
+        fi
+        if [ -z "$nix_bin" ]; then
+          echo "setup-nix: Nix installation completed but no nix executable was found" >&2
+          exit 1
+        fi
+        nix_dir=$(dirname "$nix_bin")
+        if [ "$nix_dir" != "/usr/local/bin" ] && [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+          for tool in nix nix-store nix-shell nix-build nix-env nix-instantiate nix-hash nix-channel; do
+            if [ -x "$nix_dir/$tool" ]; then
+              ln -sf "$nix_dir/$tool" "/usr/local/bin/$tool"
+            fi
+          done
+        fi
+        if ! command -v nix >/dev/null 2>&1; then
+          echo "setup-nix: Nix is installed at ${nix_dir}, but /usr/local/bin is not writable and ${nix_dir} is not on PATH" >&2
+          exit 1
+        fi
+        if [ -n "${INPUT_EXTRA_CONF:-}" ]; then
+          conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nix"
+          mkdir -p "$conf_dir"
+          {
+            printf '\n# Added by Grit setup-nix\n'
+            printf '%s\n' "$INPUT_EXTRA_CONF"
+          } >> "$conf_dir/nix.conf"
+        fi
+        version=$("$nix_bin" --version)
+        printf 'nix-path=%s\nversion=%s\n' "$nix_dir" "$version" >> "$GITHUB_OUTPUT"

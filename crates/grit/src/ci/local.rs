@@ -21,10 +21,16 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::cache::{
+    CacheTransport, DEFAULT_CACHE_SCOPE, HttpCacheTransport, pack_paths, parse_paths,
+    parse_restore_keys, unpack_paths, validate_key, validate_scope,
+};
 use crate::ci::actions::{
     ActionManifest, ActionOrigin, ActionValueType, CANONICAL_CHECKOUT, ResolvedAction,
     builtin_action, canonicalize_uses, validate_action_capabilities,
 };
+use crate::ci::artifacts::{HttpArtifactTransport, download_artifact, upload_artifact};
+use crate::ci::output_files::parse_key_value_file;
 use crate::ci::protocol::{
     CancelSignal, ClaimRequest, JobAssignment, JobReport, JobStatus, LocalClaimResponse,
     LocalRunnerSpec, LogStream, REPORT_PATH, RUNNER_CANCEL_PATH, RUNNER_REGISTER_PATH,
@@ -905,6 +911,7 @@ async fn execute_job_inner<A: RunnerApi, R: CommandRunner>(
             .context("chmod git askpass helper")?;
     }
 
+    let cache_pending = std::sync::Mutex::new(Vec::<PendingLocalCache>::new());
     let mut job_outputs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut previous_success = true;
     let mut any_failure = false;
@@ -961,8 +968,9 @@ async fn execute_job_inner<A: RunnerApi, R: CommandRunner>(
             workspace: &workspace.path,
             cancel: cancel.clone(),
             shutdown,
+            cache_pending: &cache_pending,
         };
-        let result = if let Some(uses) = &step.uses {
+        let result: Result<ActionRunOutcome> = if let Some(uses) = &step.uses {
             execute_top_level_action(&runtime, step, uses, &variables).await
         } else if let Some(script) = &step.run {
             let script = interpolate(script, &variables);
@@ -990,7 +998,10 @@ async fn execute_job_inner<A: RunnerApi, R: CommandRunner>(
                     true,
                 )
                 .await
-                .map(|outcome| (outcome.exit_code, outcome.outputs))
+                .map(|outcome| ActionRunOutcome {
+                    exit_code: outcome.exit_code,
+                    outputs: outcome.outputs,
+                })
         } else {
             Err(anyhow!("step has neither `run` nor `uses`"))
         };
@@ -998,7 +1009,10 @@ async fn execute_job_inner<A: RunnerApi, R: CommandRunner>(
             || shutdown.load(Ordering::SeqCst)
             || is_cancelled(api, assignment).await;
         match result {
-            Ok((0, outputs)) if !cancelled => {
+            Ok(ActionRunOutcome {
+                exit_code: 0,
+                outputs,
+            }) if !cancelled => {
                 record_step_outputs(&mut job_outputs, step, outputs);
                 report_event(
                     api,
@@ -1013,7 +1027,9 @@ async fn execute_job_inner<A: RunnerApi, R: CommandRunner>(
                 )
                 .await;
             }
-            Ok((code, _outputs)) => {
+            Ok(ActionRunOutcome {
+                exit_code: code, ..
+            }) => {
                 let status = if cancelled {
                     StepStatus::Cancelled
                 } else {
@@ -1122,6 +1138,9 @@ async fn execute_job_inner<A: RunnerApi, R: CommandRunner>(
     } else {
         JobStatus::Success
     };
+    if status == JobStatus::Success {
+        flush_local_cache(api, assignment, config, &workspace.path, &cache_pending).await;
+    }
     let exit_code = match status {
         JobStatus::Success => 0,
         JobStatus::Cancelled => 130,
@@ -1141,6 +1160,79 @@ async fn execute_job_inner<A: RunnerApi, R: CommandRunner>(
     Ok(())
 }
 
+async fn flush_local_cache(
+    api: &dyn RunnerApi,
+    assignment: &JobAssignment,
+    config: &LocalRunnerConfig,
+    workspace: &Path,
+    pending: &std::sync::Mutex<Vec<PendingLocalCache>>,
+) {
+    let pending = std::mem::take(&mut *pending.lock().unwrap());
+    if pending.is_empty() {
+        return;
+    }
+    let transport = HttpCacheTransport::new(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new()),
+        assignment.api_url.clone(),
+        assignment.job_token.clone(),
+        assignment.org.clone(),
+        assignment.repo.clone(),
+    );
+    for save in pending {
+        let temp_path =
+            std::env::temp_dir().join(format!("grit-local-cache-{}", uuid::Uuid::new_v4()));
+        let pack_result = (|| -> Result<()> {
+            let file = std::fs::File::create(&temp_path)?;
+            let mut writer = std::io::BufWriter::new(file);
+            pack_paths(workspace, &save.paths, &mut writer).map_err(|error| anyhow!(error))?;
+            use std::io::Write as _;
+            writer.flush()?;
+            Ok(())
+        })();
+        let outcome = match pack_result {
+            Ok(()) => transport.save(&save.scope, &save.key, &temp_path).await,
+            Err(error) => Err(error.to_string()),
+        };
+        let _ = std::fs::remove_file(&temp_path);
+        match outcome {
+            Ok(entry) => {
+                report_event(
+                    api,
+                    assignment,
+                    config,
+                    ReportEvent::Log {
+                        index: Some(save.index),
+                        stream: LogStream::Stdout,
+                        line: format!(
+                            "cache saved key `{}` ({} bytes, scope `{}`)",
+                            entry.key, entry.size, entry.scope
+                        ),
+                        ts: now(),
+                    },
+                )
+                .await;
+            }
+            Err(error) => {
+                report_event(
+                    api,
+                    assignment,
+                    config,
+                    ReportEvent::Log {
+                        index: Some(save.index),
+                        stream: LogStream::Stdout,
+                        line: format!("cache save failed for key `{}`: {error}", save.key),
+                        ts: now(),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+}
+
 fn record_step_outputs(
     job_outputs: &mut BTreeMap<String, BTreeMap<String, String>>,
     step: &ResolvedStep,
@@ -1153,14 +1245,77 @@ fn record_step_outputs(
     }
 }
 
+#[derive(Default)]
 struct PodmanShellOutcome {
     exit_code: i32,
     outputs: BTreeMap<String, String>,
 }
 
+#[derive(Default)]
 struct ActionRunOutcome {
     exit_code: i32,
     outputs: BTreeMap<String, String>,
+}
+
+struct PendingLocalCache {
+    index: usize,
+    scope: String,
+    key: String,
+    paths: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct LocalCacheInputs {
+    key: String,
+    paths: Vec<String>,
+    restore_keys: Vec<String>,
+    scope: String,
+    fail_on_cache_miss: bool,
+}
+
+fn parse_local_cache_inputs(with: &BTreeMap<String, String>) -> Result<LocalCacheInputs> {
+    let key = with
+        .get("key")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("cache action requires a non-empty `key` input"))?;
+    validate_key(key).map_err(|error| anyhow!(error))?;
+    let paths = with
+        .get("path")
+        .map(|value| parse_paths(value))
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return Err(anyhow!("cache action requires a non-empty `path` input"));
+    }
+    let restore_keys = with
+        .get("restore-keys")
+        .map(|value| parse_restore_keys(value))
+        .transpose()
+        .map_err(|error| anyhow!(error))?
+        .unwrap_or_default();
+    let scope = with
+        .get("scope")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_CACHE_SCOPE);
+    validate_scope(scope).map_err(|error| anyhow!(error))?;
+    let fail_on_cache_miss = match with.get("fail-on-cache-miss").map(|value| value.trim()) {
+        None | Some("") => false,
+        Some(value) if value.eq_ignore_ascii_case("true") => true,
+        Some(value) if value.eq_ignore_ascii_case("false") => false,
+        Some(value) => {
+            return Err(anyhow!(
+                "cache `fail-on-cache-miss` must be `true` or `false`, got `{value}`"
+            ));
+        }
+    };
+    Ok(LocalCacheInputs {
+        key: key.to_string(),
+        paths,
+        restore_keys,
+        scope: scope.to_string(),
+        fail_on_cache_miss,
+    })
 }
 
 struct ActionRuntime<'a> {
@@ -1172,6 +1327,7 @@ struct ActionRuntime<'a> {
     workspace: &'a Path,
     cancel: Arc<AtomicBool>,
     shutdown: &'a AtomicBool,
+    cache_pending: &'a std::sync::Mutex<Vec<PendingLocalCache>>,
 }
 
 impl ActionRuntime<'_> {
@@ -1310,7 +1466,7 @@ async fn execute_top_level_action(
     step: &ResolvedStep,
     uses: &str,
     variables: &BTreeMap<String, String>,
-) -> Result<(i32, BTreeMap<String, String>)> {
+) -> Result<ActionRunOutcome> {
     let action = lookup_action(runtime.assignment, uses)?;
     if action.manifest.privileged && !runtime.assignment.allow_privileged_actions {
         bail!(
@@ -1342,7 +1498,7 @@ async fn execute_top_level_action(
             .unwrap_or_default(),
     );
     let env = action_base_env(runtime.runner, runtime.assignment, step, variables);
-    let outcome = execute_action(
+    execute_action(
         runtime,
         &action,
         inputs,
@@ -1352,8 +1508,7 @@ async fn execute_top_level_action(
         step.index,
         0,
     )
-    .await?;
-    Ok((outcome.exit_code, outcome.outputs))
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1388,22 +1543,178 @@ fn execute_action<'a>(
         let builtin = action.manifest.runs.using == "builtin";
         if builtin {
             let builtin_name = action.manifest.runs.builtin.as_deref().unwrap_or("");
-            if builtin_name != "checkout" {
-                bail!(
+            let mut runtime_outputs = BTreeMap::new();
+            match builtin_name {
+                "checkout" => {
+                    perform_checkout_action(
+                        runtime,
+                        parent_step_index,
+                        &inputs,
+                        working_directory,
+                        Some(token.as_str()),
+                    )
+                    .await?;
+                }
+                "cache" => {
+                    let resolved_inputs: BTreeMap<String, String> = inputs
+                        .iter()
+                        .map(|(key, value)| (key.clone(), interpolate(value, &action_vars)))
+                        .collect();
+                    let cache_inputs = parse_local_cache_inputs(&resolved_inputs)?;
+                    let transport = HttpCacheTransport::new(
+                        reqwest::Client::builder()
+                            .timeout(Duration::from_secs(600))
+                            .build()
+                            .unwrap_or_else(|_| reqwest::Client::new()),
+                        runtime.assignment.api_url.clone(),
+                        runtime.assignment.job_token.clone(),
+                        runtime.assignment.org.clone(),
+                        runtime.assignment.repo.clone(),
+                    );
+                    let temp_path = std::env::temp_dir()
+                        .join(format!("grit-local-cache-{}", uuid::Uuid::new_v4()));
+                    let restored = transport
+                        .restore(
+                            &cache_inputs.scope,
+                            &cache_inputs.key,
+                            &cache_inputs.restore_keys,
+                            &temp_path,
+                        )
+                        .await
+                        .map_err(|error| anyhow!("restore cache: {error}"))?;
+                    let mut cache_hit = false;
+                    if let Some(restored) = restored {
+                        cache_hit = restored.key == cache_inputs.key;
+                        let file = std::fs::File::open(&temp_path).with_context(|| {
+                            format!("open downloaded cache archive {}", temp_path.display())
+                        })?;
+                        let mut reader = std::io::BufReader::new(file);
+                        unpack_paths(&mut reader, runtime.workspace)
+                            .map_err(|error| anyhow!("unpack cache archive: {error}"))?;
+                        report_event(
+                            runtime.api,
+                            runtime.assignment,
+                            runtime.config,
+                            ReportEvent::Log {
+                                index: Some(parent_step_index),
+                                stream: LogStream::Stdout,
+                                line: format!(
+                                    "cache hit: restored key `{}` (requested `{}`, scope `{}`)",
+                                    restored.key, cache_inputs.key, restored.scope
+                                ),
+                                ts: now(),
+                            },
+                        )
+                        .await;
+                    } else if cache_inputs.fail_on_cache_miss {
+                        let _ = std::fs::remove_file(&temp_path);
+                        bail!(
+                            "cache miss for key `{}` in scope `{}` and fail-on-cache-miss is true",
+                            cache_inputs.key,
+                            cache_inputs.scope
+                        );
+                    } else {
+                        report_event(
+                            runtime.api,
+                            runtime.assignment,
+                            runtime.config,
+                            ReportEvent::Log {
+                                index: Some(parent_step_index),
+                                stream: LogStream::Stdout,
+                                line: format!(
+                                    "cache miss for key `{}` (scope `{}`)",
+                                    cache_inputs.key, cache_inputs.scope
+                                ),
+                                ts: now(),
+                            },
+                        )
+                        .await;
+                    }
+                    let _ = std::fs::remove_file(&temp_path);
+                    runtime
+                        .cache_pending
+                        .lock()
+                        .unwrap()
+                        .push(PendingLocalCache {
+                            index: parent_step_index,
+                            scope: cache_inputs.scope,
+                            key: cache_inputs.key,
+                            paths: cache_inputs.paths,
+                        });
+                    runtime_outputs.insert("cache-hit".to_string(), cache_hit.to_string());
+                }
+                "upload-artifact" | "download-artifact" => {
+                    let resolved_inputs: BTreeMap<String, String> = inputs
+                        .iter()
+                        .map(|(key, value)| (key.clone(), interpolate(value, &action_vars)))
+                        .collect();
+                    let transport = HttpArtifactTransport::from_runner(
+                        runtime.assignment.api_url.clone(),
+                        runtime.assignment.job_token.clone(),
+                    );
+                    let outcome = if builtin_name == "upload-artifact" {
+                        upload_artifact(&transport, runtime.workspace, &resolved_inputs).await
+                    } else {
+                        download_artifact(&transport, runtime.workspace, &resolved_inputs).await
+                    }
+                    .map_err(|error| anyhow!(error))?;
+                    for message in outcome.messages {
+                        report_event(
+                            runtime.api,
+                            runtime.assignment,
+                            runtime.config,
+                            ReportEvent::Log {
+                                index: Some(parent_step_index),
+                                stream: LogStream::Stdout,
+                                line: message,
+                                ts: now(),
+                            },
+                        )
+                        .await;
+                    }
+                    runtime_outputs = outcome.outputs;
+                }
+                "release" | "gh-release" => {
+                    let resolved_inputs: BTreeMap<String, String> = inputs
+                        .iter()
+                        .map(|(key, value)| (key.clone(), interpolate(value, &action_vars)))
+                        .collect();
+                    let fallback_tag = runtime.assignment.ref_name.strip_prefix("refs/tags/");
+                    let outcome = crate::ci::run_release(
+                        &runtime.assignment.api_url,
+                        &runtime.assignment.job_token,
+                        &runtime.assignment.org,
+                        &runtime.assignment.repo,
+                        runtime.workspace,
+                        &resolved_inputs,
+                        fallback_tag,
+                    )
+                    .await
+                    .map_err(|error| anyhow!(error))?;
+                    for message in outcome.messages {
+                        report_event(
+                            runtime.api,
+                            runtime.assignment,
+                            runtime.config,
+                            ReportEvent::Log {
+                                index: Some(parent_step_index),
+                                stream: LogStream::Stdout,
+                                line: message,
+                                ts: now(),
+                            },
+                        )
+                        .await;
+                    }
+                    runtime_outputs = outcome.outputs;
+                }
+                other => bail!(
                     "unsupported built-in action `{}` for `{}`",
-                    builtin_name,
+                    other,
                     action.reference
-                );
+                ),
             }
-            perform_checkout_action(
-                runtime,
-                parent_step_index,
-                &inputs,
-                working_directory,
-                Some(token.as_str()),
-            )
-            .await?;
-            let outputs = evaluate_action_outputs(&action.manifest, &action_vars)?;
+            let outputs =
+                evaluate_builtin_outputs(&action.manifest, &action_vars, &runtime_outputs)?;
             return Ok(ActionRunOutcome {
                 exit_code: 0,
                 outputs,
@@ -1430,9 +1741,7 @@ fn execute_action<'a>(
                     variables.insert(format!("steps.{id}.outputs.{key}"), value.clone());
                 }
             }
-            let step_result: Result<(i32, BTreeMap<String, String>)> = if let Some(script) =
-                &step.run
-            {
+            let step_result: Result<ActionRunOutcome> = if let Some(script) = &step.run {
                 let mut env = base_env.clone();
                 for (key, value) in &input_env {
                     env.insert(key.clone(), value.clone());
@@ -1462,7 +1771,10 @@ fn execute_action<'a>(
                         true,
                     )
                     .await
-                    .map(|outcome| (outcome.exit_code, outcome.outputs))
+                    .map(|outcome| ActionRunOutcome {
+                        exit_code: outcome.exit_code,
+                        outputs: outcome.outputs,
+                    })
             } else if let Some(uses) = &step.uses {
                 let nested = lookup_action(runtime.assignment, uses)?;
                 if nested.manifest.privileged && !runtime.assignment.allow_privileged_actions {
@@ -1489,7 +1801,7 @@ fn execute_action<'a>(
                     Some(path) => working_directory.join(interpolate(path, &variables)),
                     None => working_directory.to_path_buf(),
                 };
-                let outcome = execute_action(
+                execute_action(
                     runtime,
                     &nested,
                     nested_inputs,
@@ -1499,8 +1811,7 @@ fn execute_action<'a>(
                     parent_step_index,
                     depth + 1,
                 )
-                .await?;
-                Ok((outcome.exit_code, outcome.outputs))
+                .await
             } else {
                 Err(anyhow!(
                     "action `{}` step {} has neither `run` nor `uses`",
@@ -1509,12 +1820,17 @@ fn execute_action<'a>(
                 ))
             };
             match step_result {
-                Ok((0, outputs)) => {
+                Ok(ActionRunOutcome {
+                    exit_code: 0,
+                    outputs,
+                }) => {
                     if let Some(id) = &step.id {
                         step_outputs.insert(id.clone(), outputs);
                     }
                 }
-                Ok((code, _)) => {
+                Ok(ActionRunOutcome {
+                    exit_code: code, ..
+                }) => {
                     if runtime.cancelled().await {
                         return Ok(ActionRunOutcome {
                             exit_code: 130,
@@ -1604,6 +1920,29 @@ fn evaluate_action_outputs(
     let mut outputs = BTreeMap::new();
     for (name, output) in &manifest.outputs {
         let raw = interpolate(&output.value, variables);
+        let value = output.value_type.normalize(&raw).map_err(|error| {
+            anyhow!(
+                "output `{name}` has invalid {} value {error}",
+                type_name(output.value_type)
+            )
+        })?;
+        outputs.insert(name.clone(), value);
+    }
+    Ok(outputs)
+}
+
+fn evaluate_builtin_outputs(
+    manifest: &ActionManifest,
+    variables: &BTreeMap<String, String>,
+    runtime_outputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut outputs = BTreeMap::new();
+    for (name, output) in &manifest.outputs {
+        let raw = match runtime_outputs.get(name) {
+            Some(value) => value.clone(),
+            None if output.value.contains("outputs.") => String::new(),
+            None => interpolate(&output.value, variables),
+        };
         let value = output.value_type.normalize(&raw).map_err(|error| {
             anyhow!(
                 "output `{name}` has invalid {} value {error}",
@@ -1717,14 +2056,21 @@ async fn perform_checkout_action(
         .await?;
     }
     let depth = inputs.get("fetch-depth").map(String::as_str).unwrap_or("1");
+    let requested_ref = inputs
+        .get("ref")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let custom_ref = requested_ref.is_some_and(|value| value != runtime.assignment.ref_name);
+    let ref_to_fetch = requested_ref.unwrap_or(runtime.assignment.ref_name.as_str());
     let mut fetch = vec!["fetch", "--no-tags"];
     if depth != "0" {
         fetch.push("--depth");
         fetch.push(depth);
     }
     fetch.push("origin");
-    fetch.push(runtime.assignment.ref_name.as_str());
-    if run_git(
+    fetch.push(ref_to_fetch);
+    let fetch_result = run_git(
         runtime,
         step_index,
         &directory,
@@ -1732,9 +2078,8 @@ async fn perform_checkout_action(
         &fetch,
         token_override,
     )
-    .await
-    .is_err()
-    {
+    .await;
+    if fetch_result.is_err() && !custom_ref {
         run_git(
             runtime,
             step_index,
@@ -1749,23 +2094,36 @@ async fn perform_checkout_action(
             token_override,
         )
         .await?;
+    } else {
+        fetch_result?;
     }
-    if run_git(
-        runtime,
-        step_index,
-        &directory,
-        &askpass,
-        &[
-            "checkout",
-            "-q",
-            "--detach",
-            runtime.assignment.commit_sha.as_str(),
-        ],
-        token_override,
-    )
-    .await
-    .is_err()
-    {
+    let checkout = if custom_ref {
+        run_git(
+            runtime,
+            step_index,
+            &directory,
+            &askpass,
+            &["checkout", "-q", "--detach", "FETCH_HEAD"],
+            token_override,
+        )
+        .await
+    } else {
+        run_git(
+            runtime,
+            step_index,
+            &directory,
+            &askpass,
+            &[
+                "checkout",
+                "-q",
+                "--detach",
+                runtime.assignment.commit_sha.as_str(),
+            ],
+            token_override,
+        )
+        .await
+    };
+    if checkout.is_err() {
         run_git(
             runtime,
             step_index,
@@ -1824,45 +2182,7 @@ async fn run_git(
 }
 
 fn parse_output_file(path: &Path) -> BTreeMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let mut outputs = BTreeMap::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index].trim_end_matches('\r');
-        index += 1;
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((key, delimiter)) = line.split_once("<<") {
-            let key = key.trim();
-            if key.is_empty() {
-                continue;
-            }
-            let delimiter = delimiter.trim();
-            let mut value = String::new();
-            while index < lines.len() {
-                let next = lines[index].trim_end_matches('\r');
-                index += 1;
-                if next == delimiter {
-                    break;
-                }
-                if !value.is_empty() {
-                    value.push('\n');
-                }
-                value.push_str(next);
-            }
-            outputs.insert(key.to_string(), value);
-        } else if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            if !key.is_empty() {
-                outputs.insert(key.to_string(), value.to_string());
-            }
-        }
-    }
-    outputs
+    parse_key_value_file(path)
 }
 
 #[allow(clippy::too_many_arguments)]

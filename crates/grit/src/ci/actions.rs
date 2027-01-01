@@ -30,11 +30,65 @@ pub const CANONICAL_ECHO: &str = "grit/echo@v1";
 pub const CANONICAL_CACHE: &str = "grit/cache@v1";
 /// Canonical reference for Grit's built-in optimized Nix cache action.
 pub const CANONICAL_NIX_CACHE: &str = "grit/nix-cache@v1";
+/// Canonical reference for the built-in artifact upload action.
+pub const CANONICAL_UPLOAD_ARTIFACT: &str = "grit/upload-artifact@v1";
+/// Canonical reference for the built-in artifact download action.
+pub const CANONICAL_DOWNLOAD_ARTIFACT: &str = "grit/download-artifact@v1";
+/// Canonical reference for the built-in Cargo cache action.
+pub const CANONICAL_RUST_CACHE: &str = "grit/rust-cache@v1";
+/// Canonical reference for the built-in Nix setup action.
+pub const CANONICAL_SETUP_NIX: &str = "grit/setup-nix@v1";
+/// Canonical reference for the built-in Grit release action.
+pub const CANONICAL_RELEASE: &str = "grit/release@v1";
+/// Canonical reference for the built-in softprops-inspired release action.
+pub const CANONICAL_GH_RELEASE: &str = "grit/gh-release@v1";
 
 const CHECKOUT_MANIFEST: &str = include_str!("../../actions/checkout/action.yml");
 const ECHO_MANIFEST: &str = include_str!("../../actions/echo/action.yml");
 const CACHE_MANIFEST: &str = include_str!("../../actions/cache/action.yml");
 const NIX_CACHE_MANIFEST: &str = include_str!("../../actions/nix-cache/action.yml");
+const UPLOAD_ARTIFACT_MANIFEST: &str = include_str!("../../actions/upload-artifact/action.yml");
+const DOWNLOAD_ARTIFACT_MANIFEST: &str = include_str!("../../actions/download-artifact/action.yml");
+const RUST_CACHE_MANIFEST: &str = include_str!("../../actions/rust-cache/action.yml");
+const SETUP_NIX_MANIFEST: &str = include_str!("../../actions/setup-nix/action.yml");
+const RELEASE_MANIFEST: &str = include_str!("../../actions/release/action.yml");
+const GH_RELEASE_MANIFEST: &str = include_str!("../../actions/gh-release/action.yml");
+
+/// The default `actions/` catalog: repository name, canonical runtime
+/// reference and embedded manifest.
+const BUILTIN_CATALOG: &[(&str, &str, &str)] = &[
+    ("checkout", CANONICAL_CHECKOUT, CHECKOUT_MANIFEST),
+    ("echo", CANONICAL_ECHO, ECHO_MANIFEST),
+    ("cache", CANONICAL_CACHE, CACHE_MANIFEST),
+    ("nix-cache", CANONICAL_NIX_CACHE, NIX_CACHE_MANIFEST),
+    (
+        "upload-artifact",
+        CANONICAL_UPLOAD_ARTIFACT,
+        UPLOAD_ARTIFACT_MANIFEST,
+    ),
+    (
+        "download-artifact",
+        CANONICAL_DOWNLOAD_ARTIFACT,
+        DOWNLOAD_ARTIFACT_MANIFEST,
+    ),
+    ("rust-cache", CANONICAL_RUST_CACHE, RUST_CACHE_MANIFEST),
+    ("setup-nix", CANONICAL_SETUP_NIX, SETUP_NIX_MANIFEST),
+    ("release", CANONICAL_RELEASE, RELEASE_MANIFEST),
+    ("gh-release", CANONICAL_GH_RELEASE, GH_RELEASE_MANIFEST),
+];
+
+const BUILTIN_NAMES: &[&str] = &[
+    "checkout",
+    "echo",
+    "cache",
+    "nix-cache",
+    "upload-artifact",
+    "download-artifact",
+    "rust-cache",
+    "setup-nix",
+    "release",
+    "gh-release",
+];
 
 /// A parsed Grit action reference `org/repo[/path]@ref`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,24 +222,20 @@ pub fn canonicalize_action_reference(raw: &str) -> Result<Option<String>, String
             "unknown built-in action `{raw}`: built-in actions live directly under `actions/` or `grit/` (found extra path `{path}`)"
         ));
     }
-    match action.repo.as_str() {
-        "checkout" => Ok(Some(CANONICAL_CHECKOUT.to_string())),
-        "echo" => {
-            if major_version(&action.version) == Some(1) {
-                Ok(Some(CANONICAL_ECHO.to_string()))
-            } else {
-                Err(format!(
+    for (repo, canonical, _) in BUILTIN_CATALOG {
+        if action.repo == *repo {
+            if *repo == "echo" && major_version(&action.version) != Some(1) {
+                return Err(format!(
                     "unknown version `{}` for built-in action `{raw}`: built-in `echo` is available at `v1`",
                     action.version
-                ))
+                ));
             }
+            return Ok(Some((*canonical).to_string()));
         }
-        "cache" => Ok(Some(CANONICAL_CACHE.to_string())),
-        "nix-cache" => Ok(Some(CANONICAL_NIX_CACHE.to_string())),
-        _ => Err(format!(
-            "unknown built-in action `{raw}`: built-in actions are `actions/checkout`, `actions/echo`, `actions/cache` and `actions/nix-cache` (aliases under `grit/`); other actions are not fetched from a marketplace"
-        )),
     }
+    Err(format!(
+        "unknown built-in action `{raw}`: the default `actions/` catalog includes checkout, cache, nix-cache, upload-artifact, download-artifact, rust-cache, setup-nix, release, gh-release and echo (aliases under `grit/`); other actions are not fetched from a marketplace"
+    ))
 }
 
 /// Canonicalize a workflow or composite `uses:` value.
@@ -579,7 +629,7 @@ pub fn parse_action_manifest(source: &str, yaml: &str) -> Result<ActionManifest,
                     "action manifest `{source}`: `runs.using: builtin` requires `runs.builtin`"
                 ));
             };
-            if !matches!(builtin, "checkout" | "echo" | "cache" | "nix-cache") {
+            if !BUILTIN_NAMES.contains(&builtin) {
                 return Err(format!(
                     "action manifest `{source}`: unknown built-in `{builtin}`"
                 ));
@@ -716,14 +766,10 @@ fn is_safe_identifier(value: &str) -> bool {
 static BUILTIN_MANIFESTS: LazyLock<Result<BTreeMap<String, ActionManifest>, String>> =
     LazyLock::new(|| {
         let mut manifests = BTreeMap::new();
-        let checkout = parse_action_manifest("builtin:grit/checkout", CHECKOUT_MANIFEST)?;
-        manifests.insert(CANONICAL_CHECKOUT.to_string(), checkout);
-        let echo = parse_action_manifest("builtin:grit/echo", ECHO_MANIFEST)?;
-        manifests.insert(CANONICAL_ECHO.to_string(), echo);
-        let cache = parse_action_manifest("builtin:grit/cache", CACHE_MANIFEST)?;
-        manifests.insert(CANONICAL_CACHE.to_string(), cache);
-        let nix_cache = parse_action_manifest("builtin:grit/nix-cache", NIX_CACHE_MANIFEST)?;
-        manifests.insert(CANONICAL_NIX_CACHE.to_string(), nix_cache);
+        for (repo, canonical, source) in BUILTIN_CATALOG {
+            let manifest = parse_action_manifest(&format!("builtin:grit/{repo}"), source)?;
+            manifests.insert((*canonical).to_string(), manifest);
+        }
         Ok(manifests)
     });
 
@@ -1003,7 +1049,7 @@ mod tests {
                 "expected `{raw}` to be rejected"
             );
         }
-        assert!(canonicalize_uses("actions/setup-node@v4").is_err());
+        assert!(canonicalize_uses("actions/unknown@v4").is_err());
         assert!(canonicalize_uses("grit/unknown@v1").is_err());
         assert!(canonicalize_uses("actions/checkout/sub@v4").is_err());
         assert!(canonicalize_uses("actions/echo@v2").is_err());
@@ -1014,6 +1060,25 @@ mod tests {
         let manifests = builtin_manifests().unwrap();
         assert!(manifests.contains_key(CANONICAL_CHECKOUT));
         assert!(manifests.contains_key(CANONICAL_ECHO));
+        for (_, canonical, _) in BUILTIN_CATALOG {
+            assert!(
+                manifests.contains_key(*canonical),
+                "missing manifest for {canonical}"
+            );
+        }
+        assert_eq!(
+            canonicalize_uses("actions/upload-artifact@v4").unwrap(),
+            CANONICAL_UPLOAD_ARTIFACT
+        );
+        assert_eq!(
+            canonicalize_uses("actions/rust-cache@v1").unwrap(),
+            CANONICAL_RUST_CACHE
+        );
+        assert_eq!(
+            canonicalize_uses("actions/setup-nix@v1").unwrap(),
+            CANONICAL_SETUP_NIX
+        );
+        assert!(canonicalize_uses("actions/setup-node@v4").is_err());
         let checkout = &manifests[CANONICAL_CHECKOUT];
         assert!(checkout.is_builtin_checkout());
         assert_eq!(
@@ -1034,6 +1099,44 @@ mod tests {
             echo.outputs["message"].value,
             "${{ steps.print.outputs.message }}"
         );
+    }
+
+    #[test]
+    fn builtin_composite_scripts_have_valid_shell_syntax() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let manifests = builtin_manifests().unwrap();
+        for (reference, manifest) in manifests {
+            let Some(steps) = manifest.composite_steps() else {
+                continue;
+            };
+            for (index, step) in steps.iter().enumerate() {
+                let Some(script) = step.run.as_deref() else {
+                    continue;
+                };
+                let shell = step.shell.as_deref().unwrap_or("sh");
+                let program = if shell == "bash" { "bash" } else { "sh" };
+                let mut child = Command::new(program)
+                    .arg("-n")
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap_or_else(|error| panic!("spawn {program} -n for {reference}: {error}"));
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{reference} step {} has invalid {program} syntax: {}",
+                    index + 1,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
     }
 
     #[test]

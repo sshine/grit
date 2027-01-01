@@ -275,6 +275,18 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS cache_entries_repo_scope
                 ON cache_entries(repo_id, scope);
+            CREATE TABLE IF NOT EXISTS workflow_artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                storage_name TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                UNIQUE(run_id, name)
+            );
+            CREATE INDEX IF NOT EXISTS workflow_artifacts_run
+                ON workflow_artifacts(run_id);
             CREATE TABLE IF NOT EXISTS repo_commits (
                 repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
                 commit_id TEXT NOT NULL,

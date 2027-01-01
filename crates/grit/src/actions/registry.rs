@@ -263,260 +263,155 @@ impl ActionRegistry for InMemoryRegistry {
     }
 }
 
+/// Releases published for each default action in the core registry. GitHub
+/// compatibility majors keep existing workflow references resolving while every
+/// built-in also has a Grit-native `v1` release.
+const BUILTIN_RELEASE_SERIES: &[(&str, &[&str])] = &[
+    ("checkout", &["1.0.0", "4.0.0", "4.1.0", "4.1.2", "4.2.0"]),
+    ("cache", &["1.0.0", "4.0.0", "4.1.0", "4.2.0"]),
+    ("nix-cache", &["1.0.0"]),
+    ("upload-artifact", &["1.0.0", "4.0.0"]),
+    ("download-artifact", &["1.0.0", "4.0.0"]),
+    ("rust-cache", &["1.0.0"]),
+    ("setup-nix", &["1.0.0"]),
+    ("release", &["1.0.0"]),
+    ("gh-release", &["1.0.0"]),
+    ("echo", &["1.0.0"]),
+];
+
+fn convert_builtin_manifest(
+    repo: &str,
+    runtime: &crate::ci::actions::ActionManifest,
+) -> ActionManifest {
+    use crate::actions::manifest::ManifestStep;
+
+    let mut inputs = BTreeMap::new();
+    for (name, input) in &runtime.inputs {
+        let input_type = match input.value_type {
+            crate::ci::actions::ActionValueType::String => InputType::String,
+            crate::ci::actions::ActionValueType::Number => InputType::Number,
+            crate::ci::actions::ActionValueType::Boolean => InputType::Boolean,
+        };
+        let default = input.default.as_ref().map(|raw| match input_type {
+            InputType::String => serde_json::Value::String(raw.clone()),
+            InputType::Number => raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(serde_json::Value::Number)
+                .unwrap_or_else(|| serde_json::Value::String(raw.clone())),
+            InputType::Boolean => serde_json::Value::Bool(raw.trim().eq_ignore_ascii_case("true")),
+        });
+        inputs.insert(
+            name.clone(),
+            InputSpec {
+                input_type,
+                required: input.required,
+                default,
+                description: input.description.clone(),
+            },
+        );
+    }
+    let mut outputs = BTreeMap::new();
+    for (name, output) in &runtime.outputs {
+        let output_type = match output.value_type {
+            crate::ci::actions::ActionValueType::String => InputType::String,
+            crate::ci::actions::ActionValueType::Number => InputType::Number,
+            crate::ci::actions::ActionValueType::Boolean => InputType::Boolean,
+        };
+        outputs.insert(
+            name.clone(),
+            OutputSpec {
+                output_type,
+                description: output.description.clone(),
+            },
+        );
+    }
+    let runs = match runtime.runs.using.as_str() {
+        "builtin" => ActionRuns::builtin(
+            runtime
+                .runs
+                .builtin
+                .clone()
+                .unwrap_or_else(|| repo.to_string()),
+        ),
+        _ => ActionRuns::composite(
+            runtime
+                .runs
+                .steps
+                .iter()
+                .map(|step| ManifestStep {
+                    name: step.name.clone(),
+                    id: step.id.clone(),
+                    run: step.run.clone(),
+                    uses: step.uses.clone(),
+                    with: step.with.clone(),
+                    env: step.env.clone(),
+                    shell: step.shell.clone(),
+                    working_directory: step.working_directory.clone(),
+                })
+                .collect(),
+        ),
+    };
+    ActionManifest {
+        name: repo.to_string(),
+        description: runtime
+            .description
+            .clone()
+            .or_else(|| Some(runtime.name.clone())),
+        inputs,
+        outputs,
+        runs,
+        privileged: runtime.privileged,
+        archived: false,
+        deprecated: None,
+    }
+}
+
 /// Build the content-addressed registry of built-in Grit Actions.
+///
+/// All default `actions/*` manifests are embedded once in
+/// `crate::ci::actions`; the core registry converts those manifests into its
+/// `action.toml`-style representation so planning and runtime stay aligned.
 pub fn builtin_registry() -> InMemoryRegistry {
     let mut registry = InMemoryRegistry::new();
-    for (version, tag) in [
-        ("1.0.0", "v1.0.0"),
-        ("4.0.0", "v4.0.0"),
-        ("4.1.0", "v4.1.0"),
-        ("4.1.2", "v4.1.2"),
-        ("4.2.0", "v4.2.0"),
-    ] {
-        let version_value = SemVer::parse(version).expect("builtin SemVer");
-        let manifest = checkout_manifest();
-        let mut files = BTreeMap::new();
-        files.insert(
-            "builtin".to_string(),
-            format!("{BUILTIN_CHECKOUT}@{version_value}"),
-        );
-        let content = ActionContent { manifest, files };
-        registry
-            .publish(
-                ActionId::parse(BUILTIN_CHECKOUT).expect("builtin action id"),
-                version_value,
-                tag,
-                content,
-            )
-            .expect("builtin checkout release");
-    }
-    for (version, tag) in [
-        ("1.0.0", "v1.0.0"),
-        ("4.0.0", "v4.0.0"),
-        ("4.1.0", "v4.1.0"),
-        ("4.2.0", "v4.2.0"),
-    ] {
-        let version_value = SemVer::parse(version).expect("builtin SemVer");
-        let manifest = cache_manifest();
-        let mut files = BTreeMap::new();
-        files.insert(
-            "builtin".to_string(),
-            format!("{BUILTIN_CACHE}@{version_value}"),
-        );
-        let content = ActionContent { manifest, files };
-        registry
-            .publish(
-                ActionId::parse(BUILTIN_CACHE).expect("builtin action id"),
-                version_value,
-                tag,
-                content,
-            )
-            .expect("builtin cache release");
-    }
-    {
-        let version_value = SemVer::parse("1.0.0").expect("builtin SemVer");
-        let manifest = nix_cache_manifest();
-        let mut files = BTreeMap::new();
-        files.insert(
-            "builtin".to_string(),
-            format!("{BUILTIN_NIX_CACHE}@{version_value}"),
-        );
-        let content = ActionContent { manifest, files };
-        registry
-            .publish(
-                ActionId::parse(BUILTIN_NIX_CACHE).expect("builtin action id"),
-                version_value,
-                "v1.0.0",
-                content,
-            )
-            .expect("builtin nix-cache release");
-    }
-    // Legacy Grit CI canonicalized built-ins to `grit/<name>@v1`; keep those
-    // spellings working through compatibility mappings to the actions/ ids.
-    for (from, to) in [
-        ("grit/checkout", BUILTIN_CHECKOUT),
-        ("grit/cache", BUILTIN_CACHE),
-        ("grit/nix-cache", BUILTIN_NIX_CACHE),
-    ] {
+    let runtime = crate::ci::actions::builtin_manifests()
+        .expect("embedded built-in action manifests must parse");
+    for (repo, versions) in BUILTIN_RELEASE_SERIES {
+        let canonical = format!("grit/{repo}@v1");
+        let runtime_manifest = runtime
+            .get(&canonical)
+            .unwrap_or_else(|| panic!("missing runtime built-in manifest for {canonical}"));
+        let manifest = convert_builtin_manifest(repo, runtime_manifest);
+        let action = ActionId::parse(&format!("actions/{repo}")).expect("builtin action id");
+        for version in *versions {
+            let version_value = SemVer::parse(version).expect("builtin SemVer");
+            let mut files = BTreeMap::new();
+            files.insert(
+                "builtin".to_string(),
+                format!("actions/{repo}@{version_value}"),
+            );
+            let content = ActionContent {
+                manifest: manifest.clone(),
+                files,
+            };
+            registry
+                .publish(
+                    action.clone(),
+                    version_value,
+                    format!("v{version}"),
+                    content,
+                )
+                .expect("builtin action release");
+        }
         registry.set_alias(ActionAlias {
-            from: ActionId::parse(from).expect("legacy builtin id"),
-            to: ActionId::parse(to).expect("builtin action id"),
+            from: ActionId::parse(&format!("grit/{repo}")).expect("legacy builtin id"),
+            to: action,
             kind: AliasKind::Compatibility,
         });
     }
     registry
-}
-
-fn string_input(required: bool, default: Option<&str>, description: &str) -> InputSpec {
-    InputSpec {
-        input_type: InputType::String,
-        required,
-        default: default.map(|value| serde_json::json!(value)),
-        description: Some(description.to_string()),
-    }
-}
-
-fn cache_manifest() -> ActionManifest {
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        "key".to_string(),
-        string_input(true, None, "Exact cache key to restore and save"),
-    );
-    inputs.insert(
-        "path".to_string(),
-        string_input(
-            true,
-            None,
-            "Newline-separated files or directories to archive",
-        ),
-    );
-    inputs.insert(
-        "restore-keys".to_string(),
-        string_input(
-            false,
-            Some(""),
-            "Newline-separated key prefixes tried when the exact key misses",
-        ),
-    );
-    inputs.insert(
-        "scope".to_string(),
-        string_input(false, Some("default"), "Logical cache scope namespace"),
-    );
-    inputs.insert(
-        "fail-on-cache-miss".to_string(),
-        InputSpec {
-            input_type: InputType::Boolean,
-            required: false,
-            default: Some(serde_json::json!(false)),
-            description: Some(
-                "Fail the step when neither the exact key nor a restore-key prefix matches"
-                    .to_string(),
-            ),
-        },
-    );
-    ActionManifest {
-        name: "cache".to_string(),
-        description: Some(
-            "Restore and save paths in the repository cache keyed by a deterministic key"
-                .to_string(),
-        ),
-        inputs,
-        outputs: BTreeMap::new(),
-        runs: ActionRuns::builtin("cache"),
-        privileged: false,
-        archived: false,
-        deprecated: None,
-    }
-}
-
-fn nix_cache_manifest() -> ActionManifest {
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        "key".to_string(),
-        string_input(
-            false,
-            None,
-            "Override the cache key derived automatically from flake.lock",
-        ),
-    );
-    inputs.insert(
-        "restore-keys".to_string(),
-        string_input(
-            false,
-            None,
-            "Newline-separated key prefixes; defaults to the Nix system prefix",
-        ),
-    );
-    inputs.insert(
-        "path".to_string(),
-        string_input(false, Some("/nix/store"), "Nix store paths to archive"),
-    );
-    inputs.insert(
-        "flake-lock".to_string(),
-        string_input(
-            false,
-            Some("flake.lock"),
-            "Path to the flake.lock file used to derive the key",
-        ),
-    );
-    inputs.insert(
-        "system".to_string(),
-        string_input(false, None, "Nix system string included in derived keys"),
-    );
-    inputs.insert(
-        "scope".to_string(),
-        string_input(false, Some("nix-cache"), "Logical cache scope namespace"),
-    );
-    inputs.insert(
-        "prune".to_string(),
-        string_input(
-            false,
-            Some("keep=5"),
-            "Prune policy after save: off, or keep=N, max-age=DAYS and max-bytes=N",
-        ),
-    );
-    ActionManifest {
-        name: "nix-cache".to_string(),
-        description: Some(
-            "Restore and save the Nix store through the repository cache, deriving keys from flake.lock"
-                .to_string(),
-        ),
-        inputs,
-        outputs: BTreeMap::new(),
-        runs: ActionRuns::builtin("nix-cache"),
-        privileged: false,
-        archived: false,
-        deprecated: None,
-    }
-}
-
-fn checkout_manifest() -> ActionManifest {
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        "ref".to_string(),
-        InputSpec {
-            input_type: InputType::String,
-            required: false,
-            default: None,
-            description: Some("Git ref to check out; defaults to the workflow ref".to_string()),
-        },
-    );
-    inputs.insert(
-        "path".to_string(),
-        InputSpec {
-            input_type: InputType::String,
-            required: false,
-            default: Some(serde_json::json!(".")),
-            description: Some("Relative path to check out into".to_string()),
-        },
-    );
-    inputs.insert(
-        "fetch-depth".to_string(),
-        InputSpec {
-            input_type: InputType::Number,
-            required: false,
-            default: Some(serde_json::json!(1)),
-            description: Some("Number of commits to fetch; 0 fetches full history".to_string()),
-        },
-    );
-    let mut outputs = BTreeMap::new();
-    outputs.insert(
-        "commit".to_string(),
-        OutputSpec {
-            output_type: InputType::String,
-            description: Some("Checked out commit SHA".to_string()),
-        },
-    );
-    ActionManifest {
-        name: "checkout".to_string(),
-        description: Some("Check out a repository at a ref".to_string()),
-        inputs,
-        outputs,
-        runs: ActionRuns::builtin("checkout"),
-        privileged: false,
-        archived: false,
-        deprecated: None,
-    }
 }
 
 /// Compatibility aliases for old built-in spellings, exposed for registries
@@ -525,15 +420,15 @@ pub fn compatibility_alias(action: &ActionId) -> Option<ActionAlias> {
     if action.org != "grit" || !action.path.is_empty() {
         return None;
     }
-    let target = match action.repo.as_str() {
-        "checkout" => BUILTIN_CHECKOUT,
-        "cache" => BUILTIN_CACHE,
-        "nix-cache" => BUILTIN_NIX_CACHE,
-        _ => return None,
-    };
+    if !BUILTIN_RELEASE_SERIES
+        .iter()
+        .any(|(repo, _)| *repo == action.repo)
+    {
+        return None;
+    }
     Some(ActionAlias {
         from: action.clone(),
-        to: ActionId::parse(target).expect("builtin action id"),
+        to: ActionId::parse(&format!("actions/{}", action.repo)).expect("builtin action id"),
         kind: AliasKind::Compatibility,
     })
 }

@@ -3,13 +3,15 @@ mod common;
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
 use common::{
     FAR_FUTURE, Harness, StoredCommit, add_binding, authorize_context, form_body, get,
     make_simple_repo, post_form, post_json, ref_command, repo_key,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tower::ServiceExt as _;
 
 use async_trait::async_trait;
 use grit::ci::local::{
@@ -331,6 +333,241 @@ async fn manual_dispatch_creates_run_and_runner_reports_logs_and_success() -> Re
     );
 
     assert!(ci_store::launchable_jobs(&harness.store)?.is_empty());
+    Ok(())
+}
+
+async fn send_raw(
+    harness: &Harness,
+    method: Method,
+    uri: &str,
+    token: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<common::TestResponse> {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))?;
+    let response = harness.router.clone().oneshot(request).await?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    Ok(common::TestResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+#[tokio::test]
+async fn artifacts_can_be_uploaded_listed_downloaded_and_overwritten_by_a_job_token() -> Result<()>
+{
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    grant_ci_bindings(&harness, &org, &repo)?;
+    seed_commit(
+        &harness,
+        &repo.storage_key,
+        &"e".repeat(40),
+        workflow_file(SIMPLE_WORKFLOW),
+    );
+    let dispatch = dispatch_ci(&harness).await?;
+    assert_eq!(dispatch.status, StatusCode::CREATED, "{}", dispatch.text());
+    let run_id = dispatch.json()?["run"]["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("missing run id"))?;
+    let job = ci_store::list_run_jobs(&harness.store, run_id)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("missing job"))?;
+    harness
+        .verifier
+        .insert("job-token-artifact", job_identity(job.id, "jti-artifact"));
+
+    let uploaded = send_raw(
+        &harness,
+        Method::PUT,
+        "/api/v1/runner/artifacts/archive?name=dist",
+        "job-token-artifact",
+        "application/octet-stream",
+        b"artifact-bytes".to_vec(),
+    )
+    .await?;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.text());
+    let uploaded = uploaded.json()?;
+    assert_eq!(uploaded["name"], "dist");
+    assert_eq!(uploaded["run_id"], run_id);
+    assert_eq!(uploaded["size"], 14);
+
+    let listed = get(
+        &harness.router,
+        "/api/v1/runner/artifacts",
+        Some("job-token-artifact"),
+    )
+    .await?;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    assert_eq!(listed.json()?["artifacts"][0]["name"], "dist");
+
+    let downloaded = get(
+        &harness.router,
+        "/api/v1/runner/artifacts/archive?name=dist",
+        Some("job-token-artifact"),
+    )
+    .await?;
+    assert_eq!(downloaded.status, StatusCode::OK, "{}", downloaded.text());
+    assert_eq!(downloaded.body.as_ref(), b"artifact-bytes");
+    assert_eq!(
+        downloaded.header("x-grit-artifact-sha256"),
+        Some(grit::cache::sha256_hex(b"artifact-bytes").as_str())
+    );
+
+    let conflict = send_raw(
+        &harness,
+        Method::PUT,
+        "/api/v1/runner/artifacts/archive?name=dist",
+        "job-token-artifact",
+        "application/octet-stream",
+        b"replacement".to_vec(),
+    )
+    .await?;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+
+    let replaced = send_raw(
+        &harness,
+        Method::PUT,
+        "/api/v1/runner/artifacts/archive?name=dist&overwrite=true",
+        "job-token-artifact",
+        "application/octet-stream",
+        b"replacement".to_vec(),
+    )
+    .await?;
+    assert_eq!(replaced.status, StatusCode::CREATED, "{}", replaced.text());
+    let downloaded = get(
+        &harness.router,
+        "/api/v1/runner/artifacts/archive?name=dist",
+        Some("job-token-artifact"),
+    )
+    .await?;
+    assert_eq!(downloaded.body.as_ref(), b"replacement");
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_action_creates_updates_and_uploads_assets_with_release_scope() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    grant_ci_bindings(&harness, &org, &repo)?;
+    let mut identity = Identity::anonymous();
+    identity.anonymous = false;
+    identity.subject = "job:1".to_string();
+    identity.issuer = "https://whittle.test".to_string();
+    identity.scopes = vec![
+        "cap:grit:repo:acme/widget:release:read?ref=refs/tags/v1.0.0".to_string(),
+        "cap:grit:repo:acme/widget:release:write?ref=refs/tags/v1.0.0".to_string(),
+    ];
+    identity.jti = Some("jti-release".to_string());
+    identity.expires_at = Some(FAR_FUTURE);
+    harness.verifier.insert("job-token-release", identity);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = harness.router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let workspace = tempfile::tempdir()?;
+    std::fs::create_dir_all(workspace.path().join("dist"))?;
+    std::fs::write(workspace.path().join("dist/app.tar"), b"release-binary")?;
+    let inputs = BTreeMap::from([
+        ("tag".to_string(), "v1.0.0".to_string()),
+        ("name".to_string(), "Version 1".to_string()),
+        ("body".to_string(), "Release notes".to_string()),
+        ("files".to_string(), "dist/*.tar".to_string()),
+        ("overwrite-files".to_string(), "true".to_string()),
+    ]);
+    let outcome = grit::ci::run_release(
+        &base,
+        "job-token-release",
+        "acme",
+        "widget",
+        workspace.path(),
+        &inputs,
+        Some("v1.0.0"),
+    )
+    .await
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(outcome.outputs["tag"], "v1.0.0");
+    assert_eq!(outcome.outputs["tag_name"], "v1.0.0");
+    assert_eq!(outcome.outputs["url"], "/r/acme/widget/releases/v1.0.0");
+    assert_eq!(outcome.outputs["assets"], "app.tar");
+    assert!(outcome.outputs["id"].parse::<i64>().is_ok());
+
+    let release = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/releases/tags/v1.0.0",
+        None,
+    )
+    .await?;
+    assert_eq!(release.status, StatusCode::OK, "{}", release.text());
+    let release = release.json()?;
+    assert_eq!(release["title"], "Version 1");
+    assert_eq!(release["body"], "Release notes");
+    assert_eq!(release["assets"][0]["name"], "app.tar");
+    assert_eq!(release["assets"][0]["size"], 14);
+
+    // Re-running updates the existing release and replaces the asset.
+    std::fs::write(workspace.path().join("dist/app.tar"), b"new-release-binary")?;
+    let inputs = inputs
+        .into_iter()
+        .chain([("body".to_string(), "Updated notes".to_string())])
+        .collect();
+    let outcome = grit::ci::run_release(
+        &base,
+        "job-token-release",
+        "acme",
+        "widget",
+        workspace.path(),
+        &inputs,
+        None,
+    )
+    .await
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(outcome.outputs["body"], "Updated notes");
+    let release = get(
+        &harness.router,
+        "/api/v1/orgs/acme/repos/widget/releases/tags/v1.0.0",
+        None,
+    )
+    .await?;
+    let release = release.json()?;
+    assert_eq!(release["body"], "Updated notes");
+    assert_eq!(release["assets"].as_array().map(Vec::len), Some(1));
+    assert_eq!(release["assets"][0]["size"], 18);
+
+    // The softprops-inspired action accepts append_body and underscore inputs.
+    let gh_inputs = BTreeMap::from([
+        ("tag_name".to_string(), "v1.0.0".to_string()),
+        ("body".to_string(), "More notes".to_string()),
+        ("append_body".to_string(), "true".to_string()),
+        ("make_latest".to_string(), "true".to_string()),
+    ]);
+    let outcome = grit::ci::run_release(
+        &base,
+        "job-token-release",
+        "acme",
+        "widget",
+        workspace.path(),
+        &gh_inputs,
+        None,
+    )
+    .await
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(outcome.outputs["body"], "Updated notes\n\nMore notes");
+    assert_eq!(outcome.outputs["tag_name"], "v1.0.0");
+    server.abort();
     Ok(())
 }
 

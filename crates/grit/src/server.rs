@@ -27,6 +27,9 @@ use crate::cache::{
     DEFAULT_CACHE_ENTRY_MAX_BYTES, DEFAULT_CACHE_SCOPE, parse_restore_keys, prune_cache,
     validate_key, validate_scope,
 };
+use crate::ci::artifacts::{
+    ArtifactList, RUNNER_ARTIFACT_ARCHIVE_PATH, RUNNER_ARTIFACTS_PATH, validate_artifact_name,
+};
 use crate::ci::local::{JobTokenIssuer, JobTokenRequest};
 use crate::ci::protocol::{
     CancelSignal, ClaimRequest, ClaimResponse, JobReport, LocalClaimResponse, LocalRunnerSpec,
@@ -106,6 +109,7 @@ pub struct AppState {
     pub profiles: Arc<ProfileService>,
     pub assets: AssetStore,
     pub cache: CacheStore,
+    pub artifacts: CacheStore,
     pub language_scans: crate::languages::LanguageScans,
     pub activity: crate::activity::ActivityQueue,
     pub commit_counts: CommitCounts,
@@ -141,6 +145,14 @@ impl AppState {
             .join("cache");
         let cache = CacheStore::new(cache_root, DEFAULT_CACHE_ENTRY_MAX_BYTES)
             .map_err(|error| error.to_string())?;
+        let artifacts_root = assets
+            .root()
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("artifacts");
+        let artifacts = CacheStore::new(artifacts_root, DEFAULT_CACHE_ENTRY_MAX_BYTES)
+            .map_err(|error| error.to_string())?;
         let gitops = Arc::new(GitOps::new(
             store.clone(),
             backend.clone(),
@@ -164,6 +176,7 @@ impl AppState {
             profiles: Arc::new(ProfileService::new()),
             assets,
             cache,
+            artifacts,
             language_scans: crate::languages::LanguageScans::default(),
             activity: crate::activity::ActivityQueue::default(),
             commit_counts: CommitCounts::default(),
@@ -298,6 +311,14 @@ impl AppState {
             .route("/api/v1/runner/claim", axum::routing::post(runner_claim))
             .route("/api/v1/runner/report", axum::routing::post(runner_report))
             .route("/api/v1/runner/status", axum::routing::get(runner_status))
+            .route(
+                RUNNER_ARTIFACTS_PATH,
+                axum::routing::get(runner_list_artifacts),
+            )
+            .route(
+                RUNNER_ARTIFACT_ARCHIVE_PATH,
+                axum::routing::get(runner_download_artifact).put(runner_upload_artifact),
+            )
             .route(
                 "/api/v1/runner/register",
                 axum::routing::post(runner_register),
@@ -1657,10 +1678,12 @@ async fn delete_org(
             "the reserved `_root` organisation cannot be deleted",
         ));
     }
+    let artifact_files = ci_store::artifact_storage_names_for_org(&state.store, org.id)?;
     state
         .gitops
         .delete_org(&org, &identity.commit_identity())
         .await?;
+    state.artifacts.remove_many(&artifact_files);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2242,7 +2265,9 @@ async fn delete_repo(
         &identity,
     )
     .await?;
+    let artifact_files = ci_store::artifact_storage_names_for_repo(&state.store, repo.id)?;
     state.gitops.delete_repo_storage(&org, &repo).await?;
+    state.artifacts.remove_many(&artifact_files);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -6385,6 +6410,194 @@ async fn prune_cache_entries(
     let report = prune_cache(&state.store, &state.cache, repo.id, &policy, unix_now())
         .map_err(ApiError::internal)?;
     Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+struct RunnerArtifactQuery {
+    name: Option<String>,
+    run_id: Option<i64>,
+    overwrite: Option<bool>,
+}
+
+fn artifact_store_error(error: CacheBlobError) -> ApiError {
+    match error {
+        CacheBlobError::TooLarge(limit) => {
+            ApiError::payload_too_large(format!("artifact archive exceeds the {limit} byte limit"))
+        }
+        CacheBlobError::Invalid(message) => ApiError::bad_request(message),
+        CacheBlobError::Io(error) => ApiError::internal(format!("store artifact archive: {error}")),
+    }
+}
+
+async fn runner_artifact_context(
+    state: &AppState,
+    auth: &JobTokenAuth,
+    requested_run_id: Option<i64>,
+) -> Result<ci_store::RunRecord, ApiError> {
+    let job = ci_store::get_job(&state.store, auth.job_id)?
+        .ok_or_else(|| ApiError::not_found(format!("job {} not found", auth.job_id)))?;
+    let job_run = ci_store::get_run_by_id(&state.store, job.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("workflow run {} not found", job.run_id)))?;
+    let target_run_id = requested_run_id.unwrap_or(job.run_id);
+    if target_run_id == job.run_id {
+        return Ok(job_run);
+    }
+    let target_run = ci_store::get_run_by_id(&state.store, target_run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("workflow run {target_run_id} not found")))?;
+    if target_run.repo_id != job_run.repo_id {
+        return Err(ApiError::forbidden(
+            "job token may only access artifacts in its own repository",
+        ));
+    }
+    Ok(target_run)
+}
+
+async fn runner_list_artifacts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RunnerArtifactQuery>,
+) -> Result<Json<ArtifactList>, ApiError> {
+    let auth = authenticate_job_token(&state, &headers).await?;
+    let run = runner_artifact_context(&state, &auth, query.run_id).await?;
+    let artifacts = ci_store::list_artifacts(&state.store, run.id)?;
+    Ok(Json(ArtifactList { artifacts }))
+}
+
+async fn runner_upload_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RunnerArtifactQuery>,
+    request: AxumRequest,
+) -> Result<(StatusCode, Json<crate::ci::artifacts::ArtifactRecord>), ApiError> {
+    let auth = authenticate_job_token(&state, &headers).await?;
+    let run = runner_artifact_context(&state, &auth, query.run_id).await?;
+    let name = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ApiError::bad_request("artifact upload requires `name`"))?;
+    validate_artifact_name(name).map_err(ApiError::bad_request)?;
+    let overwrite = query.overwrite.unwrap_or(false);
+    if !overwrite && ci_store::find_artifact(&state.store, run.id, name)?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "artifact `{name}` already exists in workflow run {}; set overwrite: true to replace it",
+            run.id
+        )));
+    }
+    let expected_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let expected_sha = headers
+        .get("x-grit-content-sha256")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(expected) = &expected_sha
+        && !crate::cache::valid_sha256_hex(expected)
+    {
+        return Err(ApiError::bad_request(
+            "x-grit-content-sha256 must be a 64-character hex SHA-256",
+        ));
+    }
+    let stream = request.into_body().into_data_stream();
+    let stored = state
+        .artifacts
+        .store_stream(expected_length, Box::pin(stream))
+        .await
+        .map_err(artifact_store_error)?;
+    if let Some(expected) = &expected_sha
+        && !expected.eq_ignore_ascii_case(&stored.sha256)
+    {
+        state.artifacts.remove(&stored.storage_name);
+        return Err(ApiError::bad_request(
+            "uploaded artifact SHA-256 does not match x-grit-content-sha256",
+        ));
+    }
+    match ci_store::put_artifact(
+        &state.store,
+        run.id,
+        name,
+        stored.size,
+        &stored.sha256,
+        &stored.storage_name,
+        unix_now(),
+    ) {
+        Ok((record, old_storage)) => {
+            if let Some(old) = old_storage
+                && old != stored.storage_name
+            {
+                state.artifacts.remove(&old);
+            }
+            Ok((StatusCode::CREATED, Json(record)))
+        }
+        Err(error) => {
+            state.artifacts.remove(&stored.storage_name);
+            Err(error.into())
+        }
+    }
+}
+
+async fn runner_download_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RunnerArtifactQuery>,
+) -> Result<Response, ApiError> {
+    let auth = authenticate_job_token(&state, &headers).await?;
+    let run = runner_artifact_context(&state, &auth, query.run_id).await?;
+    let name = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ApiError::bad_request("artifact download requires `name`"))?;
+    validate_artifact_name(name).map_err(ApiError::bad_request)?;
+    let Some(stored) = ci_store::find_artifact(&state.store, run.id, name)? else {
+        return Err(ApiError::not_found(format!(
+            "artifact `{name}` not found in workflow run {}",
+            run.id
+        )));
+    };
+    let path = state.artifacts.path_for(&stored.storage_name);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::not_found("artifact archive file is missing"));
+        }
+        Err(error) => {
+            return Err(ApiError::internal(format!(
+                "open artifact archive: {error}"
+            )));
+        }
+    };
+    let record = stored.record;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&record.size.to_string()) {
+        response_headers.insert(header::CONTENT_LENGTH, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&record.id.to_string()) {
+        response_headers.insert(HeaderName::from_static("x-grit-artifact-id"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&record.run_id.to_string()) {
+        response_headers.insert(HeaderName::from_static("x-grit-artifact-run-id"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&record.name) {
+        response_headers.insert(HeaderName::from_static("x-grit-artifact-name"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&record.sha256) {
+        response_headers.insert(HeaderName::from_static("x-grit-artifact-sha256"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&record.created_at.to_string()) {
+        response_headers.insert(HeaderName::from_static("x-grit-artifact-created-at"), value);
+    }
+    let stream = ReaderStream::new(file);
+    Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
 }
 
 async fn runner_claim(

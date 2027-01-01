@@ -336,12 +336,12 @@ jobs:
 
     #[test]
     fn unsupported_action_names_dialect_and_limitation() {
-        let yaml = "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: actions/setup-node@v4\n";
+        let yaml = "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: actions/github-script@v7\n";
         let value: Value = serde_yaml::from_str(yaml).unwrap();
         let error = translate_workflow(&value, WorkflowDialect::GitHub, ".github/workflows/ci.yml")
             .unwrap_err();
         let text = error.to_string();
-        assert!(text.contains("actions/setup-node@v4"), "{text}");
+        assert!(text.contains("actions/github-script@v7"), "{text}");
         assert!(text.contains("unknown built-in action"), "{text}");
         assert!(text.contains("not fetched"), "{text}");
         assert!(text.contains("github translation"), "{text}");

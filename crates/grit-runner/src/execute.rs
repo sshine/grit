@@ -11,6 +11,8 @@ use grit::ci::actions::{
     ActionOrigin, ActionValueType, CANONICAL_CHECKOUT, ResolvedAction, builtin_action,
     validate_action_capabilities,
 };
+use grit::ci::artifacts::{HttpArtifactTransport, download_artifact, upload_artifact};
+use grit::ci::output_files::parse_key_value_file;
 use grit::ci::protocol::{
     CANCEL_PATH, CLAIM_PATH, ClaimRequest, ClaimResponse, JobAssignment, JobReport, JobStatus,
     LogStream, REPORT_PATH, ReportEvent, ResolvedStep, StepStatus,
@@ -204,6 +206,7 @@ struct JobRuntime<'a> {
     askpass: &'a Path,
     settings: &'a ExecutionSettings,
     cache: tokio::sync::Mutex<crate::cache_action::CacheRuntime>,
+    artifacts: HttpArtifactTransport,
 }
 
 impl JobRuntime<'_> {
@@ -238,7 +241,19 @@ impl JobRuntime<'_> {
     }
 }
 
+#[derive(Default)]
 struct ActionRunOutcome {
+    exit_code: i32,
+    outputs: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct StepOutcome {
+    exit_code: i32,
+    outputs: BTreeMap<String, String>,
+}
+
+struct ShellOutcome {
     exit_code: i32,
     outputs: BTreeMap<String, String>,
 }
@@ -304,6 +319,10 @@ async fn run_assignment(
             assignment.org.clone(),
             assignment.repo.clone(),
         )),
+        artifacts: HttpArtifactTransport::from_runner(
+            api.base.clone(),
+            assignment.job_token.clone(),
+        ),
     };
     let mut job_outputs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut previous_success = true;
@@ -330,8 +349,13 @@ async fn run_assignment(
         })
         .await?;
         let variables = interpolation_variables(assignment, &job_outputs);
-        let result: Result<(i32, BTreeMap<String, String>)> = if let Some(uses) = &step.uses {
-            execute_top_level_action(&runtime, step, uses, &variables).await
+        let result: Result<StepOutcome> = if let Some(uses) = &step.uses {
+            execute_top_level_action(&runtime, step, uses, &variables)
+                .await
+                .map(|outcome| StepOutcome {
+                    exit_code: outcome.exit_code,
+                    outputs: outcome.outputs,
+                })
         } else if let Some(script) = &step.run {
             let script = interpolate(script, &variables);
             let directory = workspace.join(step.working_directory.as_deref().unwrap_or(""));
@@ -351,11 +375,18 @@ async fn run_assignment(
                 true,
             )
             .await
+            .map(|outcome| StepOutcome {
+                exit_code: outcome.exit_code,
+                outputs: outcome.outputs,
+            })
         } else {
             Err(anyhow!("step has neither `run` nor `uses`"))
         };
         match result {
-            Ok((0, outputs)) => {
+            Ok(StepOutcome {
+                exit_code: 0,
+                outputs,
+            }) => {
                 record_step_outputs(&mut job_outputs, step, outputs);
                 api.report(ReportEvent::StepFinished {
                     index,
@@ -365,7 +396,9 @@ async fn run_assignment(
                 })
                 .await?;
             }
-            Ok((code, _outputs)) => {
+            Ok(StepOutcome {
+                exit_code: code, ..
+            }) => {
                 let cancelled = api.cancelled().await;
                 let status = if cancelled {
                     StepStatus::Cancelled
@@ -441,7 +474,7 @@ async fn execute_top_level_action(
     step: &ResolvedStep,
     uses: &str,
     variables: &BTreeMap<String, String>,
-) -> Result<(i32, BTreeMap<String, String>)> {
+) -> Result<ActionRunOutcome> {
     let legacy = runtime.assignment.actions.is_empty()
         && runtime.assignment.capabilities.is_empty()
         && uses == CANONICAL_CHECKOUT;
@@ -487,11 +520,10 @@ async fn execute_top_level_action(
     for (key, value) in &step.env {
         env.insert(key.clone(), interpolate(value, variables));
     }
-    let outcome = execute_action(
+    execute_action(
         runtime, &action, inputs, token, &directory, &env, step.index, 0,
     )
-    .await?;
-    Ok((outcome.exit_code, outcome.outputs))
+    .await
 }
 
 /// Execute a resolved action. Composite actions get their own `inputs` and
@@ -528,6 +560,7 @@ fn execute_action<'a>(
         let builtin = action.manifest.runs.using == "builtin";
         if builtin {
             let builtin_name = action.manifest.runs.builtin.as_deref().unwrap_or("");
+            let mut runtime_outputs = BTreeMap::new();
             match builtin_name {
                 "checkout" => {
                     perform_checkout(
@@ -546,11 +579,11 @@ fn execute_action<'a>(
                         .iter()
                         .map(|(key, value)| (key.clone(), interpolate(value, &action_vars)))
                         .collect();
-                    runtime
+                    let (_status, outputs) = runtime
                         .cache
                         .lock()
                         .await
-                        .execute_builtin_step(
+                        .execute_builtin_step_outputs(
                             parent_step_index,
                             builtin_name,
                             &resolved_inputs,
@@ -558,6 +591,57 @@ fn execute_action<'a>(
                             runtime.api,
                         )
                         .await?;
+                    runtime_outputs = outputs;
+                }
+                "upload-artifact" | "download-artifact" => {
+                    let resolved_inputs: BTreeMap<String, String> = inputs
+                        .iter()
+                        .map(|(key, value)| (key.clone(), interpolate(value, &action_vars)))
+                        .collect();
+                    let outcome = if builtin_name == "upload-artifact" {
+                        upload_artifact(&runtime.artifacts, runtime.workspace, &resolved_inputs)
+                            .await
+                    } else {
+                        download_artifact(&runtime.artifacts, runtime.workspace, &resolved_inputs)
+                            .await
+                    }
+                    .map_err(|error| anyhow!(error))?;
+                    for message in &outcome.messages {
+                        crate::cache_action::ActionLogger::log(
+                            runtime.api,
+                            Some(parent_step_index),
+                            message.clone(),
+                        )
+                        .await;
+                    }
+                    runtime_outputs = outcome.outputs;
+                }
+                "release" | "gh-release" => {
+                    let resolved_inputs: BTreeMap<String, String> = inputs
+                        .iter()
+                        .map(|(key, value)| (key.clone(), interpolate(value, &action_vars)))
+                        .collect();
+                    let fallback_tag = runtime.assignment.ref_name.strip_prefix("refs/tags/");
+                    let outcome = grit::ci::run_release(
+                        &runtime.api.base,
+                        &runtime.assignment.job_token,
+                        &runtime.assignment.org,
+                        &runtime.assignment.repo,
+                        runtime.workspace,
+                        &resolved_inputs,
+                        fallback_tag,
+                    )
+                    .await
+                    .map_err(|error| anyhow!(error))?;
+                    for message in &outcome.messages {
+                        crate::cache_action::ActionLogger::log(
+                            runtime.api,
+                            Some(parent_step_index),
+                            message.clone(),
+                        )
+                        .await;
+                    }
+                    runtime_outputs = outcome.outputs;
                 }
                 other => bail!(
                     "unsupported built-in action `{}` for `{}`",
@@ -565,7 +649,8 @@ fn execute_action<'a>(
                     action.reference
                 ),
             }
-            let outputs = evaluate_action_outputs(&action.manifest, &action_vars)?;
+            let outputs =
+                evaluate_builtin_outputs(&action.manifest, &action_vars, &runtime_outputs)?;
             return Ok(ActionRunOutcome {
                 exit_code: 0,
                 outputs,
@@ -592,9 +677,7 @@ fn execute_action<'a>(
                     variables.insert(format!("steps.{id}.outputs.{key}"), value.clone());
                 }
             }
-            let step_result: Result<(i32, BTreeMap<String, String>)> = if let Some(script) =
-                &step.run
-            {
+            let step_result: Result<StepOutcome> = if let Some(script) = &step.run {
                 let mut env = base_env.clone();
                 for (key, value) in &input_env {
                     env.insert(key.clone(), value.clone());
@@ -625,6 +708,10 @@ fn execute_action<'a>(
                     true,
                 )
                 .await
+                .map(|outcome| StepOutcome {
+                    exit_code: outcome.exit_code,
+                    outputs: outcome.outputs,
+                })
             } else if let Some(uses) = &step.uses {
                 let nested = lookup_assignment_action(runtime.assignment, uses)?;
                 if nested.manifest.privileged && !runtime.assignment.allow_privileged_actions {
@@ -662,7 +749,10 @@ fn execute_action<'a>(
                     depth + 1,
                 )
                 .await?;
-                Ok((outcome.exit_code, outcome.outputs))
+                Ok(StepOutcome {
+                    exit_code: outcome.exit_code,
+                    outputs: outcome.outputs,
+                })
             } else {
                 Err(anyhow!(
                     "action `{}` step {} has neither `run` nor `uses`",
@@ -671,12 +761,17 @@ fn execute_action<'a>(
                 ))
             };
             match step_result {
-                Ok((0, outputs)) => {
+                Ok(StepOutcome {
+                    exit_code: 0,
+                    outputs,
+                }) => {
                     if let Some(id) = &step.id {
                         step_outputs.insert(id.clone(), outputs);
                     }
                 }
-                Ok((code, _)) => {
+                Ok(StepOutcome {
+                    exit_code: code, ..
+                }) => {
                     if runtime.api.cancelled().await {
                         return Ok(ActionRunOutcome {
                             exit_code: 130,
@@ -755,6 +850,29 @@ fn evaluate_action_outputs(
     let mut outputs = BTreeMap::new();
     for (name, output) in &manifest.outputs {
         let raw = interpolate(&output.value, variables);
+        let value = output.value_type.normalize(&raw).map_err(|error| {
+            anyhow!(
+                "output `{name}` has invalid {} value {error}",
+                type_name(output.value_type)
+            )
+        })?;
+        outputs.insert(name.clone(), value);
+    }
+    Ok(outputs)
+}
+
+fn evaluate_builtin_outputs(
+    manifest: &grit::ci::actions::ActionManifest,
+    variables: &BTreeMap<String, String>,
+    runtime_outputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut outputs = BTreeMap::new();
+    for (name, output) in &manifest.outputs {
+        let raw = match runtime_outputs.get(name) {
+            Some(value) => value.clone(),
+            None if output.value.contains("outputs.") => String::new(),
+            None => interpolate(&output.value, variables),
+        };
         let value = output.value_type.normalize(&raw).map_err(|error| {
             anyhow!(
                 "output `{name}` has invalid {} value {error}",
@@ -870,15 +988,22 @@ async fn perform_checkout(
         .await?;
     }
     let depth = inputs.get("fetch-depth").map(String::as_str).unwrap_or("1");
+    let requested_ref = inputs
+        .get("ref")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let custom_ref = requested_ref.is_some_and(|value| value != assignment.ref_name);
+    let ref_to_fetch = requested_ref.unwrap_or(assignment.ref_name.as_str());
     let mut args = vec!["fetch", "--no-tags"];
     if depth != "0" {
         args.push("--depth");
         args.push(depth);
     }
     args.push("origin");
-    args.push(assignment.ref_name.as_str());
+    args.push(ref_to_fetch);
     let fetch = run_git(api, index, &directory, askpass, &args, token_override).await;
-    if fetch.is_err() {
+    if fetch.is_err() && !custom_ref {
         // Fall back to fetching the exact commit when the ref is gone.
         run_git(
             api,
@@ -889,16 +1014,30 @@ async fn perform_checkout(
             token_override,
         )
         .await?;
+    } else {
+        fetch?;
     }
-    let checkout = run_git(
-        api,
-        index,
-        &directory,
-        askpass,
-        &["checkout", "-q", "--detach", &assignment.commit_sha],
-        token_override,
-    )
-    .await;
+    let checkout = if custom_ref {
+        run_git(
+            api,
+            index,
+            &directory,
+            askpass,
+            &["checkout", "-q", "--detach", "FETCH_HEAD"],
+            token_override,
+        )
+        .await
+    } else {
+        run_git(
+            api,
+            index,
+            &directory,
+            askpass,
+            &["checkout", "-q", "--detach", &assignment.commit_sha],
+            token_override,
+        )
+        .await
+    };
     if checkout.is_err() {
         run_git(
             api,
@@ -1047,16 +1186,19 @@ async fn run_shell(
     askpass: &Path,
     token_override: Option<&str>,
     capture_outputs: bool,
-) -> Result<(i32, BTreeMap<String, String>)> {
+) -> Result<ShellOutcome> {
     tokio::fs::create_dir_all(directory)
         .await
         .context("create working directory")?;
-    let output_path = if capture_outputs {
+    let temp_file = |kind: &str| {
         Some(std::env::temp_dir().join(format!(
-            "grit-output-{}-{}.txt",
+            "grit-{kind}-{}-{}.txt",
             api.job_id,
             uuid::Uuid::new_v4()
         )))
+    };
+    let output_path = if capture_outputs {
+        temp_file("output")
     } else {
         None
     };
@@ -1128,49 +1270,11 @@ async fn run_shell(
         }
         None => BTreeMap::new(),
     };
-    Ok((exit_code, outputs))
+    Ok(ShellOutcome { exit_code, outputs })
 }
 
 fn parse_output_file(path: &Path) -> BTreeMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let mut outputs = BTreeMap::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index].trim_end_matches('\r');
-        index += 1;
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((key, delimiter)) = line.split_once("<<") {
-            let key = key.trim();
-            if key.is_empty() {
-                continue;
-            }
-            let delimiter = delimiter.trim();
-            let mut value = String::new();
-            while index < lines.len() {
-                let next = lines[index].trim_end_matches('\r');
-                index += 1;
-                if next == delimiter {
-                    break;
-                }
-                if !value.is_empty() {
-                    value.push('\n');
-                }
-                value.push_str(next);
-            }
-            outputs.insert(key.to_string(), value);
-        } else if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            if !key.is_empty() {
-                outputs.insert(key.to_string(), value.to_string());
-            }
-        }
-    }
-    outputs
+    parse_key_value_file(path)
 }
 
 fn should_run(condition: Option<&str>, previous_success: bool) -> bool {

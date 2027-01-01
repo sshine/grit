@@ -1,0 +1,94 @@
+name: GitHub-style Release
+description: Create or update a Grit release with softprops/action-gh-release-inspired inputs and asset uploads.
+inputs:
+  token:
+    description: Accepted for compatibility with softprops/action-gh-release; Grit uses the job token.
+    type: string
+    default: ""
+  tag_name:
+    description: Tag name for the release; defaults to the triggering tag.
+    type: string
+    required: false
+  name:
+    description: Release title; defaults to the tag name.
+    type: string
+    default: ""
+  body:
+    description: Markdown release notes.
+    type: string
+    default: ""
+  body_path:
+    description: Path to a file containing release notes; used when `body` is empty.
+    type: string
+    default: ""
+  draft:
+    description: Save the release as an unpublished draft.
+    type: boolean
+    default: "false"
+  prerelease:
+    description: Mark the release as a pre-release.
+    type: boolean
+    default: "false"
+  generate_release_notes:
+    description: Generate release notes from commits when creating a release.
+    type: boolean
+    default: "false"
+  files:
+    description: Newline-separated files, directories or simple glob patterns to upload as release assets.
+    type: string
+    default: ""
+  overwrite_files:
+    description: Replace existing release assets with the same file name.
+    type: boolean
+    default: "false"
+  fail_on_unmatched_files:
+    description: Fail when `files` is set but matches no files.
+    type: boolean
+    default: "false"
+  append_body:
+    description: Append `body` or the contents of `body_path` to existing release notes when updating a release.
+    type: boolean
+    default: "false"
+  make_latest:
+    description: Accepted for compatibility; Grit tracks the latest published non-prerelease release automatically.
+    type: string
+    default: ""
+  preserve_order:
+    description: Preserve the order of `files` paths and matched files when uploading assets.
+    type: boolean
+    default: "false"
+  target_commitish:
+    description: Accepted for compatibility; Grit releases attach to the existing Git tag's commit.
+    type: string
+    default: ""
+outputs:
+  url:
+    description: HTML path of the release.
+    type: string
+    value: ${{ outputs.url }}
+  id:
+    description: Release identifier.
+    type: string
+    value: ${{ outputs.id }}
+  tag_name:
+    description: Tag name of the release.
+    type: string
+    value: ${{ outputs.tag_name }}
+  upload_url:
+    description: API prefix for uploading additional release assets.
+    type: string
+    value: ${{ outputs.upload_url }}
+  body:
+    description: Release notes stored on the release.
+    type: string
+    value: ${{ outputs.body }}
+  assets:
+    description: Newline-separated asset names uploaded by this step.
+    type: string
+    value: ${{ outputs.assets }}
+permissions:
+  release: write
+  contents: read
+runs:
+  using: builtin
+  builtin: gh-release

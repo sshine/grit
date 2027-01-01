@@ -217,6 +217,49 @@ fn builtin_checkout_catalog_and_compatibility_alias() -> Result<()> {
 }
 
 #[test]
+fn builtin_default_catalog_resolves_standard_and_specialized_actions() -> Result<()> {
+    let registry = builtin_registry();
+    let resolver = Resolver::new(&registry);
+
+    for reference in [
+        "actions/upload-artifact@v4",
+        "actions/download-artifact@v4",
+        "actions/rust-cache@v1",
+        "actions/setup-nix@v1",
+        "actions/release@v1",
+        "actions/gh-release@v1",
+    ] {
+        let resolved = resolver.resolve_str(reference)?;
+        assert!(
+            resolved.manifest.runs.builtin.is_some() || !resolved.manifest.runs.steps.is_empty(),
+            "{reference} has an empty run definition"
+        );
+    }
+    let upload = resolver.resolve_str("actions/upload-artifact@v4")?;
+    assert_eq!(upload.action.to_string(), "actions/upload-artifact");
+    assert_eq!(
+        upload.manifest.outputs["artifact-digest"].output_type,
+        InputType::String
+    );
+    assert!(upload.manifest.inputs["path"].required);
+    let setup_nix = resolver.resolve_str("actions/setup-nix@v1")?;
+    assert_eq!(
+        setup_nix.manifest.inputs["install"].input_type,
+        InputType::Boolean
+    );
+    let release = resolver.resolve_str("actions/release@v1")?;
+    assert_eq!(
+        release.manifest.inputs["files"].input_type,
+        InputType::String
+    );
+    assert!(release.manifest.inputs.contains_key("body-path"));
+    let gh_release = resolver.resolve_str("actions/gh-release@v1")?;
+    assert!(gh_release.manifest.inputs.contains_key("body_path"));
+    assert!(gh_release.manifest.inputs.contains_key("append_body"));
+    Ok(())
+}
+
+#[test]
 fn pin_validation_checks_triple_binding_and_detects_drift() -> Result<()> {
     let mut registry = InMemoryRegistry::new();
     let release = publish(

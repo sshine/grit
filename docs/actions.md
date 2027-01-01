@@ -126,14 +126,28 @@ The leading `v` is optional when parsing, but canonical references and tags use
 
 Built-in actions live in the canonical `actions/` namespace and ship in lockstep
 with Grit: deploying Grit deploys its built-ins, and upgrading them means
-upgrading Grit. The built-in catalog is exposed by `builtin_registry()` and
-includes `actions/checkout` (versions `1.0.0`, `4.0.0`, `4.1.0`, `4.1.2` and
-`4.2.0`, with inputs `ref`, `path`, `fetch-depth` and output `commit`).
-`actions/checkout@v4` therefore keeps working in existing GitHub/Forgejo-style
-workflows.
+upgrading Grit. The built-in catalog is exposed by `builtin_registry()` and is
+generated from the same embedded manifests under `crates/grit/actions/` that
+the runtime uses. It includes:
 
-Grit's earlier canonical spelling `grit/checkout@v1` is mapped through a
-compatibility alias to `actions/checkout` and resolves with an informational
+- `actions/checkout` (`1.0.0`, `4.0.0`, `4.1.0`, `4.1.2`, `4.2.0`);
+- `actions/cache` (`1.0.0`, `4.0.0`, `4.1.0`, `4.2.0`) and
+  `actions/nix-cache` (`1.0.0`);
+- `actions/upload-artifact` and `actions/download-artifact` (`1.0.0`,
+  `4.0.0`);
+- Grit-native `actions/rust-cache`, `actions/setup-nix`, `actions/release`,
+  `actions/gh-release` and `actions/echo` (`1.0.0`). `actions/release` uses
+  hyphenated GitHub-shaped inputs; `actions/gh-release` follows
+  `softprops/action-gh-release` input and output naming with extra body and
+  asset-order options.
+
+Existing GitHub/Forgejo-style references such as `actions/checkout@v4` and
+`actions/upload-artifact@v4` therefore keep resolving, while the specialized
+Nix, Rust cache and release actions provide first-party equivalents for
+Simon's common workflows.
+
+Every `grit/<name>@v1` spelling is mapped through a compatibility alias to the
+corresponding `actions/<name>` and resolves with an informational
 `action::compatibility-alias` warning.
 
 ## Action pin file (`.grit/actions.pin`)
@@ -280,14 +294,16 @@ Result: ok (0 error(s), 1 warning(s))
 
 ## Integration notes
 
-The G2 workflow/runtime execution path currently has its own embedded/action
-resolution in `ci::actions`; integration should move it onto `Resolver` with the
-active `ResolvePolicy` and `PinFile` so plan output and real runs share
-validation, blocklist and closure checks. Settings (G3) should populate
-`ResolvePolicy` from the organisation/repository action policy settings. The
-server-side registry implementation is expected to use the same
-`ActionRegistry` trait and content-addressed payloads, and the `action.yml` and
-`action.toml` manifest encodings should be unified.
+The G2 workflow/runtime execution path resolves embedded/repository
+`action.yml` CI actions in `ci::actions`; the core `builtin_registry()` now
+converts those same embedded manifests into `action.toml`-style payloads so
+planning and runtime stay aligned for built-ins. Integration should still move
+runtime resolution onto `Resolver` with the active `ResolvePolicy` and
+`PinFile` so plan output and real runs share pin, blocklist and closure checks.
+Settings (G3) should populate `ResolvePolicy` from the organisation/repository
+action policy settings. The server-side registry implementation is expected to
+use the same `ActionRegistry` trait and content-addressed payloads, and custom
+`action.yml` and `action.toml` manifest encodings should be unified.
 
 Per-action filesystem/network namespace sandboxing, per-action observability,
 custom action SDK/registry exposure and matrix builds are deferred; see

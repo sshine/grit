@@ -1,0 +1,29 @@
+name: Download Artifact
+description: Download workflow artifacts from the same run and unpack them into the workspace.
+inputs:
+  name:
+    description: Exact artifact name to download. Omit to download all matching artifacts.
+    type: string
+    required: false
+  pattern:
+    description: Glob pattern matched against artifact names when `name` is omitted.
+    type: string
+    required: false
+  path:
+    description: Destination directory relative to the workspace.
+    type: string
+    default: "."
+  merge-multiple:
+    description: Extract multiple artifacts directly into the destination instead of per-artifact subdirectories.
+    type: boolean
+    default: "false"
+outputs:
+  download-path:
+    description: Destination directory that received the artifacts.
+    type: string
+    value: ${{ outputs.download-path }}
+permissions:
+  contents: read
+runs:
+  using: builtin
+  builtin: download-artifact

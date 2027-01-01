@@ -9,9 +9,12 @@
 //! hatch for cross-repository Whittle capability grants.
 
 pub mod actions;
+pub mod artifacts;
 pub mod local;
+pub mod output_files;
 pub mod permissions;
 pub mod protocol;
+pub mod release_action;
 pub mod store;
 pub mod translate;
 pub mod trigger;
@@ -20,11 +23,19 @@ pub mod workflow;
 pub use actions::{
     ActionCapabilityContext, ActionInput, ActionManifest, ActionOrigin, ActionOutput, ActionRef,
     ActionResolutionPolicy, ActionRuns, ActionSource, ActionValueType, CANONICAL_CACHE,
-    CANONICAL_CHECKOUT, CANONICAL_ECHO, CANONICAL_NIX_CACHE, CompositeStep, ResolvedAction,
-    attenuate_capabilities, builtin_action, builtin_manifests, canonicalize_action_reference,
-    canonicalize_uses, derive_action_capabilities, parse_action_manifest, resolve_action,
+    CANONICAL_CHECKOUT, CANONICAL_DOWNLOAD_ARTIFACT, CANONICAL_ECHO, CANONICAL_GH_RELEASE,
+    CANONICAL_NIX_CACHE, CANONICAL_RELEASE, CANONICAL_RUST_CACHE, CANONICAL_SETUP_NIX,
+    CANONICAL_UPLOAD_ARTIFACT, CompositeStep, ResolvedAction, attenuate_capabilities,
+    builtin_action, builtin_manifests, canonicalize_action_reference, canonicalize_uses,
+    derive_action_capabilities, parse_action_manifest, resolve_action,
     validate_action_capabilities,
 };
+pub use artifacts::{
+    ArtifactActionOutcome, ArtifactList, ArtifactRecord, ArtifactTransport, HttpArtifactTransport,
+    RUNNER_ARTIFACT_ARCHIVE_PATH, RUNNER_ARTIFACTS_PATH, download_artifact, upload_artifact,
+    validate_artifact_name,
+};
+pub use output_files::{parse_key_value_file, parse_key_value_text};
 pub use permissions::{
     ALLOWED_ACTIONS, DELEGATION_CAPABILITY, Grant, GrantTarget, JobCapabilityInput,
     PermissionsSpec, RepoRef, default_permissions, derive_job_capabilities, is_known_action,
@@ -37,15 +48,17 @@ pub use protocol::{
     RunStatus, RunnerRegistration, Status, StepStatus, WORK_PATH, resolve_steps,
     resolve_workflow_steps, substitute_matrix,
 };
+pub use release_action::{ReleaseActionOutcome, run_release};
 pub use store::{
     CreateRunInput, JobDetail, JobRecord, LaunchableJob, LogLine, NewJob, RunDetail, RunFilters,
     RunRecord, RunningJobState, StepRecord, StoredJobSpec, TerminalJob, append_log,
-    assignment_for_job, cancel_run, claim_queued_job, clear_k8s_job_name, create_run, finish_job,
-    get_job, get_job_detail, get_job_spec, get_run, get_run_detail, get_run_detail_with_logs,
-    jobs_to_cancel, latest_ci_status, launchable_jobs, list_job_logs, list_job_steps,
-    list_jobs_needing_cancel, list_run_jobs, list_runs, mark_blocked_dependents, mark_job_running,
-    mark_job_timed_out, mark_step_finished, mark_step_started, running_jobs, terminal_jobs,
-    unix_now,
+    artifact_storage_names_for_org, artifact_storage_names_for_repo, assignment_for_job,
+    cancel_run, claim_queued_job, clear_k8s_job_name, create_run, find_artifact, finish_job,
+    get_job, get_job_detail, get_job_spec, get_run, get_run_by_id, get_run_detail,
+    get_run_detail_with_logs, jobs_to_cancel, latest_ci_status, launchable_jobs, list_artifacts,
+    list_job_logs, list_job_steps, list_jobs_needing_cancel, list_run_jobs, list_runs,
+    mark_blocked_dependents, mark_job_running, mark_job_timed_out, mark_step_finished,
+    mark_step_started, put_artifact, running_jobs, terminal_jobs, unix_now,
 };
 pub use translate::{DiscoveredWorkflow, WorkflowDialect, discover_workflows, translate_workflow};
 pub use trigger::{

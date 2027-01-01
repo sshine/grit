@@ -143,16 +143,33 @@ references are mapped to vendored built-ins:
   `grit/checkout@v1`;
 - `actions/echo@v1` (major version 1 shorthand) and `grit/echo@v1` resolve to
   the built-in composite action `grit/echo@v1`;
-- `actions/cache@*` and `grit/cache@*` canonicalize to the built-in generic
-  cache action `grit/cache@v1`;
-- `actions/nix-cache@*` and `grit/nix-cache@*` canonicalize to the built-in
-  Nix cache action `grit/nix-cache@v1`;
+- `actions/cache@*`, `grit/cache@*`, `actions/nix-cache@*` and
+  `grit/nix-cache@*` map to the built-in cache actions described under
+  [Cache](#cache);
+- the default `actions/` catalog also provides artifact, setup, cache and
+  release actions listed in the table below; `grit/<name>@*` is accepted as an
+  alias for every entry;
 - unknown names in the `actions/` or `grit/` namespaces are rejected rather
   than fetched from a marketplace.
 
-Built-in actions are embedded in the Grit binary and upgraded only with Grit.
-They include the native checkout action, the composite `echo` example, and the
-`cache` and `nix-cache` built-ins described under [Cache](#cache).
+Built-in actions are embedded in the Grit binary from `crates/grit/actions/*/action.yml`
+and upgraded only with Grit. The core `builtin_registry()` converts the same
+manifests into registry releases, so `grit actions plan` and runtime resolution
+agree on inputs, outputs and composite dependencies.
+
+| Action (`actions/<name>@*`) | Runtime | Purpose |
+|---|---|---|
+| `checkout` | builtin | Check out the triggering repository at the workflow commit. |
+| `echo` | composite | Print a message and expose it as an output. |
+| `cache` | builtin | Restore and save workspace paths with deterministic keys and restore-key prefixes. |
+| `nix-cache` | builtin | Restore and save the Nix store with keys derived from `flake.lock`. |
+| `upload-artifact` | builtin | Pack workspace paths and attach a workflow artifact to the run. |
+| `download-artifact` | builtin | Download artifacts by name or glob pattern and unpack them into the workspace. |
+| `rust-cache` | composite | Cache Cargo registry, git and `target` directories with a lockfile-derived `actions/cache` key. |
+| `setup-nix` | composite | Locate or install Nix and make its CLI available through `/usr/local/bin` and user configuration. |
+| `release` | builtin | Create or update a Grit release using GitHub-shaped hyphenated inputs and attach workspace files as release assets. |
+| `gh-release` | builtin | Create or update a Grit release with softprops-inspired underscore inputs, `append_body`, `preserve_order` and asset globs. |
+
 Custom actions must live in the triggering repository at the triggering commit
 and provide an `action.yml`/`action.yaml` manifest at `action.yml` (repository
 root), `<path>/action.yml` for `org/repo/<path>@ref`, or
@@ -209,6 +226,9 @@ Manifest rules:
   `key<<DELIMITER` blocks are mapped into `steps.<id>.outputs.<key>` and action
   `outputs:` expressions. Each input is also exported to composite processes as
   `INPUT_<NAME>`.
+- `GITHUB_ENV` and `GITHUB_PATH` are not implemented yet. Full GitHub Actions
+  compatibility (including environment/path files, action `pre`/`post` hooks,
+  reusable workflows and cross-run artifacts) is still being considered.
 - Nested `uses:` resolve from the vendored action catalog in the assignment;
   cycles and nesting beyond depth 16 are rejected. A failed composite step
   aborts the action unless `continue-on-error: true`, in which case subsequent
@@ -448,9 +468,11 @@ days since last access. A single archive is limited to 2 GiB by default.
 | `fail-on-cache-miss` | `false` | Fail the step when no entry matches exact key or restore keys. |
 
 The action restores when its step runs (exact key, then restore-key prefixes
-newest first) and registers a save for the end of a successful job. Saves are
-best-effort: pack or upload failures are logged and do not fail the job after a
-successful run. Restore failures and corrupt archives fail the step clearly.
+newest first), exposes a boolean `cache-hit` output that is true only for an
+exact primary-key restore, and registers a save for the end of a successful
+job. Saves are best-effort: pack or upload failures are logged and do not fail
+the job after a successful run. Restore failures and corrupt archives fail the
+step clearly.
 The archive format is deterministic (sorted paths, no timestamps) and preserves
 modes and symlinks; extraction rejects parent traversal. A typical step is:
 
@@ -537,12 +559,64 @@ recent lock states. Daemonless/fast installs still belong to the runner image,
 and Nix's own substituters remain the right path for clean store paths that are
 already available from a binary cache.
 
+## Workflow artifacts
+
+Artifacts pass files between jobs in the same workflow run (for example build
+outputs in one job consumed by a packaging or release job). They are separate
+from cache entries: cache entries are reusable dependency caches keyed by
+scope/key across runs, while an artifact belongs to one workflow run and name.
+Artifact archives are deterministic Grit archives stored in `artifacts/` beside
+`cache/` and `assets/`; metadata lives in `workflow_artifacts` and is deleted
+with the run. Uploads are streamed to a temporary file and atomically renamed,
+and downloads verify the stored SHA-256.
+
+The runner endpoints authenticate with the job token directly, so actions
+never need to place the job token in a child process environment:
+
+- `PUT /api/v1/runner/artifacts/archive?name=<name>&overwrite=<bool>` uploads
+  raw archive bytes. An existing name in the same run is `409` unless
+  `overwrite=true`, in which case the old archive is replaced.
+- `GET /api/v1/runner/artifacts` lists artifacts for the job's run.
+- `GET /api/v1/runner/artifacts/archive?name=<name>` downloads one artifact
+  archive and returns `x-grit-artifact-*` metadata headers.
+
+`actions/upload-artifact@v4` and `actions/download-artifact@v4` are the
+built-in actions. `upload-artifact` accepts `name` (default `artifact`),
+`path` (newline-separated paths or simple globs), `if-no-files-found`
+(`warn`, `error` or `ignore`), `overwrite`, and the compatibility inputs
+`retention-days`, `include-hidden-files` and `compression-level`; it outputs
+`artifact-id`, `artifact-url` and `artifact-digest`. `download-artifact`
+accepts `name`, `pattern`, `path` (default `.`) and `merge-multiple`; it
+extracts multiple artifacts into per-artifact subdirectories unless
+`merge-multiple` is true, and outputs `download-path`. Cross-run downloads are
+not enabled yet.
+
+Two built-in release actions create or update a Grit release for an existing
+tag and upload workspace files as release **assets**; both use the job token
+and require `release:write` on the workflow job:
+
+- `actions/release@v1` has GitHub-shaped hyphenated inputs: `tag` (or
+  triggering tag), `name`, `body`/`body-path`, `draft`, `prerelease`,
+  `generate-release-notes`, `files`, `overwrite-files` and
+  `fail-on-unmatched-files`. Outputs are `id`, `tag`, `url`, `upload-url`,
+  `body` and `assets`.
+- `actions/gh-release@v1` is inspired by `softprops/action-gh-release` and
+  accepts underscore inputs: `tag_name`, `name`, `body`/`body_path`, `draft`,
+  `prerelease`, `generate_release_notes`, `files`, `overwrite_files`,
+  `fail_on_unmatched_files`, `append_body`, `make_latest`, `preserve_order`,
+  `target_commitish` and `token`. `append_body` appends to existing notes,
+  `preserve_order` keeps file order, and `make_latest`/`target_commitish`/
+  `token` are accepted for compatibility where Grit's model already supplies
+  that behavior. Outputs are `url`, `id`, `tag_name`, `upload_url`, `body` and
+  `assets`.
+
 ## Storage
 
 SQLite tables `workflow_runs`, `workflow_jobs`, `workflow_steps`,
-`workflow_logs` and `cache_entries` mirror the UI model. Logs are retained with
-the run; cache archive bytes live in `cache/` beside `assets/` and metadata is
-deleted with the repository. Deleting a repository cascades to runs, logs and
+`workflow_logs`, `cache_entries` and `workflow_artifacts` mirror the UI model.
+Logs are retained with the run; cache archive bytes live in `cache/`, artifact
+archives in `artifacts/`, and metadata is deleted with the repository. Deleting
+a repository cascades to runs, logs and
 cache entries.
 
 ## Deployment
@@ -593,11 +667,13 @@ grit ci runner stop --name laptop
   optional `--cpus`/`--memory` from the runner definition limits, and merged
   runner/job/step environment plus `GRIT_TOKEN`, `GRIT_SERVER`,
   `GRIT_RUNNER_JOB_ID`, `GRIT_RUNNER_JOB_TOKEN` and git askpass settings.
-  `actions/checkout` (and `grit/checkout`) checks out on the host into the
-  temporary workspace using its attenuated action token. `uses:` CI action
+  `actions/checkout`, generic `actions/cache`, artifact upload/download and
+  release built-ins run on the host against the temporary workspace and Grit
+  API; `actions/nix-cache` remains cluster-runner-only. `uses:` CI action
   steps resolve vendored manifests from the assignment just like the cluster
   runner; composite action steps also run in Podman containers, receive
-  `INPUT_*`/`GRIT_OUTPUT`/`GITHUB_OUTPUT`, enforce `privileged` opt-in, and
+  `INPUT_*` and `GRIT_OUTPUT`/`GITHUB_OUTPUT`, enforce `privileged` opt-in,
+  and
   obtain per-action action tokens through
   `LocalRunnerSpec.whittle_url` (or `GRIT_WHITTLE_URL`) and fail closed if
   exchange is needed but unavailable. Grit advertises its public

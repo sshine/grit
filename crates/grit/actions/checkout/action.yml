@@ -18,6 +18,10 @@ outputs:
     description: Full ref that was checked out.
     type: string
     value: ${{ github.ref }}
+  commit:
+    description: Commit SHA that was checked out.
+    type: string
+    value: ${{ github.sha }}
 permissions:
   contents: read
 runs:

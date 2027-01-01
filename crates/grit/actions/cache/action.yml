@@ -21,6 +21,11 @@ inputs:
     description: Fail the step when neither the exact key nor a restore-key prefix matches.
     type: boolean
     default: "false"
+outputs:
+  cache-hit:
+    description: True when the exact primary key was restored; false on a miss or prefix restore.
+    type: boolean
+    value: ${{ outputs.cache-hit }}
 runs:
   using: builtin
   builtin: cache

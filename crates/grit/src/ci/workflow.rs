@@ -1429,7 +1429,7 @@ jobs:
             ("remote url", "https://example.com/action.yml", "remote URL"),
             (
                 "unknown builtin",
-                "actions/setup-node@v4",
+                "actions/github-script@v7",
                 "unknown built-in action",
             ),
             (
