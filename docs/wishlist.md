@@ -252,3 +252,16 @@ to jobs without weakening Grit's single authorization model:
   invalidates descendants.
 - **Per-action observability and structured logs** — Timing, resource usage and
   structured per-action logs remain part of the later observability iteration.
+- **GitHub runner-file and lifecycle compatibility** — `GITHUB_ENV` and
+  `GITHUB_PATH`, action `pre`/`post` hooks, `GITHUB_STATE`/`STATE_*`, and
+  automatic post-action cleanup remain deferred while full GitHub Actions
+  compatibility is considered.
+- **GitHub-hosted API actions** — `actions/github-script`, dependency review,
+  Pages deployment and attestation actions need server-side APIs or a
+  JavaScript runtime that Grit does not provide; the default catalog instead
+  ships native release, artifact, Nix, Rust cache and cache actions.
+- **Language-specific setup and container actions** — Toolchain installers
+  beyond Nix (`setup-node`, `setup-python`, `setup-go`, `setup-java`,
+  `setup-dotnet`, `setup-rust`, `setup-bun`, `setup-uv`) and Docker CLI
+  wrappers were intentionally left out: Nix provides the toolchains, and
+  container publishing can use a project-specific workflow.

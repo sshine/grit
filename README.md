@@ -130,7 +130,8 @@ attenuate tokens through Whittle's RFC 8693 token-exchange endpoint. See
 - Pull requests and merge requests are **not** a feature.
 - A merge queue is a later feature where anyone with the right RBAC can enqueue a branch.
 - Issues, reviews and wikis are out of scope.
-- CI secrets, artifacts, caches, status-check integration into rules, packages and a container registry, search, webhooks, the merge queue and a richer web UI belong to subsequent iterations.
+- Grit CI already runs shell and composite-action workflows with a built-in `actions/` catalog (`checkout`, `echo`, generic and Nix caches, Rust cache, artifacts, `setup-nix` and release publishing), short-lived job tokens, Kubernetes and local Podman runners.
+- CI secrets, full GitHub Actions compatibility (`GITHUB_ENV`/`GITHUB_PATH`, action `pre`/`post` hooks, reusable workflows and cross-run artifacts), status-check integration into rules, packages and a container registry, search, webhooks, the merge queue and a richer web UI belong to subsequent iterations.
 
 Deferred rule requirements and their Enroute constraints are in [docs/wishlist.md](docs/wishlist.md).
 
@@ -399,7 +400,7 @@ The repository uses a dendritic Nix flake: `flake.nix` declares the inputs and `
 - There is no external Terraform/OpenTofu provider yet; the GitOps configuration repositories and TOML schema are the built-in interface.
 - There are no issues, pull requests, reviews or wikis. Releases support the lean GitHub-style core without discussions, reactions, immutable release attestations or generated source archives.
 - Release assets are streamed to disk beside SQLite and default to a 256 MiB per-asset upload limit; there is no resumable upload or object storage backend yet.
-- There is no package or container registry, search, webhooks, merge queue or rich web UI yet; CI secrets, artifacts and caches are deferred.
+- There is no package or container registry, search, webhooks, merge queue or rich web UI yet; CI secrets and full GitHub Actions compatibility remain deferred. Workflow artifacts are limited to the same workflow run, and release/cache builds do not yet cover every GitHub action input or lifecycle hook.
 - `visible_refs` hides ref names, not objects. A caller who already knows a hidden object id can still fetch it; use a separate repository when secrecy must cover object ids.
 - SQLite supports a single Grit instance, and the Helm chart defaults to a single Enroute node.
 - Audit events are written to SQLite; there is no audit UI or export.
