@@ -47,6 +47,16 @@ prefer the canonical term below and treat the other word as a bug.
   rules and (when reserved) its `_config` configuration tree. Its configuration
   sets the visibility preset, default branch, description, archive state and the
   `immutable_releases` setting.
+- **repository activity** — A derived per-repository commit history counted from
+  unique commits reachable from any branch tip (`refs/heads/*`), deduplicated in
+  `repo_commits` and aggregated by UTC day in `repo_activity_daily`. Pushes enqueue
+  a bounded background sync; reads render cached activity immediately. An
+  **activity graph** adapts its time window to the repository age across
+  24-hour, 3-day, 7-day, 30-day, 90-day, 180-day and 1-year boundaries (rolling
+  to the last year for older repositories), and organisation pages combine the
+  visible repositories' activity. `_root/_config/config.toml`'s
+  `[activity] retain_force_pushed` setting controls whether commits discarded by
+  a force push or branch deletion remain in the graph; it defaults to `false`.
 - **language distribution** — A derived per-repository view of code lines by
   language for a commit snapshot, counted with the embedded `clocr` scanner and
   cached per repository commit in SQLite (`repo_languages`). Requests render the
@@ -56,10 +66,10 @@ prefer the canonical term below and treat the other word as a bug.
   results.
 - **repository sidebar component** — One of the configurable right-hand bar
   cards on repository pages: `about`, `clone`, `contributors`, `releases`,
-  `languages` or `command_line`. `_root/_config/config.toml` lists the visible
-  components and their order in `display.repo_sidebar`; omitting a component
-  hides it, and the list may be empty. The root settings wizard exposes this
-  list as an ordered-list control.
+  `languages`, `activity` or `command_line`. `_root/_config/config.toml` lists
+  the visible components and their order in `display.repo_sidebar`; omitting a
+  component hides it, and the list may be empty. The root settings wizard
+  exposes this list as an ordered-list control.
 - **repository tab** — One of the configurable repository header navigation
   links: `code`, `commits`, `branches`, `tags`, `actions`, `releases` or
   `settings`. `_root/_config/config.toml` lists the visible tabs and their

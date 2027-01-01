@@ -8,9 +8,10 @@ use base64::Engine as _;
 use common::{
     FAR_FUTURE, Harness, StoredCommit, TEST_ISSUER, add_binding, authorize, delete, denied, get,
     get_with_auth_header, grant_org_repo_admin, granted, identity, make_simple_repo, patch_json,
-    post_json, put_json,
+    post_json, post_receive, put_json,
 };
 use grit::model::{Action, VisibilityPreset};
+use grit::proto::enroute::common::v1alpha1::ObjectId;
 use grit::proto::enroute::hook::v1alpha1 as hook;
 use grit::store::{BootstrapBinding, BootstrapConfig, StoreError};
 use serde_json::{Value, json};
@@ -1936,6 +1937,216 @@ async fn wait_for_repo_languages(
     Err(anyhow!(
         "timed out waiting for language scan of commit {commit_id}"
     ))
+}
+
+async fn wait_for_repo_activity<F>(
+    harness: &Harness,
+    repo_id: i64,
+    check: F,
+) -> Result<std::collections::HashSet<String>>
+where
+    F: Fn(&std::collections::HashSet<String>) -> bool,
+{
+    for _ in 0..400 {
+        let ids = harness.store.repo_commit_ids(repo_id)?;
+        if check(&ids) {
+            return Ok(ids);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err(anyhow!("timed out waiting for repository activity"))
+}
+
+fn stored_commit(id: &str) -> StoredCommit {
+    StoredCommit {
+        id: id.to_string(),
+        parent: None,
+        message: "Commit".to_string(),
+        author: grit::enroute::CommitIdentity {
+            name: "Alice".to_string(),
+            email: "alice@example.test".to_string(),
+        },
+        files: BTreeMap::new(),
+        modes: BTreeMap::new(),
+    }
+}
+
+fn branch_command(old: Option<&str>, new: Option<&str>, force: bool) -> hook::RefCommand {
+    hook::RefCommand {
+        refname: "refs/heads/main".to_string(),
+        old_object_id: old.map(|hex| ObjectId {
+            hex: hex.to_string(),
+        }),
+        new_object_id: new.map(|hex| ObjectId {
+            hex: hex.to_string(),
+        }),
+        force,
+    }
+}
+
+#[tokio::test]
+async fn repository_activity_backfills_and_renders_graphs() -> Result<()> {
+    let harness = Harness::new()?;
+    let (_org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let commit = "a".repeat(40);
+    harness
+        .backend
+        .set_repo_commits(&repo.storage_key, vec![stored_commit(&commit)]);
+
+    let _ = get(&harness.router, "/r/acme/widget", None).await?;
+    let ids = wait_for_repo_activity(&harness, repo.id, |ids| ids.contains(&commit)).await?;
+    assert!(ids.contains(&commit));
+
+    let repo_page = get(&harness.router, "/r/acme/widget", None).await?;
+    assert_eq!(repo_page.status, StatusCode::OK);
+    let repo_html = repo_page.text();
+    assert!(repo_html.contains("class=\"activity-svg"));
+    assert!(repo_html.contains("<h2>Activity</h2>"));
+
+    let _ = get(&harness.router, "/orgs/acme", None).await?;
+    let org_page = get(&harness.router, "/orgs/acme", None).await?;
+    assert_eq!(org_page.status, StatusCode::OK);
+    let org_html = org_page.text();
+    assert!(org_html.contains("class=\"activity-panel\""));
+    assert!(org_html.contains("class=\"activity-svg activity-sparkline\""));
+    assert!(org_html.contains("activity-axis"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn force_pushed_activity_is_discarded_unless_root_setting_retains_it() -> Result<()> {
+    let harness = Harness::new()?;
+    let (_org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let commit_a = "a".repeat(40);
+    let commit_b = "b".repeat(40);
+    let commit_c = "c".repeat(40);
+    harness
+        .backend
+        .set_repo_commits(&repo.storage_key, vec![stored_commit(&commit_a)]);
+    post_receive(
+        &harness,
+        &repo.storage_key,
+        Vec::new(),
+        vec![branch_command(None, Some(&commit_a), false)],
+    )
+    .await?;
+    wait_for_repo_activity(&harness, repo.id, |ids| ids.contains(&commit_a)).await?;
+
+    // Default root setting is false: a force push drops commits that are no
+    // longer reachable from any branch.
+    harness
+        .backend
+        .set_repo_commits(&repo.storage_key, vec![stored_commit(&commit_b)]);
+    post_receive(
+        &harness,
+        &repo.storage_key,
+        Vec::new(),
+        vec![branch_command(Some(&commit_a), Some(&commit_b), true)],
+    )
+    .await?;
+    let ids = wait_for_repo_activity(&harness, repo.id, |ids| {
+        ids.contains(&commit_b) && !ids.contains(&commit_a)
+    })
+    .await?;
+    assert!(!ids.contains(&commit_a));
+
+    // Opting in retains previously counted commits while adding the new tip.
+    harness
+        .store
+        .set_setting_bool("activity_retain_force_pushed", true)?;
+    harness
+        .backend
+        .set_repo_commits(&repo.storage_key, vec![stored_commit(&commit_c)]);
+    post_receive(
+        &harness,
+        &repo.storage_key,
+        Vec::new(),
+        vec![branch_command(Some(&commit_b), Some(&commit_c), true)],
+    )
+    .await?;
+    let ids = wait_for_repo_activity(&harness, repo.id, |ids| {
+        ids.contains(&commit_b) && ids.contains(&commit_c)
+    })
+    .await?;
+    assert!(ids.contains(&commit_b));
+    assert!(ids.contains(&commit_c));
+    Ok(())
+}
+
+#[tokio::test]
+async fn overviews_sort_by_name_and_last_pushed() -> Result<()> {
+    let harness = Harness::new()?;
+    let acme = harness.store.ensure_org("acme")?;
+    let beta = harness.store.ensure_org("beta")?;
+    let widget = harness.store.create_repo(
+        &acme,
+        "widget",
+        "repo-acme-widget",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    let gadget = harness.store.create_repo(
+        &acme,
+        "gadget",
+        "repo-acme-gadget",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    let _tool = harness.store.create_repo(
+        &beta,
+        "tool",
+        "repo-beta-tool",
+        "refs/heads/main",
+        &VisibilityPreset::Public,
+    )?;
+    harness
+        .store
+        .set_repo_last_pushed(widget.id, 1_900_000_002)?;
+    harness
+        .store
+        .set_repo_last_pushed(gadget.id, 1_900_000_001)?;
+
+    let page = get(&harness.router, "/", None).await?;
+    let html = page.text();
+    let acme_pos = html.find("data-name=\"acme\"").expect("acme card");
+    let beta_pos = html.find("data-name=\"beta\"").expect("beta card");
+    assert!(
+        acme_pos < beta_pos,
+        "last pushed desc should put acme first"
+    );
+    assert!(html.contains("Last pushed"));
+    assert!(html.contains("Ascending"));
+    assert!(html.contains("Descending"));
+
+    let by_name = get(&harness.router, "/?sort=name&order=asc", None).await?;
+    let html = by_name.text();
+    let acme_pos = html.find("data-name=\"acme\"").expect("acme card");
+    let beta_pos = html.find("data-name=\"beta\"").expect("beta card");
+    assert!(acme_pos < beta_pos);
+
+    let by_name_desc = get(&harness.router, "/?sort=name&order=desc", None).await?;
+    let html = by_name_desc.text();
+    let acme_pos = html.find("data-name=\"acme\"").expect("acme card");
+    let beta_pos = html.find("data-name=\"beta\"").expect("beta card");
+    assert!(beta_pos < acme_pos);
+
+    let org_page = get(&harness.router, "/orgs/acme?sort=name&order=asc", None).await?;
+    let html = org_page.text();
+    let gadget_pos = html.find("href=\"/r/acme/gadget\"").expect("gadget");
+    let widget_pos = html.find("href=\"/r/acme/widget\"").expect("widget");
+    assert!(gadget_pos < widget_pos);
+
+    let org_page = get(
+        &harness.router,
+        "/orgs/acme?sort=last_pushed&order=asc",
+        None,
+    )
+    .await?;
+    let html = org_page.text();
+    let gadget_pos = html.find("href=\"/r/acme/gadget\"").expect("gadget");
+    let widget_pos = html.find("href=\"/r/acme/widget\"").expect("widget");
+    assert!(gadget_pos < widget_pos);
+    Ok(())
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use crate::activity::{ActivityGraph, ActivityWindow};
 use crate::ci::store::{
     JobRecord, LogLine, RunDetail, RunFilters, RunRecord, StepRecord, get_run_detail_with_logs,
     latest_ci_status, list_runs,
@@ -198,6 +199,209 @@ pub struct LandingQuery {
     q: Option<String>,
     #[serde(default)]
     view: Option<String>,
+    #[serde(default)]
+    sort: Option<String>,
+    #[serde(default)]
+    order: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverviewSort {
+    LastPushed,
+    Name,
+}
+
+impl OverviewSort {
+    fn from_query(value: Option<&str>) -> Self {
+        match value {
+            Some("name") => Self::Name,
+            _ => Self::LastPushed,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LastPushed => "last_pushed",
+            Self::Name => "name",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LastPushed => "Last pushed",
+            Self::Name => "Name",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortOrder {
+    Asc,
+    Desc,
+}
+
+impl SortOrder {
+    fn from_query(value: Option<&str>) -> Self {
+        match value {
+            Some("asc") => Self::Asc,
+            _ => Self::Desc,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Asc => "Ascending",
+            Self::Desc => "Descending",
+        }
+    }
+
+    fn arrow(self) -> &'static str {
+        match self {
+            Self::Asc => "↑",
+            Self::Desc => "↓",
+        }
+    }
+}
+
+fn overview_query_url(
+    path: &str,
+    q: &str,
+    show_hidden: bool,
+    view: Option<RepoListView>,
+    sort: OverviewSort,
+    order: SortOrder,
+) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    if show_hidden {
+        query.append_pair("show_hidden", "true");
+    }
+    if !q.is_empty() {
+        query.append_pair("q", q);
+    }
+    if view == Some(RepoListView::Compact) {
+        query.append_pair("view", "compact");
+    }
+    if sort != OverviewSort::LastPushed {
+        query.append_pair("sort", sort.as_str());
+    }
+    if order != SortOrder::Desc {
+        query.append_pair("order", order.as_str());
+    }
+    let query = query.finish();
+    if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+fn sort_dropdown_html(
+    current_sort: OverviewSort,
+    current_order: SortOrder,
+    url_for: impl Fn(OverviewSort, SortOrder) -> String,
+) -> String {
+    let mut sort_items = String::new();
+    for sort in [OverviewSort::LastPushed, OverviewSort::Name] {
+        let active = sort == current_sort;
+        sort_items.push_str(&format!(
+            "<a class=\"sort-option{}\" href=\"{}\"><span class=\"sort-check\">{}</span><span>{}</span></a>",
+            if active { " active" } else { "" },
+            escape(&url_for(sort, current_order)),
+            if active { "✓" } else { "" },
+            escape(sort.label())
+        ));
+    }
+    let mut order_items = String::new();
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let active = order == current_order;
+        order_items.push_str(&format!(
+            "<a class=\"sort-option{}\" href=\"{}\"><span class=\"sort-check\">{}</span><span>{}</span></a>",
+            if active { " active" } else { "" },
+            escape(&url_for(current_sort, order)),
+            if active { "✓" } else { "" },
+            escape(order.label())
+        ));
+    }
+    format!(
+        "<details class=\"dropdown sort-dropdown\">\
+         <summary class=\"btn btn-sm sort-button\" aria-label=\"Sort repositories\">{}<span>{}</span><span class=\"sort-arrow\">{}</span></summary>\
+         <div class=\"dropdown-menu right sort-menu\">\
+         <h3>Sort by</h3>{}\
+         <div class=\"sort-divider\"></div>\
+         <h3>Order</h3>{}\
+         </div></details>",
+        icon("sort"),
+        escape(current_sort.label()),
+        current_order.arrow(),
+        sort_items,
+        order_items
+    )
+}
+
+fn sort_organizations(
+    organizations: &mut [(OrgRecord, Vec<RepoRecord>)],
+    sort: OverviewSort,
+    order: SortOrder,
+) {
+    organizations.sort_by(|(left_org, left_repos), (right_org, right_repos)| {
+        let left_last = left_repos
+            .iter()
+            .filter_map(|repo| repo.last_pushed_at)
+            .max()
+            .unwrap_or(0);
+        let right_last = right_repos
+            .iter()
+            .filter_map(|repo| repo.last_pushed_at)
+            .max()
+            .unwrap_or(0);
+        let primary = match sort {
+            OverviewSort::LastPushed => left_last.cmp(&right_last),
+            OverviewSort::Name => left_org
+                .name
+                .to_lowercase()
+                .cmp(&right_org.name.to_lowercase()),
+        };
+        let primary = if order == SortOrder::Desc {
+            primary.reverse()
+        } else {
+            primary
+        };
+        primary.then_with(|| {
+            left_org
+                .name
+                .to_lowercase()
+                .cmp(&right_org.name.to_lowercase())
+        })
+    });
+}
+
+fn sort_repositories(
+    repositories: &mut [(RepoRecord, String)],
+    sort: OverviewSort,
+    order: SortOrder,
+) {
+    repositories.sort_by(|(left, _), (right, _)| {
+        let primary = match sort {
+            OverviewSort::LastPushed => left
+                .last_pushed_at
+                .unwrap_or(0)
+                .cmp(&right.last_pushed_at.unwrap_or(0)),
+            OverviewSort::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+        };
+        let primary = if order == SortOrder::Desc {
+            primary.reverse()
+        } else {
+            primary
+        };
+        primary.then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
 }
 
 #[derive(Deserialize)]
@@ -256,6 +460,9 @@ pub async fn landing(
         .map(str::trim)
         .unwrap_or_default()
         .to_lowercase();
+    let raw_query = query.q.as_deref().unwrap_or_default();
+    let sort = OverviewSort::from_query(query.sort.as_deref());
+    let order = SortOrder::from_query(query.order.as_deref());
     let mut organizations: Vec<(OrgRecord, Vec<RepoRecord>)> = Vec::new();
     for org in &orgs {
         if org.name == crate::config_files::ROOT_ORG && !show_hidden {
@@ -292,6 +499,7 @@ pub async fn landing(
             {
                 continue;
             }
+            crate::activity::ensure_activity_backfilled(&state, &repo);
             visible.push(repo);
         }
         if visible.is_empty() {
@@ -305,6 +513,7 @@ pub async fn landing(
         }
         organizations.push((org.clone(), visible));
     }
+    sort_organizations(&mut organizations, sort, order);
     let total = organizations.len();
     let site = site_settings(&state);
     let profile_name = if identity.anonymous {
@@ -323,10 +532,21 @@ pub async fn landing(
         format!("Signed in with {} via OIDC.", identity.issuer)
     };
     let hidden_toggle = if show_hidden {
-        "<a class=\"btn btn-sm\" href=\"/\">Hide hidden repositories</a>"
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">Hide hidden repositories</a>",
+            escape(&overview_query_url(
+                "/", raw_query, false, None, sort, order
+            ))
+        )
     } else {
-        "<a class=\"btn btn-sm\" href=\"/?show_hidden=true\">Show hidden repositories</a>"
+        format!(
+            "<a class=\"btn btn-sm\" href=\"{}\">Show hidden repositories</a>",
+            escape(&overview_query_url("/", raw_query, true, None, sort, order))
+        )
     };
+    let sort_menu = sort_dropdown_html(sort, order, |sort, order| {
+        overview_query_url("/", raw_query, show_hidden, None, sort, order)
+    });
     let mut cards = String::new();
     for (org, repos) in &organizations {
         let description = org.description.trim();
@@ -398,7 +618,7 @@ pub async fn landing(
          </nav></div>\
          <div class=\"repo-list-toolbar\">\
          <input type=\"search\" data-org-filter placeholder=\"Find an organization...\" aria-label=\"Find an organization\" value=\"{}\">\
-         {}</div>\
+         {}{}</div>\
          {}\
          </div></div>",
         profile_avatar,
@@ -406,7 +626,8 @@ pub async fn landing(
         escape(&profile_handle),
         escape(&profile_bio),
         total,
-        escape(query.q.as_deref().unwrap_or_default()),
+        escape(raw_query),
+        sort_menu,
         hidden_toggle,
         list_html
     );
@@ -455,6 +676,8 @@ pub async fn org_page(
         .map(str::trim)
         .unwrap_or_default()
         .to_lowercase();
+    let sort = OverviewSort::from_query(query.sort.as_deref());
+    let order = SortOrder::from_query(query.order.as_deref());
     let repos = match state.store.list_repos(org.id) {
         Ok(repos) => repos,
         Err(error) => {
@@ -470,6 +693,7 @@ pub async fn org_page(
         }
     };
     let mut repositories = Vec::new();
+    let mut activity_repo_ids = Vec::new();
     for repo in repos {
         if repo.hidden && hide_underscores && !show_hidden {
             continue;
@@ -486,6 +710,8 @@ pub async fn org_page(
         {
             continue;
         }
+        crate::activity::ensure_activity_backfilled(&state, &repo);
+        activity_repo_ids.push(repo.id);
         let description = if !repo.description.trim().is_empty() {
             repo.description.trim().to_string()
         } else {
@@ -506,6 +732,7 @@ pub async fn org_page(
     if !can_read_org && repositories.is_empty() {
         return not_found_response(&state, &identity);
     }
+    sort_repositories(&mut repositories, sort, order);
     let total = repositories.len();
     let view = RepoListView::from_query(query.view.as_deref());
     let raw_query = query.q.as_deref().unwrap_or_default();
@@ -513,12 +740,14 @@ pub async fn org_page(
     let hidden_toggle = if show_hidden {
         format!(
             "<a class=\"btn btn-sm\" href=\"{}\">Hide hidden repositories</a>",
-            escape(&org_page_url(&org.name, raw_query, false, view))
+            escape(&org_page_url(
+                &org.name, raw_query, false, view, sort, order
+            ))
         )
     } else {
         format!(
             "<a class=\"btn btn-sm\" href=\"{}\">Show hidden repositories</a>",
-            escape(&org_page_url(&org.name, raw_query, true, view))
+            escape(&org_page_url(&org.name, raw_query, true, view, sort, order))
         )
     };
     let view_toggle = format!(
@@ -535,7 +764,9 @@ pub async fn org_page(
             &org.name,
             raw_query,
             show_hidden,
-            RepoListView::List
+            RepoListView::List,
+            sort,
+            order
         )),
         if view == RepoListView::List {
             " aria-current=\"page\""
@@ -551,7 +782,9 @@ pub async fn org_page(
             &org.name,
             raw_query,
             show_hidden,
-            RepoListView::Compact
+            RepoListView::Compact,
+            sort,
+            order
         )),
         if view == RepoListView::Compact {
             " aria-current=\"page\""
@@ -559,30 +792,66 @@ pub async fn org_page(
             ""
         }
     );
+    let org_name_for_sort = org.name.clone();
+    let sort_menu = sort_dropdown_html(sort, order, |sort, order| {
+        org_page_url(
+            &org_name_for_sort,
+            raw_query,
+            show_hidden,
+            view,
+            sort,
+            order,
+        )
+    });
+    let now = unix_now_seconds();
+    let fallback_graph = || {
+        let window = ActivityWindow::for_oldest(None, now);
+        ActivityGraph {
+            window,
+            buckets: vec![0; window.bucket_count()],
+            total: 0,
+            oldest_commit_at: None,
+        }
+    };
+    let org_graph = if activity_repo_ids.is_empty() {
+        None
+    } else {
+        Some(
+            crate::activity::org_activity_graph(&state.store, &activity_repo_ids, now)
+                .unwrap_or_else(|_| fallback_graph()),
+        )
+    };
+    let mut repo_graphs = BTreeMap::new();
     let mut languages_by_repo: BTreeMap<i64, Option<Vec<LanguageStat>>> = BTreeMap::new();
     for (repo, _) in &repositories {
         let languages = crate::languages::listed_repository_languages(&state, repo);
         languages_by_repo.insert(repo.id, languages);
+        let graph = crate::activity::repo_activity_graph(&state.store, repo.id, now)
+            .unwrap_or_else(|_| fallback_graph());
+        repo_graphs.insert(repo.id, graph);
     }
     let mut rows = String::new();
     for (repo, description) in &repositories {
         let languages = languages_by_repo
             .get(&repo.id)
             .and_then(|languages| languages.as_deref());
+        let graph = repo_graphs.get(&repo.id);
+        let graph_html = graph.map(activity_sparkline_svg).unwrap_or_default();
         let description_html = if description.is_empty() {
             "No description provided.".to_string()
         } else {
             escape(description)
         };
-        let badges = repo_badges_html(repo);
         if view == RepoListView::Compact {
             let language_html = repo_language_html(languages);
+            let compact_badges = repo_badges_html(repo);
             rows.push_str(&format!(
                 "<article class=\"repo-compact-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
                  <span class=\"repo-compact-icon\">{}</span>\
-                 <span class=\"repo-compact-name-wrap\"><a class=\"repo-compact-name\" href=\"/r/{}/{}\">{}</a></span>\
+                 <span class=\"repo-compact-name-wrap\"><a class=\"repo-compact-name\" href=\"/r/{}/{}\">{}</a>{}</span>\
                  <span class=\"repo-compact-desc\">{}</span>\
                  <span class=\"repo-compact-meta\">{}{}</span>\
+                 <span class=\"repo-compact-graph\">{}</span>\
                  </article>",
                 escape(&org.name),
                 escape(&repo.name),
@@ -591,9 +860,11 @@ pub async fn org_page(
                 escape_url(&org.name),
                 escape_url(&repo.name),
                 escape(&repo.name),
+                compact_badges,
                 description_html,
                 language_html,
-                badges
+                repo_visibility_meta_html(repo),
+                graph_html
             ));
         } else {
             let language_html = repo_language_html(languages);
@@ -601,6 +872,16 @@ pub async fn org_page(
                 String::new()
             } else {
                 format!("<span class=\"repo-meta-item\">{language_html}</span>")
+            };
+            let visibility_text = if repo.hidden {
+                format!("{}, hidden", escape(&repo.visibility))
+            } else {
+                escape(&repo.visibility)
+            };
+            let archived_badge = if repo.archived {
+                "<span class=\"badge\">Archived</span>"
+            } else {
+                ""
             };
             rows.push_str(&format!(
                 "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
@@ -612,6 +893,7 @@ pub async fn org_page(
                  <span class=\"repo-meta-item\">{}<code>{}</code></span>\
                  {}\
                  </div></div>\
+                 <div class=\"repo-row-graph\">{}</div>\
                  </article>",
                 escape(&org.name),
                 escape(&repo.name),
@@ -619,15 +901,20 @@ pub async fn org_page(
                 escape_url(&org.name),
                 escape_url(&repo.name),
                 escape(&repo.name),
-                badges,
+                archived_badge,
                 description_html,
-                escape(&repo.visibility),
+                visibility_text,
                 icon("branch"),
                 escape(&repo.default_branch),
-                language_meta
+                language_meta,
+                graph_html
             ));
         }
     }
+    let org_activity_html = org_graph
+        .as_ref()
+        .map(|graph| activity_panel_html("Activity", graph))
+        .unwrap_or_default();
     let list_html = if rows.is_empty() {
         "<div class=\"empty-state\">No repositories to show.</div>".to_string()
     } else if view == RepoListView::Compact {
@@ -663,9 +950,10 @@ pub async fn org_page(
          <nav class=\"profile-tabs\" aria-label=\"Organisation\">\
          <a class=\"profile-tab active\" href=\"{}\">Repositories <span class=\"counter\">{}</span></a>\
          </nav></div>\
+         {}\
          <div class=\"repo-list-toolbar\">\
          <input type=\"search\" data-repo-filter placeholder=\"Find a repository...\" aria-label=\"Find a repository\" value=\"{}\">\
-         {}{}</div>\
+         {}{}{}</div>\
          {}\
          </div></div>",
         org_avatar,
@@ -673,7 +961,9 @@ pub async fn org_page(
         org_description,
         escape(&org_path),
         total,
+        org_activity_html,
         escape(raw_query),
+        sort_menu,
         hidden_toggle,
         view_toggle,
         list_html
@@ -706,35 +996,33 @@ impl RepoListView {
     }
 }
 
-fn org_page_url(org_name: &str, q: &str, show_hidden: bool, view: RepoListView) -> String {
-    let mut query = url::form_urlencoded::Serializer::new(String::new());
-    if show_hidden {
-        query.append_pair("show_hidden", "true");
-    }
-    if !q.is_empty() {
-        query.append_pair("q", q);
-    }
-    if view == RepoListView::Compact {
-        query.append_pair("view", "compact");
-    }
-    let query = query.finish();
+fn org_page_url(
+    org_name: &str,
+    q: &str,
+    show_hidden: bool,
+    view: RepoListView,
+    sort: OverviewSort,
+    order: SortOrder,
+) -> String {
     let path = format!("/orgs/{}", escape_url(org_name));
-    if query.is_empty() {
-        path
-    } else {
-        format!("{path}?{query}")
-    }
+    overview_query_url(&path, q, show_hidden, Some(view), sort, order)
 }
 
 fn repo_badges_html(repo: &RepoRecord) -> String {
-    let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
-    if repo.hidden {
-        badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
-    }
     if repo.archived {
-        badges.push_str("<span class=\"badge\">Archived</span>");
+        "<span class=\"badge\">Archived</span>".to_string()
+    } else {
+        String::new()
     }
-    badges
+}
+
+fn repo_visibility_meta_html(repo: &RepoRecord) -> String {
+    let text = if repo.hidden {
+        format!("{}, hidden", escape(&repo.visibility))
+    } else {
+        escape(&repo.visibility)
+    };
+    format!("<span class=\"repo-meta-item\"><span class=\"dot\"></span>{text}</span>")
 }
 
 fn repo_language_html(languages: Option<&[LanguageStat]>) -> String {
@@ -758,6 +1046,110 @@ fn repo_language_html(languages: Option<&[LanguageStat]>) -> String {
         return String::new();
     }
     format!("<span class=\"repo-language\">{}</span>", top.join(""))
+}
+
+fn activity_paths(graph: &ActivityGraph, width: f64, height: f64) -> Option<(String, String)> {
+    graph.oldest_commit_at?;
+    let visible = graph
+        .window
+        .visible_bucket_count()
+        .min(graph.buckets.len())
+        .max(1);
+    let data = &graph.buckets[..visible];
+    let max = data.iter().copied().max().unwrap_or(0).max(1) as f64;
+    let step = if visible <= 1 {
+        0.0
+    } else {
+        width / (visible - 1) as f64
+    };
+    let points = data
+        .iter()
+        .enumerate()
+        .map(|(index, count)| {
+            let x = index as f64 * step;
+            let y = height - 2.0 - (*count as f64 / max) * (height - 4.0);
+            (x, y)
+        })
+        .collect::<Vec<_>>();
+    let mut line = String::new();
+    for (index, (x, y)) in points.iter().enumerate() {
+        if index == 0 {
+            line.push_str(&format!("M {x:.2} {y:.2}"));
+        } else {
+            line.push_str(&format!(" L {x:.2} {y:.2}"));
+        }
+    }
+    let last_x = points.last().map(|(x, _)| *x).unwrap_or(0.0);
+    let area = format!("{line} L {last_x:.2} {height:.2} L 0 {height:.2} Z");
+    Some((line, area))
+}
+
+fn activity_svg(graph: &ActivityGraph, width: u32, height: u32, class: &str) -> String {
+    let Some((line, area)) = activity_paths(graph, width as f64, height as f64) else {
+        return "<span class=\"activity-empty\" aria-label=\"No commits recorded\">—</span>"
+            .to_string();
+    };
+    let label = format!("{} commits over {}", graph.total, graph.window.label());
+    format!(
+        "<svg class=\"activity-svg {}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\"><title>{}</title><path class=\"activity-area\" d=\"{}\"/><path class=\"activity-line\" d=\"{}\"/></svg>",
+        class,
+        escape(&label),
+        escape(&label),
+        area,
+        line
+    )
+}
+
+fn activity_sparkline_svg(graph: &ActivityGraph) -> String {
+    activity_svg(graph, 112, 32, "activity-sparkline")
+}
+
+fn format_short_date(timestamp: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = timestamp.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{} {}, {}",
+        MONTHS
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("?"),
+        day,
+        year
+    )
+}
+
+fn activity_axis_html(window: &ActivityWindow) -> String {
+    let end_label = if window.rolling {
+        "now".to_string()
+    } else {
+        format_short_date(window.end)
+    };
+    format!(
+        "<div class=\"activity-axis\"><span>{}</span><span>{} window</span><span>{}</span></div>",
+        escape(&format_short_date(window.start)),
+        escape(window.label()),
+        escape(&end_label)
+    )
+}
+
+fn activity_panel_html(title: &str, graph: &ActivityGraph) -> String {
+    if graph.oldest_commit_at.is_none() {
+        return format!(
+            "<section class=\"activity-panel\"><div class=\"activity-panel-head\"><h2>{}</h2></div><div class=\"activity-empty\">No commits recorded yet.</div></section>",
+            escape(title)
+        );
+    }
+    format!(
+        "<section class=\"activity-panel\"><div class=\"activity-panel-head\"><h2>{}</h2><span class=\"activity-total\">{} commits · {}</span></div><div class=\"activity-chart\">{}</div>{}</section>",
+        escape(title),
+        graph.total,
+        escape(graph.window.label()),
+        activity_svg(graph, 520, 96, "activity-chart-svg"),
+        activity_axis_html(&graph.window)
+    )
 }
 
 pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -6842,12 +7234,33 @@ async fn repo_sidebar_html(
                     output.push_str(&card);
                 }
             }
+            RepoSidebarComponent::Activity => {
+                crate::activity::ensure_activity_backfilled(state, repo);
+                if let Ok(graph) =
+                    crate::activity::repo_activity_graph(&state.store, repo.id, unix_now_seconds())
+                {
+                    output.push_str(&repo_activity_card_html(&graph));
+                }
+            }
             RepoSidebarComponent::CommandLine => {
                 output.push_str(&command_section(state, identity, org, repo));
             }
         }
     }
     output
+}
+
+fn repo_activity_card_html(graph: &ActivityGraph) -> String {
+    if graph.oldest_commit_at.is_none() {
+        return "<section class=\"sidebar-card repo-activity-card\"><h2>Activity</h2><p class=\"about-text\">No commits recorded yet.</p></section>".to_string();
+    }
+    format!(
+        "<section class=\"sidebar-card repo-activity-card\"><h2>Activity</h2><p class=\"activity-summary\">{} commits · {}</p><div class=\"activity-chart\">{}</div>{}</section>",
+        graph.total,
+        escape(graph.window.label()),
+        activity_svg(graph, 260, 72, "activity-chart-svg"),
+        activity_axis_html(&graph.window)
+    )
 }
 
 async fn render_path(
@@ -7386,6 +7799,9 @@ fn icon(name: &str) -> &'static str {
         }
         "building" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 384 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M48 0C21.5 0 0 21.5 0 48L0 464c0 26.5 21.5 48 48 48l96 0 0-80c0-26.5 21.5-48 48-48s48 21.5 48 48l0 80 96 0c26.5 0 48-21.5 48-48l0-416c0-26.5-21.5-48-48-48L48 0zM64 240c0-8.8 7.2-16 16-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32zm112-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32c0-8.8 7.2-16 16-16zm80 16c0-8.8 7.2-16 16-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32zM80 96l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32c0-8.8 7.2-16 16-16zm80 16c0-8.8 7.2-16 16-16l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32zM272 96l32 0c8.8 0 16 7.2 16 16l0 32c0 8.8-7.2 16-16 16l-32 0c-8.8 0-16-7.2-16-16l0-32c0-8.8 7.2-16 16-16z\"/></svg>"
+        }
+        "sort" => {
+            "<svg aria-hidden=\"true\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M1 2.5h14V4H1zM1 7.25h10v1.5H1zM1 12h6v1.5H1z\"/></svg>"
         }
         "settings" => {
             "<svg aria-hidden=\"true\" viewBox=\"0 0 512 512\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M495.9 166.6c3.2 8.7 .5 18.4-6.4 24.6l-43.3 39.4c1.1 8.3 1.7 16.8 1.7 25.4s-.6 17.1-1.7 25.4l43.3 39.4c6.9 6.2 9.6 15.9 6.4 24.6c-4.4 11.9-9.7 23.3-15.8 34.3l-4.7 8.1c-6.6 11-14 21.4-22.1 31.2c-5.9 7.2-15.7 9.6-24.5 6.8l-55.7-17.7c-13.4 10.3-28.2 18.9-44 25.4l-12.5 57.1c-2 9.1-9 16.3-18.2 17.8c-13.8 2.3-28 3.5-42.5 3.5s-28.7-1.2-42.5-3.5c-9.2-1.5-16.2-8.7-18.2-17.8l-12.5-57.1c-15.8-6.5-30.6-15.1-44-25.4L83.1 425.9c-8.8 2.8-18.6 .3-24.5-6.8c-8.1-9.8-15.5-20.2-22.1-31.2l-4.7-8.1c-6.1-11-11.4-22.4-15.8-34.3c-3.2-8.7-.5-18.4 6.4-24.6l43.3-39.4C64.6 273.1 64 264.6 64 256s.6-17.1 1.7-25.4L22.4 191.2c-6.9-6.2-9.6-15.9-6.4-24.6c4.4-11.9 9.7-23.3 15.8-34.3l4.7-8.1c6.6-11 14-21.4 22.1-31.2c5.9-7.2 15.7-9.6 24.5-6.8l55.7 17.7c13.4-10.3 28.2-18.9 44-25.4l12.5-57.1c2-9.1 9-16.3 18.2-17.8C227.3 1.2 241.5 0 256 0s28.7 1.2 42.5 3.5c9.2 1.5 16.2 8.7 18.2 17.8l12.5 57.1c15.8 6.5 30.6 15.1 44 25.4l55.7-17.7c8.8-2.8 18.6-.3 24.5 6.8c8.1 9.8 15.5 20.2 22.1 31.2l4.7 8.1c6.1 11 11.4 22.4 15.8 34.3zM256 336a80 80 0 1 0 0-160 80 80 0 1 0 0 160z\"/></svg>"

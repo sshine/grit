@@ -15,10 +15,6 @@ The forge landing page shows organisation cards with accessible repository
 count, public repository count and visible release count. Further aggregate
 metrics are deferred until they can be served from cheap scoped aggregates:
 
-- **Last activity / last pushed** — needs the latest ref timestamp from Enroute
-  for every repository in the organisation, which would fan out one backend
-  lookup per repository; a cached per-repository last-pushed projection could
-  power cards and sorting.
 - **Contributor counts and commit totals** — require walking commit history
   beyond the current bounded first-page summaries; cache per-repository totals
   when they are computed.

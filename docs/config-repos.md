@@ -38,13 +38,16 @@ allow_mutations = true
 [display]
 hide_underscore_repos = true
 hide_unauthorized_pages = true
-repo_sidebar = ["about", "clone", "contributors", "releases", "languages", "command_line"]
+repo_sidebar = ["about", "clone", "contributors", "releases", "languages", "activity", "command_line"]
 repo_tabs = ["code", "commits", "branches", "tags", "actions", "releases", "settings"]
 
 [site]
 title = "grit"
 subtitle = "git forge"
 description = "A minimal OIDC-first Git forge built on Enroute. Sign in to see private repositories."
+
+[activity]
+retain_force_pushed = false
 ```
 
 `schema_version` records applied configuration/RBAC migrations; a missing value
@@ -61,8 +64,8 @@ wizard fields, `display.hide_unauthorized_pages`, `display.repo_sidebar` and
 
 `display.repo_sidebar` selects the right-hand bar components shown on
 repository pages and their order. The components are `about`, `clone`,
-`contributors`, `releases`, `languages` and `command_line`; the default order
-is `["about", "clone", "contributors", "releases", "languages", "command_line"]`.
+`contributors`, `releases`, `languages`, `activity` and `command_line`; the default order
+is `["about", "clone", "contributors", "releases", "languages", "activity", "command_line"]`.
 Omitting a component hides it, and an empty list hides every component. Unknown
 or duplicate component names are configuration validation errors. A component
 whose data is empty (for example `languages` before any code is detected or
