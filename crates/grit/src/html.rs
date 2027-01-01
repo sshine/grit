@@ -742,15 +742,22 @@ fn repo_language_html(languages: Option<&[LanguageStat]>) -> String {
         return "<span class=\"repo-language repo-language-pending\">Calculating…</span>"
             .to_string();
     };
-    let Some(top) = languages.iter().find(|stat| stat.code > 0) else {
+    let top = languages
+        .iter()
+        .filter(|stat| stat.code > 0)
+        .take(2)
+        .map(|stat| {
+            format!(
+                "<span class=\"repo-language-item\"><span class=\"language-dot\" style=\"background-color: {}\"></span><span class=\"repo-language-name\">{}</span></span>",
+                language_color(&stat.name),
+                escape(&stat.name)
+            )
+        })
+        .collect::<Vec<_>>();
+    if top.is_empty() {
         return String::new();
-    };
-    let color = language_color(&top.name);
-    format!(
-        "<span class=\"repo-language\"><span class=\"language-dot\" style=\"background-color: {color}\"></span><span class=\"repo-language-name\">{}</span><span class=\"repo-language-percent\">{}</span></span>",
-        escape(&top.name),
-        escape(&format_language_percentage(top.percentage))
-    )
+    }
+    format!("<span class=\"repo-language\">{}</span>", top.join(""))
 }
 
 pub async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Response {

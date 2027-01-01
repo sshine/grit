@@ -1739,6 +1739,7 @@ async fn html_org_overview_has_compact_view_and_queued_languages() -> Result<()>
         "src/main.rs".to_string(),
         b"fn main() {\n    println!(\"hi\");\n}\n".to_vec(),
     );
+    widget_files.insert("tool.py".to_string(), b"print(1)\n".to_vec());
     harness.backend.set_repo_commits(
         &widget.storage_key,
         vec![StoredCommit {
@@ -1788,7 +1789,7 @@ async fn html_org_overview_has_compact_view_and_queued_languages() -> Result<()>
     assert!(list_html.contains("class=\"profile-repo-row\""));
     assert!(list_html.contains("repo-language-name\">Rust</span>"));
     assert!(list_html.contains("repo-language-name\">Python</span>"));
-    assert!(list_html.contains("100.0%"));
+    assert!(!list_html.contains("100.0%"));
 
     let compact = get(&harness.router, "/orgs/acme?view=compact", None).await?;
     assert_eq!(compact.status, StatusCode::OK);
