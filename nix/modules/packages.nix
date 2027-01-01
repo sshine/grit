@@ -17,6 +17,7 @@
           nativeBuildInputs = [
             buildPkgs.pkg-config
             buildPkgs.git
+            buildPkgs.mold
           ];
           buildInputs = [
             buildPkgs.aws-lc
@@ -52,6 +53,7 @@
           nativeBuildInputs = [
             buildPkgs.pkg-config
             buildPkgs.git
+            buildPkgs.mold
           ];
           buildInputs = [
             buildPkgs.aws-lc

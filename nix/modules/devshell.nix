@@ -7,6 +7,7 @@
         pkgs.rustfmt
         pkgs.clippy
         pkgs.rust-analyzer
+        pkgs.mold
         pkgs.git
         pkgs.just
         pkgs.kubernetes-helm

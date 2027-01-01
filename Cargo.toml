@@ -49,3 +49,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [workspace.dependencies.protox]
 version = "0.9"
+
+[profile.dev]
+debug = 0
