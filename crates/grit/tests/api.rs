@@ -2017,6 +2017,9 @@ async fn repository_activity_backfills_and_renders_graphs() -> Result<()> {
     assert!(org_html.contains("data-activity-tab=\"graph\""));
     assert!(org_html.contains("data-activity-tab=\"heatmap\""));
     assert!(org_html.contains("class=\"activity-heatmap\""));
+    assert!(org_html.contains("data-activity-date="));
+    assert!(org_html.contains("data-activity-repos="));
+    assert!(org_html.contains("&quot;name&quot;:&quot;widget&quot;"));
     Ok(())
 }
 

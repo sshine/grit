@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
@@ -334,10 +334,11 @@ pub struct ActivityGraph {
     pub oldest_commit_at: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivityCalendarDay {
     pub day: i64,
     pub count: u64,
+    pub repos: Vec<(i64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -362,10 +363,17 @@ pub fn org_activity_calendar(
     let leading_cells = (start_day + 4).rem_euclid(7) as usize;
     let weeks = (leading_cells + 365).div_ceil(7);
     let mut counts = HashMap::<i64, u64>::new();
-    if !repo_ids.is_empty() {
-        for (day, commits) in store.activity_daily_between(repo_ids, start_day, end_day)? {
+    let mut repo_counts = HashMap::<i64, BTreeMap<i64, u64>>::new();
+    for repo_id in repo_ids {
+        for (day, commits) in store.activity_daily_between(&[*repo_id], start_day, end_day)? {
             if commits > 0 {
-                *counts.entry(day).or_default() += commits as u64;
+                let count = commits as u64;
+                *counts.entry(day).or_default() += count;
+                *repo_counts
+                    .entry(day)
+                    .or_default()
+                    .entry(*repo_id)
+                    .or_default() += count;
             }
         }
     }
@@ -376,7 +384,16 @@ pub fn org_activity_calendar(
         let count = counts.get(&day).copied().unwrap_or(0);
         total = total.saturating_add(count);
         max = max.max(count);
-        days.push(ActivityCalendarDay { day, count });
+        let repos = repo_counts
+            .get(&day)
+            .map(|by_repo| {
+                by_repo
+                    .iter()
+                    .map(|(repo_id, count)| (*repo_id, *count))
+                    .collect()
+            })
+            .unwrap_or_default();
+        days.push(ActivityCalendarDay { day, count, repos });
     }
     Ok(ActivityCalendar {
         start_day,
@@ -508,5 +525,52 @@ mod tests {
         );
         assert_eq!(calendar.total, 0);
         assert_eq!(calendar.max, 0);
+    }
+
+    #[test]
+    fn activity_calendar_includes_per_repo_daily_counts() {
+        use crate::model::VisibilityPreset;
+
+        let now: i64 = 1_800_000_000;
+        let day_start = now.div_euclid(DAY_SECONDS) * DAY_SECONDS;
+        let store = Store::open_in_memory().expect("open in-memory store");
+        let org = store.ensure_org("acme").expect("create org");
+        let alpha = store
+            .create_repo(
+                &org,
+                "alpha",
+                "repo-alpha",
+                "refs/heads/main",
+                &VisibilityPreset::Public,
+            )
+            .expect("create alpha");
+        let beta = store
+            .create_repo(
+                &org,
+                "beta",
+                "repo-beta",
+                "refs/heads/main",
+                &VisibilityPreset::Public,
+            )
+            .expect("create beta");
+        store
+            .replace_repo_activity(
+                alpha.id,
+                &[
+                    ("a1".to_string(), day_start + 100),
+                    ("a2".to_string(), day_start + 200),
+                ],
+                None,
+                now,
+            )
+            .expect("store alpha activity");
+        store
+            .replace_repo_activity(beta.id, &[("b1".to_string(), day_start + 300)], None, now)
+            .expect("store beta activity");
+        let calendar =
+            org_activity_calendar(&store, &[alpha.id, beta.id], now).expect("build calendar");
+        let today = calendar.days.last().expect("today cell");
+        assert_eq!(today.count, 3);
+        assert_eq!(today.repos, vec![(alpha.id, 2), (beta.id, 1)]);
     }
 }

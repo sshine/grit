@@ -1319,6 +1319,7 @@ button.copy-button:hover {
 .activity-heatmap {
   --heat-cell: 11px;
   --heat-gap: 3px;
+  position: relative;
 }
 
 .activity-heatmap-scroll {
@@ -1398,6 +1399,12 @@ button.copy-button:hover {
   background: transparent;
 }
 
+.activity-heatmap-cell:not(.activity-heatmap-blank):hover {
+  position: relative;
+  z-index: 1;
+  box-shadow: 0 0 0 2px var(--fg);
+}
+
 .activity-heatmap-swatch {
   display: inline-block;
 }
@@ -1447,6 +1454,49 @@ button.copy-button:hover {
 .activity-heatmap-legend .activity-heatmap-swatch {
   width: 11px;
   height: 11px;
+}
+
+.activity-heatmap-tooltip {
+  min-width: 170px;
+  max-width: min(300px, calc(100vw - 32px));
+  white-space: normal;
+}
+
+.activity-heatmap-tooltip-date {
+  font-weight: 600;
+}
+
+.activity-heatmap-tooltip-total {
+  margin-top: 1px;
+  opacity: 0.85;
+}
+
+.activity-heatmap-tooltip-repos {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 5px 0 0;
+  padding: 5px 0 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  list-style: none;
+}
+
+.activity-heatmap-tooltip-repos li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.activity-heatmap-tooltip-repo {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.activity-heatmap-tooltip-count {
+  white-space: nowrap;
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
 }
 
 .sort-button {

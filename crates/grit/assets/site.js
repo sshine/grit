@@ -602,6 +602,103 @@
     });
   }
 
+  function initActivityHeatmap() {
+    document.querySelectorAll(".activity-heatmap").forEach(function (map) {
+      if (map.getAttribute("data-activity-heatmap-ready") === "true") {
+        return;
+      }
+      map.setAttribute("data-activity-heatmap-ready", "true");
+      const grid = map.querySelector(".activity-heatmap-grid");
+      if (!grid) {
+        return;
+      }
+      const tooltip = document.createElement("div");
+      tooltip.className = "activity-tooltip activity-heatmap-tooltip";
+      tooltip.hidden = true;
+      map.appendChild(tooltip);
+      let activeCell = null;
+      function hide() {
+        activeCell = null;
+        tooltip.hidden = true;
+      }
+      function position(cell) {
+        const mapRect = map.getBoundingClientRect();
+        const cellRect = cell.getBoundingClientRect();
+        const tooltipRect = tooltip.getBoundingClientRect();
+        let left =
+          cellRect.left - mapRect.left + cellRect.width / 2 - tooltipRect.width / 2;
+        left = Math.max(0, Math.min(left, Math.max(0, mapRect.width - tooltipRect.width)));
+        let top = cellRect.top - mapRect.top - tooltipRect.height - 8;
+        if (top < 0) {
+          top = cellRect.bottom - mapRect.top + 8;
+        }
+        tooltip.style.left = left + "px";
+        tooltip.style.top = top + "px";
+      }
+      function show(cell) {
+        if (cell === activeCell) {
+          return;
+        }
+        activeCell = cell;
+        const date = cell.getAttribute("data-activity-date") || "";
+        const total = Number(cell.getAttribute("data-count")) || 0;
+        let repos = [];
+        try {
+          repos = JSON.parse(cell.getAttribute("data-activity-repos") || "[]");
+        } catch (_) {
+          repos = [];
+        }
+        tooltip.textContent = "";
+        const dateLine = document.createElement("div");
+        dateLine.className = "activity-heatmap-tooltip-date";
+        dateLine.textContent = date;
+        tooltip.appendChild(dateLine);
+        const totalLine = document.createElement("div");
+        totalLine.className = "activity-heatmap-tooltip-total";
+        totalLine.textContent = total + (total === 1 ? " commit total" : " commits total");
+        tooltip.appendChild(totalLine);
+        if (Array.isArray(repos) && repos.length) {
+          const list = document.createElement("ul");
+          list.className = "activity-heatmap-tooltip-repos";
+          repos.forEach(function (repo) {
+            const name = repo && repo.name ? String(repo.name) : "";
+            if (!name) {
+              return;
+            }
+            const count = Number(repo.count) || 0;
+            const item = document.createElement("li");
+            const nameEl = document.createElement("span");
+            nameEl.className = "activity-heatmap-tooltip-repo";
+            nameEl.textContent = name;
+            const countEl = document.createElement("span");
+            countEl.className = "activity-heatmap-tooltip-count";
+            countEl.textContent = count + (count === 1 ? " commit" : " commits");
+            item.appendChild(nameEl);
+            item.appendChild(countEl);
+            list.appendChild(item);
+          });
+          if (list.childNodes.length) {
+            tooltip.appendChild(list);
+          }
+        }
+        tooltip.hidden = false;
+        position(cell);
+      }
+      grid.addEventListener("pointermove", function (event) {
+        const target =
+          event.target && event.target.closest
+            ? event.target.closest("[data-activity-day]")
+            : null;
+        if (!target || !grid.contains(target)) {
+          hide();
+          return;
+        }
+        show(target);
+      });
+      grid.addEventListener("pointerleave", hide);
+    });
+  }
+
   function initCharCounters() {
     document.querySelectorAll("[data-char-input]").forEach(function (input) {
       const key = input.getAttribute("data-char-input");
@@ -928,6 +1025,7 @@
     initBlobViews();
     initActivityTabs();
     initActivityCharts();
+    initActivityHeatmap();
     initCharCounters();
     initBindingGroups();
     initRelativeTimes();

@@ -694,6 +694,7 @@ pub async fn org_page(
     };
     let mut repositories = Vec::new();
     let mut activity_repo_ids = Vec::new();
+    let mut activity_repo_names = BTreeMap::new();
     for repo in repos {
         if repo.hidden && hide_underscores && !show_hidden {
             continue;
@@ -712,6 +713,7 @@ pub async fn org_page(
         }
         crate::activity::ensure_activity_backfilled(&state, &repo);
         activity_repo_ids.push(repo.id);
+        activity_repo_names.insert(repo.id, repo.name.clone());
         let description = if !repo.description.trim().is_empty() {
             repo.description.trim().to_string()
         } else {
@@ -909,7 +911,14 @@ pub async fn org_page(
     };
     let org_activity_html = org_graph
         .as_ref()
-        .map(|graph| activity_panel_html("Activity", graph, org_calendar.as_ref()))
+        .map(|graph| {
+            activity_panel_html(
+                "Activity",
+                graph,
+                org_calendar.as_ref(),
+                &activity_repo_names,
+            )
+        })
         .unwrap_or_default();
     let list_html = if rows.is_empty() {
         "<div class=\"empty-state\">No repositories to show.</div>".to_string()
@@ -1210,7 +1219,10 @@ fn activity_heat_level(count: u64, max: u64) -> u8 {
     (((count as f64 / denominator) * 4.0).ceil() as u8).clamp(1, 4)
 }
 
-fn activity_heatmap_html(calendar: &ActivityCalendar) -> String {
+fn activity_heatmap_html(
+    calendar: &ActivityCalendar,
+    repo_names: &BTreeMap<i64, String>,
+) -> String {
     let mut cells = String::new();
     for _ in 0..calendar.leading_cells {
         cells.push_str(
@@ -1219,18 +1231,37 @@ fn activity_heatmap_html(calendar: &ActivityCalendar) -> String {
     }
     for day in &calendar.days {
         let date_label = format_short_date(day.day * 86_400);
-        let count_label = if day.count == 1 {
-            "1 commit".to_string()
-        } else {
-            format!("{} commits", day.count)
-        };
-        let label = format!("{date_label} · {count_label}");
         let level = activity_heat_level(day.count, calendar.max);
+        let mut repos = day
+            .repos
+            .iter()
+            .filter_map(|(repo_id, count)| {
+                repo_names.get(repo_id).map(|name| (name.clone(), *count))
+            })
+            .collect::<Vec<_>>();
+        repos.sort_by(|left, right| {
+            left.0
+                .to_lowercase()
+                .cmp(&right.0.to_lowercase())
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let repos_attr = if repos.is_empty() {
+            String::new()
+        } else {
+            let payload = serde_json::Value::Array(
+                repos
+                    .iter()
+                    .map(|(name, count)| serde_json::json!({ "name": name, "count": count }))
+                    .collect(),
+            )
+            .to_string();
+            format!(" data-activity-repos=\"{}\"", escape(&payload))
+        };
         cells.push_str(&format!(
-            "<span class=\"activity-heatmap-cell level-{level}\" data-activity-day=\"{}\" data-count=\"{}\" title=\"{}\" aria-hidden=\"true\"></span>",
+            "<span class=\"activity-heatmap-cell level-{level}\" data-activity-day=\"{}\" data-activity-date=\"{}\" data-count=\"{}\"{repos_attr} aria-hidden=\"true\"></span>",
             day.day,
-            day.count,
-            escape(&label)
+            escape(&date_label),
+            day.count
         ));
     }
     let grid_start = calendar.start_day - calendar.leading_cells as i64;
@@ -1310,6 +1341,7 @@ fn activity_panel_html(
     title: &str,
     graph: &ActivityGraph,
     calendar: Option<&ActivityCalendar>,
+    repo_names: &BTreeMap<i64, String>,
 ) -> String {
     if graph.oldest_commit_at.is_none() {
         return format!(
@@ -1329,7 +1361,7 @@ fn activity_panel_html(
             axis
         );
     };
-    let heatmap = activity_heatmap_html(calendar);
+    let heatmap = activity_heatmap_html(calendar, repo_names);
     format!(
         "<section class=\"activity-panel\">\
          <div class=\"activity-panel-head\">\

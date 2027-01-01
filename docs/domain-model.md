@@ -57,7 +57,8 @@ prefer the canonical term below and treat the other word as a bug.
   visible repositories' activity. An **activity heatmap** is the calendar view
   of organisation activity: one square per UTC day over the last year, shaded
   by commit count; organisation pages show it as a tab beside the activity
-  graph. `_root/_config/config.toml`'s
+  graph, and hovering a day shows the total and per-repository commit counts for
+  that day. `_root/_config/config.toml`'s
   `[activity] retain_force_pushed` setting controls whether commits discarded by
   a force push or branch deletion remain in the graph; it defaults to `false`.
 - **language distribution** — A derived per-repository view of code lines by
