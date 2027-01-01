@@ -2021,6 +2021,41 @@ async fn repository_activity_backfills_and_renders_graphs() -> Result<()> {
 }
 
 #[tokio::test]
+async fn html_org_overview_shows_visibility_pills_and_lowercase_hidden() -> Result<()> {
+    let harness = Harness::new()?;
+    let _ = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    let _ = make_simple_repo(&harness.store, "_hidden", VisibilityPreset::Public)?;
+
+    let page = get(&harness.router, "/orgs/acme?show_hidden=true", None).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(
+        html.contains("<a href=\"/r/acme/widget\">widget</a><span class=\"badge\">public</span>")
+    );
+    assert!(html.contains(
+        "<a href=\"/r/acme/_hidden\">_hidden</a><span class=\"badge\">public</span><span class=\"badge badge-warning\">hidden</span>"
+    ));
+    assert!(!html.contains("class=\"dot\""));
+    assert!(!html.contains(">Hidden<"));
+
+    let compact = get(
+        &harness.router,
+        "/orgs/acme?show_hidden=true&view=compact",
+        None,
+    )
+    .await?;
+    assert_eq!(compact.status, StatusCode::OK);
+    let compact_html = compact.text();
+    assert!(compact_html.contains(
+        "<a class=\"repo-compact-name\" href=\"/r/acme/widget\">widget</a><span class=\"badge\">public</span>"
+    ));
+    assert!(compact_html.contains("class=\"badge badge-warning\">hidden</span>"));
+    assert!(!compact_html.contains("class=\"dot\""));
+    assert!(!compact_html.contains(">Hidden<"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn force_pushed_activity_is_discarded_unless_root_setting_retains_it() -> Result<()> {
     let harness = Harness::new()?;
     let (_org, repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;

@@ -15,9 +15,9 @@ repository, and a Git push to a `_config` repository is validated in
 - Every organisation gets its own `org/_config` repository. `_config` is a
   reserved repository name and cannot be created through the repository API or
   renamed/deleted through it.
-- All repository names beginning with `_` are **hidden**. Hidden is orthogonal
+- All repository names beginning with `_` are **hidden**. hidden is orthogonal
   to `public`, `internal` and `private`: access is still decided by normal RBAC
-  bindings and visibility presets. Hidden repositories are omitted from normal
+  bindings and visibility presets. hidden repositories are omitted from normal
   listings and can be included with `show_hidden=true` (API/HTML) or
   `--show-hidden` (CLI). The instance setting `display.hide_underscore_repos`
   in `_root/_config/config.toml` defaults to `true`; when set to `false`,

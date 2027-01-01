@@ -1067,15 +1067,6 @@ button.copy-button:hover {
   flex: 0 0 auto;
 }
 
-.repo-row-meta .dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #db6d28;
-  display: inline-block;
-  flex: 0 0 auto;
-}
-
 .repo-language {
   display: inline-flex;
   align-items: center;
@@ -1567,15 +1558,6 @@ button.copy-button:hover {
   color: var(--fg-muted);
   font-size: 12px;
   white-space: nowrap;
-}
-
-.repo-compact-meta .dot {
-  display: inline-block;
-  flex: 0 0 auto;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #db6d28;
 }
 
 .repo-list-toolbar .repo-view-toggle {

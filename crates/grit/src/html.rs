@@ -850,7 +850,7 @@ pub async fn org_page(
                  <span class=\"repo-compact-icon\">{}</span>\
                  <span class=\"repo-compact-name-wrap\"><a class=\"repo-compact-name\" href=\"/r/{}/{}\">{}</a>{}</span>\
                  <span class=\"repo-compact-desc\">{}</span>\
-                 <span class=\"repo-compact-meta\">{}{}</span>\
+                 <span class=\"repo-compact-meta\">{}</span>\
                  <span class=\"repo-compact-graph\">{}</span>\
                  </article>",
                 escape(&org.name),
@@ -863,7 +863,6 @@ pub async fn org_page(
                 compact_badges,
                 description_html,
                 language_html,
-                repo_visibility_meta_html(repo),
                 graph_html
             ));
         } else {
@@ -873,23 +872,13 @@ pub async fn org_page(
             } else {
                 format!("<span class=\"repo-meta-item\">{language_html}</span>")
             };
-            let visibility_text = if repo.hidden {
-                format!("{}, hidden", escape(&repo.visibility))
-            } else {
-                escape(&repo.visibility)
-            };
-            let archived_badge = if repo.archived {
-                "<span class=\"badge\">Archived</span>"
-            } else {
-                ""
-            };
+            let badges = repo_badges_html(repo);
             rows.push_str(&format!(
                 "<article class=\"profile-repo-row\" data-repo-row data-name=\"{}/{}\" data-desc=\"{}\">\
                  <div class=\"repo-row-main\">\
                  <h2 class=\"repo-row-title\"><a href=\"/r/{}/{}\">{}</a>{}</h2>\
                  <p class=\"repo-row-desc\">{}</p>\
                  <div class=\"repo-row-meta\">\
-                 <span class=\"repo-meta-item\"><span class=\"dot\"></span>{}</span>\
                  <span class=\"repo-meta-item\">{}<code>{}</code></span>\
                  {}\
                  </div></div>\
@@ -901,9 +890,8 @@ pub async fn org_page(
                 escape_url(&org.name),
                 escape_url(&repo.name),
                 escape(&repo.name),
-                archived_badge,
+                badges,
                 description_html,
-                visibility_text,
                 icon("branch"),
                 escape(&repo.default_branch),
                 language_meta,
@@ -1017,20 +1005,14 @@ fn org_page_url(
 }
 
 fn repo_badges_html(repo: &RepoRecord) -> String {
-    if repo.archived {
-        "<span class=\"badge\">Archived</span>".to_string()
-    } else {
-        String::new()
+    let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
+    if repo.hidden {
+        badges.push_str("<span class=\"badge badge-warning\">hidden</span>");
     }
-}
-
-fn repo_visibility_meta_html(repo: &RepoRecord) -> String {
-    let text = if repo.hidden {
-        format!("{}, hidden", escape(&repo.visibility))
-    } else {
-        escape(&repo.visibility)
-    };
-    format!("<span class=\"repo-meta-item\"><span class=\"dot\"></span>{text}</span>")
+    if repo.archived {
+        badges.push_str("<span class=\"badge\">Archived</span>");
+    }
+    badges
 }
 
 fn repo_language_html(languages: Option<&[LanguageStat]>) -> String {
@@ -6878,7 +6860,7 @@ async fn repo_header_html(
     let tag_label = "Tags";
     let mut badges = format!("<span class=\"badge\">{}</span>", escape(&repo.visibility));
     if repo.hidden {
-        badges.push_str("<span class=\"badge badge-warning\">Hidden</span>");
+        badges.push_str("<span class=\"badge badge-warning\">hidden</span>");
     }
     if repo.archived {
         badges.push_str("<span class=\"badge\">Archived</span>");
@@ -7237,7 +7219,7 @@ fn repo_about_card_html(org: &OrgRecord, repo: &RepoRecord) -> String {
     );
     if repo.hidden {
         meta.push_str(&format!(
-            "<li>{}<span><strong>Hidden</strong> underscore-prefixed repository</span></li>",
+            "<li>{}<span><strong>hidden</strong> underscore-prefixed repository</span></li>",
             icon("lock")
         ));
     }
