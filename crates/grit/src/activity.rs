@@ -282,6 +282,18 @@ impl ActivityWindow {
         }
     }
 
+    pub fn short_label(&self) -> &'static str {
+        match self.span_seconds {
+            s if s <= DAY_SECONDS => "1d",
+            s if s <= 3 * DAY_SECONDS => "3d",
+            s if s <= 7 * DAY_SECONDS => "7d",
+            s if s <= 30 * DAY_SECONDS => "30d",
+            s if s <= 90 * DAY_SECONDS => "90d",
+            s if s <= 180 * DAY_SECONDS => "180d",
+            _ => "1y",
+        }
+    }
+
     pub fn bucket_seconds(&self) -> i64 {
         match self.span_seconds {
             s if s <= DAY_SECONDS => HOUR_SECONDS,
@@ -475,6 +487,7 @@ mod tests {
         assert!(
             ActivityWindow::for_oldest(Some(now - 20 * DAY_SECONDS), now).uses_daily_aggregate()
         );
+        assert_eq!(week.short_label(), "7d");
     }
 
     #[test]

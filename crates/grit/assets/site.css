@@ -1005,7 +1005,7 @@ button.copy-button:hover {
 
 .profile-repo-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 24px;
   padding: 20px 0;
@@ -1013,6 +1013,7 @@ button.copy-button:hover {
 }
 
 .repo-row-main {
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -1029,6 +1030,7 @@ button.copy-button:hover {
 
 .repo-row-title a {
   color: var(--accent);
+  overflow-wrap: anywhere;
 }
 
 .repo-row-title .repo-title-sep {
@@ -1040,13 +1042,14 @@ button.copy-button:hover {
   margin: 0 0 8px;
   color: var(--fg-muted);
   font-size: 14px;
+  overflow-wrap: anywhere;
 }
 
 .repo-row-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 6px 14px;
   color: var(--fg-muted);
   font-size: 12px;
   line-height: 1;
@@ -1101,7 +1104,7 @@ button.copy-button:hover {
 
 .repo-compact-row {
   display: grid;
-  grid-template-columns: 18px 220px minmax(0, 1fr) auto 112px;
+  grid-template-columns: 18px minmax(140px, 240px) minmax(0, 1fr) auto 112px;
   grid-template-areas: "icon name desc meta graph";
   align-items: center;
   gap: 12px;
@@ -1112,15 +1115,20 @@ button.copy-button:hover {
 .repo-compact-graph {
   grid-area: graph;
   display: flex;
-  align-items: center;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
+  align-self: center;
 }
 
 .repo-row-graph {
   display: flex;
   flex: 0 0 112px;
-  align-items: center;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
 }
 
 .activity-svg {
@@ -1132,6 +1140,12 @@ button.copy-button:hover {
 .repo-row-graph .activity-svg {
   width: 112px;
   height: 32px;
+}
+
+.repo-compact-graph .activity-empty,
+.repo-row-graph .activity-empty {
+  width: 100%;
+  text-align: center;
 }
 
 .activity-area {
@@ -1152,6 +1166,31 @@ button.copy-button:hover {
 .activity-empty {
   color: var(--fg-muted);
   font-size: 12px;
+}
+
+.activity-timespan {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  color: var(--fg-muted);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.activity-timespan-stick {
+  display: block;
+  width: 100%;
+  height: 5px;
+  background:
+    linear-gradient(currentColor, currentColor) center / 100% 1px no-repeat,
+    linear-gradient(currentColor, currentColor) left / 1px 100% no-repeat,
+    linear-gradient(currentColor, currentColor) right / 1px 100% no-repeat;
+}
+
+.activity-timespan-label {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .activity-panel {
@@ -1493,7 +1532,9 @@ button.copy-button:hover {
 .repo-compact-name-wrap {
   grid-area: name;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: 6px;
   min-width: 0;
   overflow: hidden;
 }
@@ -3514,30 +3555,49 @@ textarea.form-control {
   }
 
   .profile-repo-row {
-    flex-direction: column;
+    flex-direction: row;
+    align-items: center;
     gap: 12px;
+  }
+
+  .repo-compact-row {
+    grid-template-columns: 18px minmax(0, 1fr) 112px;
+    grid-template-areas:
+      "icon name graph"
+      ". desc graph"
+      ". meta graph";
+    row-gap: 4px;
+  }
+
+  .repo-compact-graph {
+    justify-content: center;
+    align-self: center;
+  }
+
+  .repo-compact-name-wrap {
+    overflow: visible;
+  }
+
+  .repo-compact-name {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .repo-compact-desc {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .repo-compact-meta {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    white-space: normal;
   }
 
   .activity-panel-head {
     align-items: flex-start;
     flex-wrap: wrap;
-  }
-
-  .repo-compact-row {
-    grid-template-columns: 18px minmax(0, 1fr) auto;
-    grid-template-areas:
-      "icon name meta"
-      ". desc desc"
-      ". graph graph";
-    row-gap: 4px;
-  }
-
-  .repo-compact-graph {
-    justify-content: flex-start;
-  }
-
-  .repo-compact-desc {
-    white-space: normal;
   }
 
   .org-grid {

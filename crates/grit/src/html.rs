@@ -836,7 +836,7 @@ pub async fn org_page(
             .get(&repo.id)
             .and_then(|languages| languages.as_deref());
         let graph = repo_graphs.get(&repo.id);
-        let graph_html = graph.map(activity_sparkline_svg).unwrap_or_default();
+        let graph_html = graph.map(activity_sparkline_html).unwrap_or_default();
         let description_html = if description.is_empty() {
             "No description provided.".to_string()
         } else {
@@ -1139,8 +1139,24 @@ fn activity_svg(
     )
 }
 
-fn activity_sparkline_svg(graph: &ActivityGraph) -> String {
-    activity_svg(graph, 112, 32, "activity-sparkline", false)
+fn activity_sparkline_html(graph: &ActivityGraph) -> String {
+    if graph.oldest_commit_at.is_none() {
+        return activity_svg(graph, 112, 32, "activity-sparkline", false);
+    }
+    format!(
+        "{}{}",
+        activity_svg(graph, 112, 32, "activity-sparkline", false),
+        activity_timespan_html(&graph.window)
+    )
+}
+
+fn activity_timespan_html(window: &ActivityWindow) -> String {
+    format!(
+        "<span class=\"activity-timespan\" title=\"{} window\" aria-label=\"Timespan: {}\"><span class=\"activity-timespan-stick\" aria-hidden=\"true\"></span><span class=\"activity-timespan-label\">{}</span></span>",
+        escape(window.label()),
+        escape(window.label()),
+        escape(window.short_label())
+    )
 }
 
 const SHORT_MONTHS: [&str; 12] = [

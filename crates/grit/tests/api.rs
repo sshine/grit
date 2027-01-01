@@ -2009,6 +2009,8 @@ async fn repository_activity_backfills_and_renders_graphs() -> Result<()> {
     let org_html = org_page.text();
     assert!(org_html.contains("class=\"activity-panel\""));
     assert!(org_html.contains("class=\"activity-svg activity-sparkline\""));
+    assert!(org_html.contains("class=\"activity-timespan\""));
+    assert!(org_html.contains("class=\"activity-timespan-stick\""));
     assert!(org_html.contains("activity-axis"));
     assert!(org_html.contains("data-activity-points="));
     assert!(org_html.contains("class=\"activity-tabs\""));
