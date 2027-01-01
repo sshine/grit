@@ -555,14 +555,8 @@ pub async fn landing(
         } else {
             escape(description)
         };
-        let public_count = repos
-            .iter()
-            .filter(|repo| repo.visibility == "public")
-            .count();
-        let release_count = repos
-            .iter()
-            .map(|repo| visible_release_count(&state, &identity, org, repo))
-            .sum::<usize>();
+        let repo_ids = repos.iter().map(|repo| repo.id).collect::<Vec<_>>();
+        let contributor_count = state.store.activity_contributors(&repo_ids).unwrap_or(0);
         cards.push_str(&format!(
             "<article class=\"org-card\" data-org-card data-name=\"{}\" data-desc=\"{}\">\
              <div class=\"org-card-head\">\
@@ -573,8 +567,7 @@ pub async fn landing(
              </div></div>\
              <dl class=\"org-card-stats\">\
              <div class=\"org-stat\"><dt>Repositories</dt><dd>{}</dd></div>\
-             <div class=\"org-stat\"><dt>Public</dt><dd>{}</dd></div>\
-             <div class=\"org-stat\"><dt>Releases</dt><dd>{}</dd></div>\
+             <div class=\"org-stat\"><dt>Contributors</dt><dd>{}</dd></div>\
              </dl></article>",
             escape(&org.name),
             escape(description),
@@ -583,8 +576,7 @@ pub async fn landing(
             escape(&org.name),
             description_html,
             repos.len(),
-            public_count,
-            release_count
+            contributor_count
         ));
     }
     let list_html = if cards.is_empty() {

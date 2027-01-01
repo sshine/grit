@@ -1682,6 +1682,30 @@ async fn html_landing_lists_organization_cards_with_stats() -> Result<()> {
     harness
         .store
         .set_repo_description(widget.id, "Acme widget")?;
+    harness.store.replace_repo_activity(
+        widget.id,
+        &[
+            ("a1".to_string(), 1_700_000_000, "Alice".to_string()),
+            ("a2".to_string(), 1_700_000_100, "Bob".to_string()),
+        ],
+        None,
+        1_700_000_000,
+    )?;
+    harness.store.replace_repo_activity(
+        _public.id,
+        &[
+            ("b1".to_string(), 1_700_000_200, "Bob".to_string()),
+            ("b2".to_string(), 1_700_000_300, "Carol".to_string()),
+        ],
+        None,
+        1_700_000_000,
+    )?;
+    harness.store.replace_repo_activity(
+        _private.id,
+        &[("c1".to_string(), 1_700_000_400, "Dave".to_string())],
+        None,
+        1_700_000_000,
+    )?;
 
     let page = get(&harness.router, "/", None).await?;
     assert_eq!(page.status, StatusCode::OK);
@@ -1693,8 +1717,11 @@ async fn html_landing_lists_organization_cards_with_stats() -> Result<()> {
     assert!(html.contains("<a href=\"/orgs/beta\">beta</a>"));
     assert!(html.contains("Alpha forge"));
     assert!(html.contains("Repositories</dt><dd>2</dd>"));
-    assert!(html.contains("Public</dt><dd>2</dd>"));
+    assert!(html.contains("Contributors</dt><dd>3</dd>"));
     assert!(html.contains("Repositories</dt><dd>1</dd>"));
+    assert!(html.contains("Contributors</dt><dd>0</dd>"));
+    assert!(!html.contains("Public</dt>"));
+    assert!(!html.contains("Releases</dt>"));
     assert!(!html.contains("secret"));
     assert!(!html.contains("/r/acme/widget"));
 

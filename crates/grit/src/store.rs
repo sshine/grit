@@ -291,6 +291,7 @@ impl Store {
                 repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
                 commit_id TEXT NOT NULL,
                 committed_at INTEGER NOT NULL,
+                author_name TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (repo_id, commit_id)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS repo_commits_repo_time
@@ -345,6 +346,18 @@ impl Store {
         ensure_column(&connection, "repos", "action_policy_override", "TEXT")?;
         ensure_column(&connection, "repos", "last_pushed_at", "INTEGER")?;
         ensure_column(&connection, "repos", "activity_synced_at", "INTEGER")?;
+        ensure_column(
+            &connection,
+            "repos",
+            "activity_contributors_synced_at",
+            "INTEGER",
+        )?;
+        ensure_column(
+            &connection,
+            "repo_commits",
+            "author_name",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         Ok(())
     }
 
@@ -1133,6 +1146,22 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn repo_activity_contributors_synced_at(
+        &self,
+        repo_id: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT activity_contributors_synced_at FROM repos WHERE id = ?1",
+                params![repo_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(StoreError::from)
+    }
+
     pub fn repo_commit_ids(&self, repo_id: i64) -> Result<HashSet<String>, StoreError> {
         let connection = self.lock()?;
         let mut statement =
@@ -1157,7 +1186,7 @@ impl Store {
     fn write_activity_rows(
         transaction: &rusqlite::Transaction<'_>,
         repo_id: i64,
-        commits: &[(String, i64)],
+        commits: &[(String, i64, String)],
         replace: bool,
     ) -> Result<(), StoreError> {
         if replace {
@@ -1173,11 +1202,16 @@ impl Store {
         let mut daily = BTreeMap::<i64, i64>::new();
         {
             let mut insert_commit = transaction.prepare(
-                "INSERT OR IGNORE INTO repo_commits(repo_id, commit_id, committed_at)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO repo_commits(repo_id, commit_id, committed_at, author_name)
+                 VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for (commit_id, committed_at) in commits {
-                let inserted = insert_commit.execute(params![repo_id, commit_id, committed_at])?;
+            for (commit_id, committed_at, author_name) in commits {
+                let inserted = insert_commit.execute(params![
+                    repo_id,
+                    commit_id,
+                    committed_at,
+                    author_name
+                ])?;
                 if inserted > 0 {
                     *daily.entry(committed_at.div_euclid(86_400)).or_default() += 1;
                 }
@@ -1205,7 +1239,7 @@ impl Store {
     pub fn replace_repo_activity(
         &self,
         repo_id: i64,
-        commits: &[(String, i64)],
+        commits: &[(String, i64, String)],
         last_pushed_at: Option<i64>,
         synced_at: i64,
     ) -> Result<(), StoreError> {
@@ -1214,6 +1248,7 @@ impl Store {
         Self::write_activity_rows(&transaction, repo_id, commits, true)?;
         transaction.execute(
             "UPDATE repos SET activity_synced_at = ?1,
+                activity_contributors_synced_at = ?1,
                 last_pushed_at = CASE
                     WHEN ?2 IS NULL THEN last_pushed_at
                     WHEN last_pushed_at IS NULL OR last_pushed_at < ?2 THEN ?2
@@ -1228,7 +1263,7 @@ impl Store {
     pub fn insert_repo_activity(
         &self,
         repo_id: i64,
-        commits: &[(String, i64)],
+        commits: &[(String, i64, String)],
         last_pushed_at: Option<i64>,
         synced_at: i64,
     ) -> Result<(), StoreError> {
@@ -1237,6 +1272,7 @@ impl Store {
         Self::write_activity_rows(&transaction, repo_id, commits, false)?;
         transaction.execute(
             "UPDATE repos SET activity_synced_at = ?1,
+                activity_contributors_synced_at = ?1,
                 last_pushed_at = CASE
                     WHEN ?2 IS NULL THEN last_pushed_at
                     WHEN last_pushed_at IS NULL OR last_pushed_at < ?2 THEN ?2
@@ -1246,6 +1282,22 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn activity_contributors(&self, repo_ids: &[i64]) -> Result<usize, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT author_name FROM repo_commits
+             WHERE repo_id = ?1 AND author_name <> ''",
+        )?;
+        let mut contributors = HashSet::new();
+        for repo_id in repo_ids {
+            let rows = statement.query_map(params![repo_id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                contributors.insert(row?);
+            }
+        }
+        Ok(contributors.len())
     }
 
     pub fn activity_oldest_commit(&self, repo_ids: &[i64]) -> Result<Option<i64>, StoreError> {

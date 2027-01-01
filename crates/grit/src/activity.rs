@@ -110,13 +110,19 @@ impl ActivityQueue {
 /// Enqueue a repository activity refresh when the repository has never been
 /// backfilled or when a push explicitly asked for a reconciliation.
 pub fn ensure_activity_backfilled(state: &AppState, repo: &RepoRecord) {
-    if state
+    let synced = state
         .store
         .repo_activity_synced_at(repo.id)
         .ok()
         .flatten()
-        .is_some()
-    {
+        .is_some();
+    let contributors_synced = state
+        .store
+        .repo_activity_contributors_synced_at(repo.id)
+        .ok()
+        .flatten()
+        .is_some();
+    if synced && contributors_synced {
         return;
     }
     state
@@ -149,7 +155,16 @@ async fn sync_repository(state: &AppState, repo: &RepoRecord, mode: ActivitySync
             None
         }
     };
-    let full = mode == ActivitySyncMode::Recompute || synced_at.is_none();
+    let contributors_synced_at = match state.store.repo_activity_contributors_synced_at(repo.id) {
+        Ok(synced_at) => synced_at,
+        Err(error) => {
+            tracing::warn!(%error, repo = %repo.path(), "failed to read contributor sync state");
+            None
+        }
+    };
+    let full = mode == ActivitySyncMode::Recompute
+        || synced_at.is_none()
+        || contributors_synced_at.is_none();
     let refs = match state.backend.list_refs(&repo.storage_key).await {
         Ok(refs) => refs,
         Err(error) => {
@@ -168,7 +183,7 @@ async fn sync_repository(state: &AppState, repo: &RepoRecord, mode: ActivitySync
         state.store.repo_commit_ids(repo.id).unwrap_or_default()
     };
     let now = unix_now();
-    let mut commits = HashMap::<String, i64>::new();
+    let mut commits = HashMap::<String, (i64, String)>::new();
     let heads = refs
         .refs
         .iter()
@@ -205,7 +220,8 @@ async fn sync_repository(state: &AppState, repo: &RepoRecord, mode: ActivitySync
                     .timestamp
                     .or(commit.author.timestamp)
                     .unwrap_or(now);
-                commits.entry(commit.id).or_insert(timestamp);
+                let author_name = commit.author.name.trim().to_string();
+                commits.entry(commit.id).or_insert((timestamp, author_name));
             }
             if reached_known || page.next_page_token.is_empty() {
                 break;
@@ -213,8 +229,11 @@ async fn sync_repository(state: &AppState, repo: &RepoRecord, mode: ActivitySync
             page_token = Some(page.next_page_token);
         }
     }
-    let rows = commits.into_iter().collect::<Vec<_>>();
-    let last_pushed = last_pushed.or_else(|| rows.iter().map(|(_, timestamp)| *timestamp).max());
+    let rows = commits
+        .into_iter()
+        .map(|(commit_id, (committed_at, author_name))| (commit_id, committed_at, author_name))
+        .collect::<Vec<_>>();
+    let last_pushed = last_pushed.or_else(|| rows.iter().map(|(_, timestamp, _)| *timestamp).max());
     let result = if full {
         state
             .store
@@ -557,20 +576,31 @@ mod tests {
             .replace_repo_activity(
                 alpha.id,
                 &[
-                    ("a1".to_string(), day_start + 100),
-                    ("a2".to_string(), day_start + 200),
+                    ("a1".to_string(), day_start + 100, "Alice".to_string()),
+                    ("a2".to_string(), day_start + 200, "Alice".to_string()),
                 ],
                 None,
                 now,
             )
             .expect("store alpha activity");
         store
-            .replace_repo_activity(beta.id, &[("b1".to_string(), day_start + 300)], None, now)
+            .replace_repo_activity(
+                beta.id,
+                &[("b1".to_string(), day_start + 300, "Bob".to_string())],
+                None,
+                now,
+            )
             .expect("store beta activity");
         let calendar =
             org_activity_calendar(&store, &[alpha.id, beta.id], now).expect("build calendar");
         let today = calendar.days.last().expect("today cell");
         assert_eq!(today.count, 3);
         assert_eq!(today.repos, vec![(alpha.id, 2), (beta.id, 1)]);
+        assert_eq!(
+            store
+                .activity_contributors(&[alpha.id, beta.id])
+                .expect("count contributors"),
+            2
+        );
     }
 }

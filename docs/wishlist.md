@@ -12,12 +12,12 @@ applies to refs via **targets**, and the action to manage rules is
 ## Organization overview metrics
 
 The forge landing page shows organisation cards with accessible repository
-count, public repository count and visible release count. Further aggregate
-metrics are deferred until they can be served from cheap scoped aggregates:
+count and distinct contributor count. Further aggregate metrics are deferred
+until they can be served from cheap scoped aggregates:
 
-- **Contributor counts and commit totals** — require walking commit history
-  beyond the current bounded first-page summaries; cache per-repository totals
-  when they are computed.
+- **Commit totals** — require walking commit history beyond the current
+  bounded first-page summaries; cache per-repository totals when they are
+  computed.
 - **Repository storage size** — requires aggregating object or pack sizes for
   each repository through the backend.
 - **CI run activity** — stored workflow runs can be aggregated per organisation,
