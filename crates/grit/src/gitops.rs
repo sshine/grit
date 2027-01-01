@@ -209,6 +209,12 @@ impl GitOps {
         }
         if let Some(bootstrap) = bootstrap {
             for org in &bootstrap.orgs {
+                if org == config_files::RESERVED_ACTIONS_ORG {
+                    return Err(GitOpsError::Config(
+                        "the reserved `actions` organisation is for built-in CI actions and cannot be bootstrapped"
+                            .to_string(),
+                    ));
+                }
                 self.store.ensure_org(org)?;
                 if org != ROOT_ORG {
                     org_names.insert(org.clone());
@@ -1329,6 +1335,12 @@ impl GitOps {
         if name == ROOT_ORG {
             return Err(GitOpsError::Config(
                 "the reserved `_root` organisation cannot be created".to_string(),
+            ));
+        }
+        if name == config_files::RESERVED_ACTIONS_ORG {
+            return Err(GitOpsError::Config(
+                "the reserved `actions` organisation is for built-in CI actions and cannot be created"
+                    .to_string(),
             ));
         }
         let default_branch =

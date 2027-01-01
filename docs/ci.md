@@ -153,9 +153,17 @@ references are mapped to vendored built-ins:
   than fetched from a marketplace.
 
 Built-in actions are embedded in the Grit binary from `crates/grit/actions/*/action.yml`
-and upgraded only with Grit. The core `builtin_registry()` converts the same
-manifests into registry releases, so `grit actions plan` and runtime resolution
-agree on inputs, outputs and composite dependencies.
+and upgraded only by deploying a new Grit version. The core `builtin_registry()`
+converts the same manifests into registry releases, so `grit actions plan` and
+runtime resolution agree on inputs, outputs and composite dependencies.
+
+The `actions/` organisation is reserved for built-in actions. It cannot be
+created, renamed or deleted as a repository organisation. Each built-in's
+documentation lives beside its manifest as `crates/grit/actions/<name>/README.md`
+and is embedded at build time; `/actions` lists the built-in catalog and
+`/actions/<name>` renders that Markdown documentation in a repository-like
+page. These pages are documentation only: there is no `actions` repository
+state, and built-ins are never overridden by instance-local repositories.
 
 | Action (`actions/<name>@*`) | Runtime | Purpose |
 |---|---|---|

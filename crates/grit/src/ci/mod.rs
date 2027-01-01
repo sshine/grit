@@ -22,11 +22,12 @@ pub mod workflow;
 
 pub use actions::{
     ActionCapabilityContext, ActionInput, ActionManifest, ActionOrigin, ActionOutput, ActionRef,
-    ActionResolutionPolicy, ActionRuns, ActionSource, ActionValueType, CANONICAL_CACHE,
-    CANONICAL_CHECKOUT, CANONICAL_DOWNLOAD_ARTIFACT, CANONICAL_ECHO, CANONICAL_GH_RELEASE,
-    CANONICAL_NIX_CACHE, CANONICAL_RELEASE, CANONICAL_RUST_CACHE, CANONICAL_SETUP_NIX,
-    CANONICAL_UPLOAD_ARTIFACT, CompositeStep, ResolvedAction, attenuate_capabilities,
-    builtin_action, builtin_manifests, canonicalize_action_reference, canonicalize_uses,
+    ActionResolutionPolicy, ActionRuns, ActionSource, ActionValueType, BuiltinActionDoc,
+    CANONICAL_CACHE, CANONICAL_CHECKOUT, CANONICAL_DOWNLOAD_ARTIFACT, CANONICAL_ECHO,
+    CANONICAL_GH_RELEASE, CANONICAL_NIX_CACHE, CANONICAL_RELEASE, CANONICAL_RUST_CACHE,
+    CANONICAL_SETUP_NIX, CANONICAL_UPLOAD_ARTIFACT, CompositeStep, ResolvedAction,
+    attenuate_capabilities, builtin_action, builtin_action_doc, builtin_action_docs,
+    builtin_manifests, canonicalize_action_reference, canonicalize_uses,
     derive_action_capabilities, parse_action_manifest, resolve_action,
     validate_action_capabilities,
 };

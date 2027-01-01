@@ -13,6 +13,7 @@ use crate::model::{Action, SubjectRef, VisibilityPreset};
 use crate::rules::{RuleFile, RuleSpec};
 
 pub const ROOT_ORG: &str = "_root";
+pub const RESERVED_ACTIONS_ORG: &str = "actions";
 pub const CONFIG_REPO: &str = "_config";
 pub const ROOT_CONFIG_FILE: &str = "config.toml";
 pub const ROOT_ORG_TEMPLATE_FILE: &str = "org-template.toml";
@@ -45,6 +46,11 @@ pub fn is_hidden_repo_name(repo_name: &str) -> bool {
 
 pub fn is_reserved_repo_name(repo_name: &str) -> bool {
     repo_name == CONFIG_REPO
+}
+
+/// Organisation names that cannot be created or used for user repositories.
+pub fn is_reserved_org_name(name: &str) -> bool {
+    name == ROOT_ORG || name == RESERVED_ACTIONS_ORG
 }
 
 /// Which workflow directory layout a repository uses for CI.
@@ -1057,6 +1063,11 @@ pub fn validate_root_files(files: &BTreeMap<String, String>) -> Result<RootConfi
         if org == ROOT_ORG {
             return Err(format!(
                 "`{ROOT_ORG}` is reserved and cannot be listed in {ROOT_ORGS_FILE}"
+            ));
+        }
+        if org == RESERVED_ACTIONS_ORG {
+            return Err(format!(
+                "`{RESERVED_ACTIONS_ORG}` is reserved for built-in CI actions and cannot be listed in {ROOT_ORGS_FILE}"
             ));
         }
     }

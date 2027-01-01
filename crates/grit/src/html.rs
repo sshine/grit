@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::activity::{ActivityCalendar, ActivityGraph, ActivityWindow};
+use crate::ci::actions::{builtin_action_doc, builtin_action_docs};
 use crate::ci::store::{
     JobRecord, LogLine, RunDetail, RunFilters, RunRecord, StepRecord, get_run_detail_with_logs,
     latest_ci_status, list_runs,
@@ -1624,6 +1625,140 @@ fn redirect_response(location: &str, cookie: Option<&str>) -> Response {
         headers.insert(header::SET_COOKIE, value);
     }
     (StatusCode::FOUND, headers).into_response()
+}
+
+pub async fn builtin_actions_index_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let docs = match builtin_action_docs() {
+        Ok(docs) => docs,
+        Err(error) => return internal_page_response(&state, &identity, &error),
+    };
+    let mut cards = String::new();
+    for doc in &docs {
+        let description = doc
+            .manifest
+            .description
+            .as_deref()
+            .unwrap_or("Built-in CI action");
+        cards.push_str(&format!(
+            "<article class=\"repo-row\">\
+             <div class=\"repo-row-main\">\
+             <h2 class=\"repo-row-title\"><a href=\"/actions/{}\">{}</a></h2>\
+             <p class=\"repo-row-desc\">{}</p>\
+             <div class=\"repo-row-meta\"><span class=\"badge\">built-in</span>\
+             <span class=\"repo-meta-item\"><code>actions/{}@...</code></span></div>\
+             </div></article>",
+            escape_url(doc.name),
+            escape(doc.name),
+            escape(description),
+            escape(doc.name)
+        ));
+    }
+    let body = format!(
+        "<div class=\"profile-layout\">\
+         <aside class=\"profile-sidebar\">\
+         <span class=\"gh-avatar gh-avatar-xl\" aria-hidden=\"true\">A</span>\
+         <h1 class=\"profile-name\">actions</h1>\
+         <div class=\"profile-handle\">built-in CI actions</div>\
+         <p class=\"profile-bio\">Documentation for the built-in CI actions shipped with Grit. They are embedded in the Grit binary and are upgraded only by deploying a new Grit version; workflows use <code>actions/&lt;name&gt;@...</code>.</p>\
+         </aside>\
+         <div class=\"profile-main\">\
+         <nav class=\"profile-tabs\" aria-label=\"Built-in actions\">\
+         <span class=\"profile-tab active\">Actions <span class=\"counter\">{}</span></span>\
+         </nav>\
+         <div class=\"repo-list\">{}</div>\
+         </div></div>",
+        docs.len(),
+        cards
+    );
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &state,
+            &format!("actions · {}", site_settings(&state).title),
+            &identity,
+            Some(PageContext::Plain("actions")),
+            &body,
+        ),
+    )
+}
+
+pub async fn builtin_action_docs_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+) -> Response {
+    let identity = match authenticate_html(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                &page(
+                    &state,
+                    "Unauthorized",
+                    None,
+                    &format!("<p>{}</p>", escape(&error.message)),
+                ),
+            );
+        }
+    };
+    let doc = match builtin_action_doc(&action) {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return not_found_response(&state, &identity),
+        Err(error) => return internal_page_response(&state, &identity, &error),
+    };
+    let description = doc
+        .manifest
+        .description
+        .as_deref()
+        .unwrap_or("Built-in CI action");
+    let body = format!(
+        "<div class=\"profile-layout\">\
+         <aside class=\"profile-sidebar\">\
+         <span class=\"gh-avatar gh-avatar-xl\" aria-hidden=\"true\">{}</span>\
+         <h1 class=\"profile-name\">{}</h1>\
+         <div class=\"profile-handle\">built-in action</div>\
+         <p class=\"profile-bio\">{}</p>\
+         <p class=\"field-hint\">Reference: <code>actions/{}@...</code><br>Upgraded only with Grit deployments.</p>\
+         <p><a href=\"/actions\">All built-in actions</a></p>\
+         </aside>\
+         <div class=\"profile-main\">\
+         <section class=\"readme-box\">\
+         <div class=\"markdown-body\">{}</div>\
+         </section>\
+         </div></div>",
+        escape(&initial_from_name(doc.name)),
+        escape(doc.name),
+        escape(description),
+        escape(doc.name),
+        render_markdown(doc.markdown)
+    );
+    html_response(
+        StatusCode::OK,
+        &document_page(
+            &state,
+            &format!("actions/{} · {}", doc.name, site_settings(&state).title),
+            &identity,
+            Some(PageContext::BuiltinAction(doc.name)),
+            &body,
+        ),
+    )
 }
 
 pub async fn repo_page(
@@ -3847,7 +3982,7 @@ fn render_new_org_page(
 <div class="form-field">
 <label class="field-label" for="new-org-name">Organization name <span class="required">*</span></label>
 <input class="form-control" id="new-org-name" name="name" type="text" maxlength="100" required value="{name}">
-<span class="field-hint">Use ASCII letters, digits, <code>.</code>, <code>_</code> and <code>-</code>. <code>_root</code> is reserved.</span>
+<span class="field-hint">Use ASCII letters, digits, <code>.</code>, <code>_</code> and <code>-</code>. <code>_root</code> and <code>actions</code> are reserved.</span>
 </div>
 <div class="form-field">
 <label class="field-label" for="new-org-description">Description</label>
@@ -3915,6 +4050,18 @@ pub async fn create_org_form(
         visibility: form_value(&pairs, "visibility").unwrap_or_else(|| "internal".to_string()),
         default_branch: form_value(&pairs, "default_branch").unwrap_or_else(|| "main".to_string()),
     };
+    if values.name == config_files::RESERVED_ACTIONS_ORG {
+        return render_new_org_page(
+            &state,
+            &identity,
+            &values,
+            Some((
+                StatusCode::BAD_REQUEST,
+                "the reserved `actions` organisation is for built-in CI actions and cannot be created"
+                    .to_string(),
+            )),
+        );
+    }
     if let Err(error) = require_mutations_enabled(&state, &headers) {
         return render_new_org_page(
             &state,
@@ -7922,6 +8069,7 @@ enum PageContext<'a> {
         repo: &'a str,
         suffix: Option<&'a str>,
     },
+    BuiltinAction(&'a str),
 }
 
 fn header_context_html(context: Option<PageContext<'_>>) -> String {
@@ -7930,6 +8078,15 @@ fn header_context_html(context: Option<PageContext<'_>>) -> String {
         Some(PageContext::Plain(text)) => format!(
             "<span class=\"gh-header-context\"><span class=\"context-main\">{}</span></span>",
             escape(text)
+        ),
+        Some(PageContext::BuiltinAction(action)) => format!(
+            "<span class=\"gh-header-context\">\
+             <a href=\"/actions\">actions</a>\
+             <span class=\"context-sep\">/</span>\
+             <a href=\"/actions/{}\">{}</a>\
+             </span>",
+            escape_url(action),
+            escape(action)
         ),
         Some(PageContext::Repo { org, repo, suffix }) => {
             let mut html = format!(

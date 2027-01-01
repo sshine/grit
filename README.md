@@ -130,7 +130,7 @@ attenuate tokens through Whittle's RFC 8693 token-exchange endpoint. See
 - Pull requests and merge requests are **not** a feature.
 - A merge queue is a later feature where anyone with the right RBAC can enqueue a branch.
 - Issues, reviews and wikis are out of scope.
-- Grit CI already runs shell and composite-action workflows with a built-in `actions/` catalog (`checkout`, `echo`, generic and Nix caches, Rust cache, artifacts, `setup-nix` and release publishing), short-lived job tokens, Kubernetes and local Podman runners.
+- Grit CI already runs shell and composite-action workflows with a built-in `actions/` catalog (`checkout`, `echo`, generic and Nix caches, Rust cache, artifacts, `setup-nix` and release publishing), short-lived job tokens, Kubernetes and local Podman runners. Built-in actions are embedded in Grit and documented at `/actions` and `/actions/<name>`; the `actions` organisation name is reserved and built-ins are upgraded only by deploying Grit.
 - CI secrets, full GitHub Actions compatibility (`GITHUB_ENV`/`GITHUB_PATH`, action `pre`/`post` hooks, reusable workflows and cross-run artifacts), status-check integration into rules, packages and a container registry, search, webhooks, the merge queue and a richer web UI belong to subsequent iterations.
 
 Deferred rule requirements and their Enroute constraints are in [docs/wishlist.md](docs/wishlist.md).

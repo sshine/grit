@@ -3305,6 +3305,17 @@ fn validate_orgs(check: &mut SemanticCheck<'_>, orgs: &[String], meta: &FileMeta
                 ),
             );
         }
+        if org == "actions" {
+            check.push(
+                "config::reserved-name",
+                format!("`actions` is reserved for built-in CI actions and cannot be listed in {ROOT_ORGS_FILE}"),
+                range.clone(),
+                Some(
+                    "remove `actions` from `orgs.toml`; built-in actions are provided by Grit itself"
+                        .to_string(),
+                ),
+            );
+        }
         if let Some(first_range) = seen.get(org) {
             let mut diagnostic = diagnostic_at(
                 Stage::Semantic,
@@ -3541,6 +3552,25 @@ title = "grit"
                 "[repo]\nstorage_key = \"repo-config\"\nvisibility = \"private\"\n",
             ),
         ])
+    }
+
+    #[test]
+    fn reserved_actions_org_is_rejected_in_root_orgs() {
+        let mut root = root_files();
+        root.insert(
+            ROOT_ORGS_FILE.to_string(),
+            "orgs = [\"acme\", \"actions\"]\n".to_string(),
+        );
+        let report = validate_config_files(ConfigKind::Root, &root);
+        assert!(!report.is_valid());
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "config::reserved-name"),
+            "{}",
+            report.render_human()
+        );
     }
 
     #[test]

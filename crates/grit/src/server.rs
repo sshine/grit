@@ -425,6 +425,14 @@ impl AppState {
                 axum::routing::get(crate::html::repo_settings_code_page),
             )
             .route("/", axum::routing::get(crate::html::landing))
+            .route(
+                "/actions",
+                axum::routing::get(crate::html::builtin_actions_index_page),
+            )
+            .route(
+                "/actions/{action}",
+                axum::routing::get(crate::html::builtin_action_docs_page),
+            )
             .route("/orgs/{org}", axum::routing::get(crate::html::org_page))
             .route("/settings", axum::routing::get(crate::html::settings_page))
             .route("/login", axum::routing::get(crate::html::login))
@@ -1597,6 +1605,11 @@ async fn create_org(
             "the reserved `_root` organisation cannot be created",
         ));
     }
+    if body.name == config_files::RESERVED_ACTIONS_ORG {
+        return Err(ApiError::bad_request(
+            "the reserved `actions` organisation is for built-in CI actions and cannot be created",
+        ));
+    }
     require_any_org_manage(&state, &identity)?;
     require_mutations_enabled(&state, &headers)?;
     let visibility = body.visibility.unwrap_or(VisibilityPreset::Internal);
@@ -1648,6 +1661,13 @@ async fn rename_org(
             "the reserved `_root` organisation cannot be renamed or replaced",
         ));
     }
+    if org.name == config_files::RESERVED_ACTIONS_ORG
+        || body.name == config_files::RESERVED_ACTIONS_ORG
+    {
+        return Err(ApiError::bad_request(
+            "the reserved `actions` organisation cannot be renamed or replaced",
+        ));
+    }
     if state.store.find_org(&body.name)?.is_some() && body.name != org.name {
         return Err(ApiError::conflict(format!(
             "organisation `{}` already exists",
@@ -1676,6 +1696,11 @@ async fn delete_org(
     if org.name == ROOT_ORG {
         return Err(ApiError::forbidden(
             "the reserved `_root` organisation cannot be deleted",
+        ));
+    }
+    if org.name == config_files::RESERVED_ACTIONS_ORG {
+        return Err(ApiError::forbidden(
+            "the reserved `actions` organisation is for built-in CI actions and cannot be deleted",
         ));
     }
     let artifact_files = ci_store::artifact_storage_names_for_org(&state.store, org.id)?;

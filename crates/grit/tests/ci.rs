@@ -362,6 +362,79 @@ async fn send_raw(
 }
 
 #[tokio::test]
+async fn builtin_action_docs_pages_render_and_actions_org_is_reserved() -> Result<()> {
+    let harness = Harness::new()?;
+    let (org, _repo) = make_simple_repo(&harness.store, "widget", VisibilityPreset::Public)?;
+    add_binding(
+        &harness.store,
+        &org,
+        None,
+        "user:alice",
+        Action::OrgManage,
+        None,
+    )?;
+
+    let index = get(&harness.router, "/actions", None).await?;
+    assert_eq!(index.status, StatusCode::OK);
+    let index_html = index.text();
+    assert!(index_html.contains("built-in CI actions"), "{index_html}");
+    assert!(index_html.contains("actions/checkout@..."), "{index_html}");
+    assert!(index_html.contains("actions/gh-release"), "{index_html}");
+
+    let checkout = get(&harness.router, "/actions/checkout", None).await?;
+    assert_eq!(checkout.status, StatusCode::OK);
+    let checkout_html = checkout.text();
+    assert!(checkout_html.contains("<h1"), "{checkout_html}");
+    assert!(checkout_html.contains("Checkout"), "{checkout_html}");
+    assert!(
+        checkout_html.contains("actions/checkout@v4"),
+        "{checkout_html}"
+    );
+    assert!(
+        checkout_html.contains("Upgraded only with Grit deployments"),
+        "{checkout_html}"
+    );
+
+    let missing = get(&harness.router, "/actions/not-an-action", None).await?;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let create_api = post_json(
+        &harness.router,
+        "/api/v1/orgs",
+        Some("alice-owner"),
+        &json!({ "name": "actions" }),
+    )
+    .await?;
+    assert_eq!(create_api.status, StatusCode::BAD_REQUEST);
+    assert!(
+        create_api
+            .text()
+            .contains("reserved `actions` organisation")
+    );
+
+    let create_form = post_form(
+        &harness.router,
+        "/new/org",
+        Some("alice-owner"),
+        &form_body(&[
+            ("name", "actions"),
+            ("description", "Nope"),
+            ("visibility", "public"),
+            ("default_branch", "main"),
+        ]),
+    )
+    .await?;
+    assert_eq!(create_form.status, StatusCode::BAD_REQUEST);
+    assert!(
+        create_form
+            .text()
+            .contains("reserved `actions` organisation")
+    );
+    assert!(harness.store.find_org("actions")?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn artifacts_can_be_uploaded_listed_downloaded_and_overwritten_by_a_job_token() -> Result<()>
 {
     let harness = Harness::new()?;

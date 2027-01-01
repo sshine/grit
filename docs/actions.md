@@ -126,9 +126,16 @@ The leading `v` is optional when parsing, but canonical references and tags use
 
 Built-in actions live in the canonical `actions/` namespace and ship in lockstep
 with Grit: deploying Grit deploys its built-ins, and upgrading them means
-upgrading Grit. The built-in catalog is exposed by `builtin_registry()` and is
-generated from the same embedded manifests under `crates/grit/actions/` that
-the runtime uses. It includes:
+deploying a new Grit version. The `actions` organisation name is reserved and
+cannot be created, renamed or deleted on an instance.
+
+The built-in catalog is exposed by `builtin_registry()` and is generated from
+the same embedded manifests under `crates/grit/actions/` that the runtime uses.
+Each built-in also ships a `README.md` beside its `action.yml`; the UI embeds
+those Markdown files at build time and serves `/actions` as the catalog index
+and `/actions/<name>` as a repository-like documentation page. No built-in
+action is stored as a live instance repository or overridden by repository
+state. The catalog includes:
 
 - `actions/checkout` (`1.0.0`, `4.0.0`, `4.1.0`, `4.1.2`, `4.2.0`);
 - `actions/cache` (`1.0.0`, `4.0.0`, `4.1.0`, `4.2.0`) and

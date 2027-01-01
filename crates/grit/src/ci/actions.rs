@@ -54,6 +54,32 @@ const SETUP_NIX_MANIFEST: &str = include_str!("../../actions/setup-nix/action.ym
 const RELEASE_MANIFEST: &str = include_str!("../../actions/release/action.yml");
 const GH_RELEASE_MANIFEST: &str = include_str!("../../actions/gh-release/action.yml");
 
+const CHECKOUT_DOCUMENTATION: &str = include_str!("../../actions/checkout/README.md");
+const ECHO_DOCUMENTATION: &str = include_str!("../../actions/echo/README.md");
+const CACHE_DOCUMENTATION: &str = include_str!("../../actions/cache/README.md");
+const NIX_CACHE_DOCUMENTATION: &str = include_str!("../../actions/nix-cache/README.md");
+const UPLOAD_ARTIFACT_DOCUMENTATION: &str = include_str!("../../actions/upload-artifact/README.md");
+const DOWNLOAD_ARTIFACT_DOCUMENTATION: &str =
+    include_str!("../../actions/download-artifact/README.md");
+const RUST_CACHE_DOCUMENTATION: &str = include_str!("../../actions/rust-cache/README.md");
+const SETUP_NIX_DOCUMENTATION: &str = include_str!("../../actions/setup-nix/README.md");
+const RELEASE_DOCUMENTATION: &str = include_str!("../../actions/release/README.md");
+const GH_RELEASE_DOCUMENTATION: &str = include_str!("../../actions/gh-release/README.md");
+
+/// Embedded Markdown documentation for each built-in action repository name.
+const BUILTIN_DOCUMENTATION: &[(&str, &str)] = &[
+    ("checkout", CHECKOUT_DOCUMENTATION),
+    ("echo", ECHO_DOCUMENTATION),
+    ("cache", CACHE_DOCUMENTATION),
+    ("nix-cache", NIX_CACHE_DOCUMENTATION),
+    ("upload-artifact", UPLOAD_ARTIFACT_DOCUMENTATION),
+    ("download-artifact", DOWNLOAD_ARTIFACT_DOCUMENTATION),
+    ("rust-cache", RUST_CACHE_DOCUMENTATION),
+    ("setup-nix", SETUP_NIX_DOCUMENTATION),
+    ("release", RELEASE_DOCUMENTATION),
+    ("gh-release", GH_RELEASE_DOCUMENTATION),
+];
+
 /// The default `actions/` catalog: repository name, canonical runtime
 /// reference and embedded manifest.
 const BUILTIN_CATALOG: &[(&str, &str, &str)] = &[
@@ -783,6 +809,48 @@ pub fn builtin_action(canonical: &str) -> Result<Option<ActionManifest>, String>
     Ok(builtin_manifests()?.get(canonical).cloned())
 }
 
+/// One built-in action with its embedded manifest source and Markdown docs.
+#[derive(Clone, Debug)]
+pub struct BuiltinActionDoc {
+    pub name: &'static str,
+    pub manifest: ActionManifest,
+    pub manifest_yaml: &'static str,
+    pub markdown: &'static str,
+}
+
+/// All built-in action documentation entries in catalog order.
+pub fn builtin_action_docs() -> Result<Vec<BuiltinActionDoc>, String> {
+    let manifests = builtin_manifests()?;
+    let mut docs = Vec::with_capacity(BUILTIN_DOCUMENTATION.len());
+    for (name, markdown) in BUILTIN_DOCUMENTATION {
+        let Some((_, canonical, manifest_yaml)) =
+            BUILTIN_CATALOG.iter().find(|(repo, _, _)| repo == name)
+        else {
+            return Err(format!(
+                "built-in documentation `{name}` has no catalog manifest"
+            ));
+        };
+        let manifest = manifests
+            .get(*canonical)
+            .cloned()
+            .ok_or_else(|| format!("missing built-in manifest for `{canonical}`"))?;
+        docs.push(BuiltinActionDoc {
+            name,
+            manifest,
+            manifest_yaml,
+            markdown,
+        });
+    }
+    Ok(docs)
+}
+
+/// Look up embedded documentation for one built-in action repository name.
+pub fn builtin_action_doc(name: &str) -> Result<Option<BuiltinActionDoc>, String> {
+    Ok(builtin_action_docs()?
+        .into_iter()
+        .find(|doc| doc.name == name))
+}
+
 /// Where a resolved action came from.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1099,6 +1167,22 @@ mod tests {
             echo.outputs["message"].value,
             "${{ steps.print.outputs.message }}"
         );
+    }
+
+    #[test]
+    fn builtin_action_documentation_covers_the_catalog() {
+        let docs = builtin_action_docs().unwrap();
+        assert_eq!(docs.len(), BUILTIN_CATALOG.len());
+        for (repo, _, _) in BUILTIN_CATALOG {
+            let doc = builtin_action_doc(repo).unwrap().unwrap();
+            assert!(
+                doc.markdown.starts_with("# "),
+                "documentation for {repo} should start with a Markdown heading"
+            );
+            assert_eq!(doc.name, *repo);
+            assert!(!doc.manifest_yaml.trim().is_empty());
+        }
+        assert!(builtin_action_doc("missing").unwrap().is_none());
     }
 
     #[test]

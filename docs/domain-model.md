@@ -189,8 +189,10 @@ prefer the canonical term below and treat the other word as a bug.
   and embedded in the binary from `crates/grit/actions/`; the `actions/` and
   `grit/` namespaces resolve to built-ins (with `actions/checkout@*` and
   `grit/checkout@*` canonicalized to `grit/checkout@v1`, and every
-  `grit/<name>@*` accepted as an alias for `actions/<name>@*`). Custom CI
-  actions are resolved from manifests in the
+  `grit/<name>@*` accepted as an alias for `actions/<name>@*`). The `actions`
+  organisation name is reserved and built-ins are upgraded only with Grit; they
+  are documented as embedded Markdown at `/actions/<name>`, not stored as live
+  repositories. Custom CI actions are resolved from manifests in the
   triggering repository at the triggering commit; Grit never fetches actions
   over the network. Use **CI action** (or **built-in action**, **composite
   action**, **action manifest**) for this entity, not bare "action", which in
