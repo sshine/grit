@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::activity::{ActivityGraph, ActivityWindow};
+use crate::activity::{ActivityCalendar, ActivityGraph, ActivityWindow};
 use crate::ci::store::{
     JobRecord, LogLine, RunDetail, RunFilters, RunRecord, StepRecord, get_run_detail_with_logs,
     latest_ci_status, list_runs,
@@ -911,9 +911,17 @@ pub async fn org_page(
             ));
         }
     }
+    let org_calendar = if org_graph
+        .as_ref()
+        .is_some_and(|graph| graph.oldest_commit_at.is_some())
+    {
+        crate::activity::org_activity_calendar(&state.store, &activity_repo_ids, now).ok()
+    } else {
+        None
+    };
     let org_activity_html = org_graph
         .as_ref()
-        .map(|graph| activity_panel_html("Activity", graph))
+        .map(|graph| activity_panel_html("Activity", graph, org_calendar.as_ref()))
         .unwrap_or_default();
     let list_html = if rows.is_empty() {
         "<div class=\"empty-state\">No repositories to show.</div>".to_string()
@@ -1196,20 +1204,156 @@ fn activity_axis_html(window: &ActivityWindow) -> String {
     )
 }
 
-fn activity_panel_html(title: &str, graph: &ActivityGraph) -> String {
+fn activity_heat_level(count: u64, max: u64) -> u8 {
+    if count == 0 {
+        return 0;
+    }
+    let denominator = max.max(4) as f64;
+    (((count as f64 / denominator) * 4.0).ceil() as u8).clamp(1, 4)
+}
+
+fn activity_heatmap_html(calendar: &ActivityCalendar) -> String {
+    let mut cells = String::new();
+    for _ in 0..calendar.leading_cells {
+        cells.push_str(
+            "<span class=\"activity-heatmap-cell activity-heatmap-blank\" aria-hidden=\"true\"></span>",
+        );
+    }
+    for day in &calendar.days {
+        let date_label = format_short_date(day.day * 86_400);
+        let count_label = if day.count == 1 {
+            "1 commit".to_string()
+        } else {
+            format!("{} commits", day.count)
+        };
+        let label = format!("{date_label} · {count_label}");
+        let level = activity_heat_level(day.count, calendar.max);
+        cells.push_str(&format!(
+            "<span class=\"activity-heatmap-cell level-{level}\" data-activity-day=\"{}\" data-count=\"{}\" title=\"{}\" aria-hidden=\"true\"></span>",
+            day.day,
+            day.count,
+            escape(&label)
+        ));
+    }
+    let grid_start = calendar.start_day - calendar.leading_cells as i64;
+    let mut month_labels = String::new();
+    let mut last_label_col: Option<usize> = None;
+    for col in 0..calendar.weeks {
+        if col + 1 == calendar.weeks {
+            break;
+        }
+        let week_start = grid_start + col as i64 * 7;
+        let mut label_month = None;
+        if col == 0 {
+            let (_, month, _) = civil_from_days(calendar.start_day);
+            label_month = Some(month);
+        } else {
+            let first_day = week_start.max(calendar.start_day);
+            let last_day = (week_start + 6).min(calendar.end_day);
+            for day in first_day..=last_day {
+                let (_, month, day_of_month) = civil_from_days(day);
+                if day_of_month == 1 {
+                    label_month = Some(month);
+                    break;
+                }
+            }
+        }
+        let Some(month) = label_month else {
+            continue;
+        };
+        if let Some(previous) = last_label_col
+            && col.saturating_sub(previous) < 3
+        {
+            continue;
+        }
+        last_label_col = Some(col);
+        let month_name = SHORT_MONTHS
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("?");
+        month_labels.push_str(&format!(
+            "<span style=\"grid-column: {} / span 2\">{}</span>",
+            col + 1,
+            month_name
+        ));
+    }
+    let total_label = if calendar.total == 1 {
+        "1 commit in the last year".to_string()
+    } else {
+        format!("{} commits in the last year", calendar.total)
+    };
+    let mut legend = String::from("Less ");
+    for level in 0..=4 {
+        legend.push_str(&format!(
+            "<span class=\"activity-heatmap-swatch level-{level}\"></span>"
+        ));
+    }
+    legend.push_str(" More");
+    format!(
+        "<div class=\"activity-heatmap\" role=\"img\" aria-label=\"{}\">\
+         <div class=\"activity-heatmap-scroll\">\
+         <div class=\"activity-heatmap-frame\" style=\"--activity-weeks: {}\">\
+         <div class=\"activity-heatmap-months-row\"><span class=\"activity-heatmap-weekday-spacer\"></span><div class=\"activity-heatmap-months\">{}</div></div>\
+         <div class=\"activity-heatmap-body\">\
+         <div class=\"activity-heatmap-weekdays\" aria-hidden=\"true\"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>\
+         <div class=\"activity-heatmap-grid\" aria-hidden=\"true\">{}</div>\
+         </div></div></div>\
+         <div class=\"activity-heatmap-footer\"><span class=\"activity-heatmap-note\">Each square is one UTC day.</span>\
+         <span class=\"activity-heatmap-legend\">{}</span></div></div>",
+        escape(&total_label),
+        calendar.weeks,
+        month_labels,
+        cells,
+        legend
+    )
+}
+
+fn activity_panel_html(
+    title: &str,
+    graph: &ActivityGraph,
+    calendar: Option<&ActivityCalendar>,
+) -> String {
     if graph.oldest_commit_at.is_none() {
         return format!(
             "<section class=\"activity-panel\"><div class=\"activity-panel-head\"><h2>{}</h2></div><div class=\"activity-empty\">No commits recorded yet.</div></section>",
             escape(title)
         );
     }
+    let chart = activity_svg(graph, 520, 96, "activity-chart-svg", true);
+    let axis = activity_axis_html(&graph.window);
+    let Some(calendar) = calendar else {
+        return format!(
+            "<section class=\"activity-panel\"><div class=\"activity-panel-head\"><h2>{}</h2><span class=\"activity-total\">{} commits · {}</span></div><div class=\"activity-chart\">{}</div>{}</section>",
+            escape(title),
+            graph.total,
+            escape(graph.window.label()),
+            chart,
+            axis
+        );
+    };
+    let heatmap = activity_heatmap_html(calendar);
     format!(
-        "<section class=\"activity-panel\"><div class=\"activity-panel-head\"><h2>{}</h2><span class=\"activity-total\">{} commits · {}</span></div><div class=\"activity-chart\">{}</div>{}</section>",
+        "<section class=\"activity-panel\">\
+         <div class=\"activity-panel-head\">\
+         <div class=\"activity-panel-heading\"><h2>{}</h2>\
+         <div class=\"activity-tabs\" role=\"tablist\" aria-label=\"Activity view\">\
+         <button type=\"button\" class=\"activity-tab active\" role=\"tab\" aria-selected=\"true\" data-activity-tab=\"graph\">Graph</button>\
+         <button type=\"button\" class=\"activity-tab\" role=\"tab\" aria-selected=\"false\" data-activity-tab=\"heatmap\">Heatmap</button>\
+         </div></div>\
+         <div class=\"activity-panel-totals\">\
+         <span class=\"activity-total\" data-activity-total=\"graph\">{} commits · {}</span>\
+         <span class=\"activity-total\" data-activity-total=\"heatmap\" hidden>{} commits · last year</span>\
+         </div></div>\
+         <div class=\"activity-tab-panel\" data-activity-panel=\"graph\" role=\"tabpanel\"><div class=\"activity-chart\">{}</div>{}</div>\
+         <div class=\"activity-tab-panel\" data-activity-panel=\"heatmap\" role=\"tabpanel\" hidden>{}</div>\
+         </section>",
         escape(title),
         graph.total,
         escape(graph.window.label()),
-        activity_svg(graph, 520, 96, "activity-chart-svg", true),
-        activity_axis_html(&graph.window)
+        calendar.total,
+        chart,
+        axis,
+        heatmap
     )
 }
 

@@ -54,7 +54,10 @@ prefer the canonical term below and treat the other word as a bug.
   **activity graph** adapts its time window to the repository age across
   24-hour, 3-day, 7-day, 30-day, 90-day, 180-day and 1-year boundaries (rolling
   to the last year for older repositories), and organisation pages combine the
-  visible repositories' activity. `_root/_config/config.toml`'s
+  visible repositories' activity. An **activity heatmap** is the calendar view
+  of organisation activity: one square per UTC day over the last year, shaded
+  by commit count; organisation pages show it as a tab beside the activity
+  graph. `_root/_config/config.toml`'s
   `[activity] retain_force_pushed` setting controls whether commits discarded by
   a force push or branch deletion remain in the graph; it defaults to `false`.
 - **language distribution** — A derived per-repository view of code lines by

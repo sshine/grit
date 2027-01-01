@@ -467,6 +467,57 @@
     });
   }
 
+  function initActivityTabs() {
+    document.querySelectorAll(".activity-tabs").forEach(function (tablist) {
+      if (tablist.getAttribute("data-activity-tabs-ready") === "true") {
+        return;
+      }
+      tablist.setAttribute("data-activity-tabs-ready", "true");
+      const panel = tablist.closest(".activity-panel");
+      if (!panel) {
+        return;
+      }
+      const tabs = Array.from(tablist.querySelectorAll("[data-activity-tab]"));
+      if (!tabs.length) {
+        return;
+      }
+      function select(view) {
+        tabs.forEach(function (tab) {
+          const active = tab.getAttribute("data-activity-tab") === view;
+          tab.classList.toggle("active", active);
+          tab.setAttribute("aria-selected", active ? "true" : "false");
+          tab.tabIndex = active ? 0 : -1;
+        });
+        panel.querySelectorAll("[data-activity-panel]").forEach(function (target) {
+          target.hidden = target.getAttribute("data-activity-panel") !== view;
+        });
+        panel.querySelectorAll("[data-activity-total]").forEach(function (total) {
+          total.hidden = total.getAttribute("data-activity-total") !== view;
+        });
+      }
+      tabs.forEach(function (tab, index) {
+        tab.addEventListener("click", function () {
+          select(tab.getAttribute("data-activity-tab"));
+        });
+        tab.addEventListener("keydown", function (event) {
+          if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") {
+            return;
+          }
+          event.preventDefault();
+          const step = event.key === "ArrowRight" ? 1 : -1;
+          const next = tabs[(index + step + tabs.length) % tabs.length];
+          next.focus();
+          select(next.getAttribute("data-activity-tab"));
+        });
+      });
+      const initial =
+        tabs.find(function (tab) {
+          return tab.classList.contains("active");
+        }) || tabs[0];
+      select(initial.getAttribute("data-activity-tab"));
+    });
+  }
+
   function initActivityCharts() {
     document.querySelectorAll("svg[data-activity-points]").forEach(function (svg) {
       if (svg.getAttribute("data-activity-ready") === "true") {
@@ -875,6 +926,7 @@
     initReleaseFilter();
     initDocTabs();
     initBlobViews();
+    initActivityTabs();
     initActivityCharts();
     initCharCounters();
     initBindingGroups();

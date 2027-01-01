@@ -2011,6 +2011,10 @@ async fn repository_activity_backfills_and_renders_graphs() -> Result<()> {
     assert!(org_html.contains("class=\"activity-svg activity-sparkline\""));
     assert!(org_html.contains("activity-axis"));
     assert!(org_html.contains("data-activity-points="));
+    assert!(org_html.contains("class=\"activity-tabs\""));
+    assert!(org_html.contains("data-activity-tab=\"graph\""));
+    assert!(org_html.contains("data-activity-tab=\"heatmap\""));
+    assert!(org_html.contains("class=\"activity-heatmap\""));
     Ok(())
 }
 

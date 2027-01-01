@@ -322,6 +322,61 @@ pub struct ActivityGraph {
     pub oldest_commit_at: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityCalendarDay {
+    pub day: i64,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityCalendar {
+    pub start_day: i64,
+    pub end_day: i64,
+    pub leading_cells: usize,
+    pub weeks: usize,
+    pub days: Vec<ActivityCalendarDay>,
+    pub total: u64,
+    pub max: u64,
+}
+
+pub fn org_activity_calendar(
+    store: &Store,
+    repo_ids: &[i64],
+    now: i64,
+) -> Result<ActivityCalendar, StoreError> {
+    let end_day = now.div_euclid(DAY_SECONDS);
+    let start_day = end_day - 364;
+    // Epoch day 0 was a Thursday, so Sunday is offset 4.
+    let leading_cells = (start_day + 4).rem_euclid(7) as usize;
+    let weeks = (leading_cells + 365).div_ceil(7);
+    let mut counts = HashMap::<i64, u64>::new();
+    if !repo_ids.is_empty() {
+        for (day, commits) in store.activity_daily_between(repo_ids, start_day, end_day)? {
+            if commits > 0 {
+                *counts.entry(day).or_default() += commits as u64;
+            }
+        }
+    }
+    let mut days = Vec::new();
+    let mut total = 0u64;
+    let mut max = 0u64;
+    for day in start_day..=end_day {
+        let count = counts.get(&day).copied().unwrap_or(0);
+        total = total.saturating_add(count);
+        max = max.max(count);
+        days.push(ActivityCalendarDay { day, count });
+    }
+    Ok(ActivityCalendar {
+        start_day,
+        end_day,
+        leading_cells,
+        weeks,
+        days,
+        total,
+        max,
+    })
+}
+
 pub fn repo_activity_graph(
     store: &Store,
     repo_id: i64,
@@ -420,5 +475,25 @@ mod tests {
         assert!(
             ActivityWindow::for_oldest(Some(now - 20 * DAY_SECONDS), now).uses_daily_aggregate()
         );
+    }
+
+    #[test]
+    fn activity_calendar_covers_rolling_year_with_week_alignment() {
+        let now = 1_800_000_000;
+        let store = Store::open_in_memory().expect("open in-memory store");
+        let calendar = org_activity_calendar(&store, &[], now).expect("build calendar");
+        assert_eq!(calendar.days.len(), 365);
+        assert!(calendar.leading_cells <= 6);
+        assert_eq!(calendar.weeks, 53);
+        assert_eq!(
+            calendar.days.first().map(|day| day.day),
+            Some(calendar.start_day)
+        );
+        assert_eq!(
+            calendar.days.last().map(|day| day.day),
+            Some(calendar.end_day)
+        );
+        assert_eq!(calendar.total, 0);
+        assert_eq!(calendar.max, 0);
     }
 }
