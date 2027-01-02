@@ -1113,10 +1113,14 @@ fn activity_svg(
     } else {
         String::new()
     };
+    let title = if interactive {
+        String::new()
+    } else {
+        format!("<title>{}</title>", escape(&label))
+    };
     format!(
-        "<svg class=\"activity-svg {}\" viewBox=\"0 0 {width} {height}\"{points_attr} role=\"img\" aria-label=\"{}\"><title>{}</title><path class=\"activity-area\" d=\"{}\"/><path class=\"activity-line\" d=\"{}\"/></svg>",
+        "<svg class=\"activity-svg {}\" viewBox=\"0 0 {width} {height}\"{points_attr} role=\"img\" aria-label=\"{}\">{title}<path class=\"activity-area\" d=\"{}\"/><path class=\"activity-line\" d=\"{}\"/></svg>",
         class,
-        escape(&label),
         escape(&label),
         area,
         line
@@ -1191,16 +1195,10 @@ fn activity_point_label(window: &ActivityWindow, index: usize, bucket_seconds: i
 }
 
 fn activity_axis_html(window: &ActivityWindow) -> String {
-    let end_label = if window.rolling {
-        "now".to_string()
-    } else {
-        format_short_date(window.end)
-    };
     format!(
-        "<div class=\"activity-axis\"><span>{}</span><span>{} window</span><span>{}</span></div>",
+        "<div class=\"activity-axis\"><span>{}</span><span>{}</span></div>",
         escape(&format_short_date(window.start)),
-        escape(window.label()),
-        escape(&end_label)
+        escape(&format_short_date(window.end))
     )
 }
 
