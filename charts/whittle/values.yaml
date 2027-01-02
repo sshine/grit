@@ -92,6 +92,25 @@ bootstrap:
     name: grit
     namespace: grit
 
+# OIDC-protected browser overview UI. The UI is disabled unless
+# ui.oidc.existingSecret is set. That Secret must carry the ZITADEL client id
+# and client secret under the configured keys; the chart never creates it.
+ui:
+  oidc:
+    # ZITADEL issuer URL, e.g. https://zitadel.shine.town.
+    issuer: ""
+    # Existing Secret containing the OIDC client credentials.
+    existingSecret: ""
+    clientIdKey: key
+    clientSecretKey: secret
+    # Public callback URL registered on the ZITADEL application, e.g.
+    # https://whittle.shine.town/auth/callback.
+    redirectUrl: ""
+    # ID-token claim carrying group or role names.
+    groupsClaim: groups
+    # Groups allowed to view the UI. Empty allows any authenticated user.
+    allowedGroups: []
+
 # Reserved for the target cluster's ingress/gateway configuration.
 service:
   port: 80

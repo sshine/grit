@@ -9,9 +9,11 @@ use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
 use crate::core::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_TTL_SECONDS, Whittle};
+use crate::oidc::OidcConfig;
 use crate::server::{AppState, build_router};
 use crate::store::Store;
 use crate::token::KeyPair;
+use crate::ui::UiConfig;
 
 /// Whittle: a stand-alone capability token issuance and attenuation service.
 #[derive(Debug, Parser)]
@@ -64,6 +66,24 @@ pub struct ServeArgs {
         default_value_t = DEFAULT_MAX_DEPTH
     )]
     pub max_depth: u32,
+    /// OIDC issuer for the browser UI, for example https://zitadel.shine.town.
+    #[arg(long, env = "WHITTLE_OIDC_ISSUER")]
+    pub oidc_issuer: Option<String>,
+    /// OIDC client id for the browser UI.
+    #[arg(long, env = "WHITTLE_OIDC_CLIENT_ID")]
+    pub oidc_client_id: Option<String>,
+    /// OIDC client secret for the browser UI.
+    #[arg(long, env = "WHITTLE_OIDC_CLIENT_SECRET")]
+    pub oidc_client_secret: Option<String>,
+    /// Public OIDC callback URL, for example https://whittle.shine.town/auth/callback.
+    #[arg(long, env = "WHITTLE_OIDC_REDIRECT_URL")]
+    pub oidc_redirect_url: Option<String>,
+    /// Claim in the ID token that carries group or role names.
+    #[arg(long, env = "WHITTLE_OIDC_GROUPS_CLAIM", default_value = "groups")]
+    pub oidc_groups_claim: String,
+    /// Comma-separated groups allowed to view the UI. Empty allows any authenticated user.
+    #[arg(long, env = "WHITTLE_OIDC_ALLOWED_GROUPS", value_delimiter = ',')]
+    pub oidc_allowed_groups: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,7 +163,39 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
             tracing::info!(service = %name, "bootstrapped service from environment");
         }
     }
-    let state = AppState::new(core, args.admin_token.clone());
+    let mut state = AppState::new(core, args.admin_token.clone());
+    let oidc_configured = args.oidc_issuer.is_some()
+        || args.oidc_client_id.is_some()
+        || args.oidc_client_secret.is_some()
+        || args.oidc_redirect_url.is_some();
+    if oidc_configured {
+        let issuer = required_oidc(args.oidc_issuer.as_deref(), "WHITTLE_OIDC_ISSUER")?;
+        let client_id = required_oidc(args.oidc_client_id.as_deref(), "WHITTLE_OIDC_CLIENT_ID")?;
+        let client_secret = required_oidc(
+            args.oidc_client_secret.as_deref(),
+            "WHITTLE_OIDC_CLIENT_SECRET",
+        )?;
+        let redirect_url = required_oidc(
+            args.oidc_redirect_url.as_deref(),
+            "WHITTLE_OIDC_REDIRECT_URL",
+        )?;
+        let allowed_groups = args
+            .oidc_allowed_groups
+            .into_iter()
+            .map(|group| group.trim().to_string())
+            .filter(|group| !group.is_empty())
+            .collect::<Vec<_>>();
+        let oidc = OidcConfig::new(
+            issuer,
+            client_id,
+            client_secret,
+            redirect_url,
+            args.oidc_groups_claim,
+            allowed_groups,
+        )
+        .context("building OIDC HTTP client")?;
+        state = state.with_ui(UiConfig { oidc });
+    }
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
@@ -153,6 +205,7 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         issuer = %args.issuer,
         database = %args.database.display(),
         admin_api = args.admin_token.is_some(),
+        ui_oidc = oidc_configured,
         "whittle listening"
     );
     axum::serve(listener, router)
@@ -160,6 +213,13 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         .await
         .context("serving HTTP")?;
     Ok(())
+}
+
+fn required_oidc<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str> {
+    match value.map(str::trim) {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => bail!("{name} is required when the Whittle browser UI is configured"),
+    }
 }
 
 async fn shutdown_signal() {

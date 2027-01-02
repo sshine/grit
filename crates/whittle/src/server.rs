@@ -24,6 +24,7 @@ use crate::util;
 pub struct AppState {
     pub core: Arc<Whittle>,
     pub admin_token: Option<String>,
+    pub ui: Option<Arc<crate::ui::UiConfig>>,
 }
 
 impl AppState {
@@ -31,7 +32,14 @@ impl AppState {
         Self {
             core: Arc::new(core),
             admin_token,
+            ui: None,
         }
+    }
+
+    /// Enable the OIDC-protected browser interface.
+    pub fn with_ui(mut self, ui: crate::ui::UiConfig) -> Self {
+        self.ui = Some(Arc::new(ui));
+        self
     }
 }
 
@@ -65,6 +73,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/issue", post(issue))
         .route("/api/v1/revocations", get(revocations).post(revoke_jti))
+        .merge(crate::ui::routes(state.clone()))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             middleware_state,

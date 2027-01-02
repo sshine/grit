@@ -1,5 +1,6 @@
 //! SQLite persistence for services, schemas, token lineage and revocations.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -95,6 +96,94 @@ pub struct RevocationRecord {
     pub revoked_at: u64,
 }
 
+/// Lifecycle state of a persisted token at a particular instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+impl TokenRecord {
+    pub fn status(&self, now: u64) -> TokenStatus {
+        if self.revoked_at.is_some() {
+            TokenStatus::Revoked
+        } else if self.expires_at <= now {
+            TokenStatus::Expired
+        } else {
+            TokenStatus::Active
+        }
+    }
+}
+
+/// Token counts that partition the persisted rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenCounts {
+    pub total: u64,
+    pub active: u64,
+    pub expired: u64,
+    pub revoked: u64,
+}
+
+impl TokenCounts {
+    fn add(&mut self, status: TokenStatus) {
+        self.total += 1;
+        match status {
+            TokenStatus::Active => self.active += 1,
+            TokenStatus::Expired => self.expired += 1,
+            TokenStatus::Revoked => self.revoked += 1,
+        }
+    }
+}
+
+/// Filter for the token list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenFilter {
+    All,
+    Active,
+    Expired,
+    Revoked,
+}
+
+/// A registered service together with its schema and issuance totals.
+#[derive(Debug, Clone)]
+pub struct ServiceOverview {
+    pub name: String,
+    pub namespace: String,
+    pub created_at: u64,
+    pub schema: Option<Schema>,
+    pub schema_updated_at: Option<u64>,
+    pub tokens: TokenCounts,
+}
+
+/// One page of tokens and the unpaginated total.
+#[derive(Debug, Clone)]
+pub struct TokenPage {
+    pub items: Vec<TokenRecord>,
+    pub total: u64,
+}
+
+/// A pending OIDC login transaction.
+#[derive(Debug, Clone)]
+pub struct LoginState {
+    pub state: String,
+    pub nonce: String,
+    pub code_verifier: String,
+    pub return_to: String,
+    pub expires_at: u64,
+}
+
+/// An authenticated browser session loaded from the store.
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    pub subject: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub groups: Vec<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
 impl Store {
     /// Open a file-backed store, creating the database if absent.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
@@ -154,7 +243,24 @@ impl Store {
                  act_json TEXT
              );
              CREATE INDEX IF NOT EXISTS tokens_parent_jti ON tokens(parent_jti);
-             CREATE INDEX IF NOT EXISTS tokens_revoked_at ON tokens(revoked_at);",
+             CREATE INDEX IF NOT EXISTS tokens_revoked_at ON tokens(revoked_at);
+             CREATE TABLE IF NOT EXISTS ui_login_states (
+                 state TEXT PRIMARY KEY,
+                 nonce TEXT NOT NULL,
+                 code_verifier TEXT NOT NULL,
+                 return_to TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ui_sessions (
+                 id_hash TEXT PRIMARY KEY,
+                 subject TEXT NOT NULL,
+                 display_name TEXT NOT NULL,
+                 email TEXT,
+                 groups_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS ui_sessions_expires_at ON ui_sessions(expires_at);",
         )?;
         Ok(())
     }
@@ -403,6 +509,358 @@ impl Store {
         )?;
         Ok(count.max(0) as u64)
     }
+
+    /// Count every persisted token, partitioned into active, expired and revoked.
+    pub fn token_counts(&self, now: u64) -> Result<TokenCounts, StoreError> {
+        let connection = self.lock()?;
+        token_counts_query(&connection, now)
+    }
+
+    /// List services with their configured schema and token counts.
+    pub fn list_service_overviews(&self, now: u64) -> Result<Vec<ServiceOverview>, StoreError> {
+        let connection = self.lock()?;
+        let mut counts = issued_by_counts(&connection, now)?;
+        let mut statement = connection.prepare(
+            "SELECT s.name, s.namespace, s.created_at, sc.schema_json, sc.updated_at
+             FROM services s
+             LEFT JOIN schemas sc ON sc.namespace = s.namespace
+             ORDER BY s.name",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        let mut services = Vec::new();
+        for row in rows {
+            let (name, namespace, created_at, schema_json, schema_updated_at) = row?;
+            let schema = schema_json
+                .map(|json| serde_json::from_str::<Schema>(&json))
+                .transpose()?;
+            let tokens = counts.remove(&name).unwrap_or_default();
+            services.push(ServiceOverview {
+                name,
+                namespace,
+                created_at: created_at.max(0) as u64,
+                schema,
+                schema_updated_at: schema_updated_at.map(|value| value.max(0) as u64),
+                tokens,
+            });
+        }
+        Ok(services)
+    }
+
+    /// Aggregate issued tokens by their exact canonical capability strings.
+    pub fn capability_usage(&self, now: u64) -> Result<HashMap<String, TokenCounts>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement =
+            connection.prepare("SELECT capabilities_json, revoked_at, expires_at FROM tokens")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut usage: HashMap<String, TokenCounts> = HashMap::new();
+        for row in rows {
+            let (json, revoked_at, expires_at) = row?;
+            let capabilities: Vec<String> = serde_json::from_str(&json)?;
+            let status = if revoked_at.is_some() {
+                TokenStatus::Revoked
+            } else if expires_at.max(0) as u64 <= now {
+                TokenStatus::Expired
+            } else {
+                TokenStatus::Active
+            };
+            for capability in capabilities {
+                usage.entry(capability).or_default().add(status);
+            }
+        }
+        Ok(usage)
+    }
+
+    /// List tokens newest first, optionally filtered by lifecycle state.
+    pub fn list_tokens(
+        &self,
+        now: u64,
+        filter: TokenFilter,
+        limit: u64,
+        offset: u64,
+    ) -> Result<TokenPage, StoreError> {
+        let connection = self.lock()?;
+        let filter = match filter {
+            TokenFilter::All => "all",
+            TokenFilter::Active => "active",
+            TokenFilter::Expired => "expired",
+            TokenFilter::Revoked => "revoked",
+        };
+        let condition = "CASE ?1
+            WHEN 'active' THEN revoked_at IS NULL AND expires_at > ?2
+            WHEN 'expired' THEN revoked_at IS NULL AND expires_at <= ?2
+            WHEN 'revoked' THEN revoked_at IS NOT NULL
+            ELSE 1 END";
+        let total: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM tokens WHERE {condition}"),
+            params![filter, now as i64],
+            |row| row.get(0),
+        )?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT jti, parent_jti, root_jti, subject, audience_json,
+                    capabilities_json, scope, issued_by, depth, issued_at,
+                    expires_at, revoked_at, trace_id, act_json
+             FROM tokens WHERE {condition}
+             ORDER BY issued_at DESC, jti DESC LIMIT ?3 OFFSET ?4"
+        ))?;
+        let rows = statement.query_map(
+            params![filter, now as i64, limit as i64, offset as i64],
+            token_from_row,
+        )?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row??);
+        }
+        Ok(TokenPage {
+            items,
+            total: total.max(0) as u64,
+        })
+    }
+
+    /// Return every token in one root lineage, ordered from root to leaves.
+    pub fn token_lineage(&self, root_jti: &str) -> Result<Vec<TokenRecord>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT jti, parent_jti, root_jti, subject, audience_json,
+                    capabilities_json, scope, issued_by, depth, issued_at,
+                    expires_at, revoked_at, trace_id, act_json
+             FROM tokens WHERE root_jti = ?1
+             ORDER BY depth, issued_at, jti",
+        )?;
+        let rows = statement.query_map(params![root_jti], token_from_row)?;
+        let mut tokens = Vec::new();
+        for row in rows {
+            tokens.push(row??);
+        }
+        Ok(tokens)
+    }
+
+    /// List revoked tokens newest revocation first.
+    pub fn list_revocations(&self, limit: u64, offset: u64) -> Result<TokenPage, StoreError> {
+        let connection = self.lock()?;
+        let total: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tokens WHERE revoked_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut statement = connection.prepare(
+            "SELECT jti, parent_jti, root_jti, subject, audience_json,
+                    capabilities_json, scope, issued_by, depth, issued_at,
+                    expires_at, revoked_at, trace_id, act_json
+             FROM tokens WHERE revoked_at IS NOT NULL
+             ORDER BY revoked_at DESC, jti DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = statement.query_map(params![limit as i64, offset as i64], token_from_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row??);
+        }
+        Ok(TokenPage {
+            items,
+            total: total.max(0) as u64,
+        })
+    }
+
+    /// Persist a short-lived OIDC login transaction.
+    pub fn insert_login_state(&self, state: &LoginState, now: u64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "DELETE FROM ui_login_states WHERE expires_at <= ?1",
+            params![now as i64],
+        )?;
+        connection.execute(
+            "INSERT INTO ui_login_states (state, nonce, code_verifier, return_to, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                state.state,
+                state.nonce,
+                state.code_verifier,
+                state.return_to,
+                state.expires_at as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch and consume a login transaction. Expiry is checked by the caller.
+    pub fn take_login_state(&self, state: &str) -> Result<Option<LoginState>, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let row = transaction
+            .query_row(
+                "SELECT state, nonce, code_verifier, return_to, expires_at
+                 FROM ui_login_states WHERE state = ?1",
+                params![state],
+                |row| {
+                    Ok(LoginState {
+                        state: row.get(0)?,
+                        nonce: row.get(1)?,
+                        code_verifier: row.get(2)?,
+                        return_to: row.get(3)?,
+                        expires_at: row.get::<_, i64>(4)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()?;
+        if row.is_some() {
+            transaction.execute(
+                "DELETE FROM ui_login_states WHERE state = ?1",
+                params![state],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(row)
+    }
+
+    /// Store a server-side browser session keyed by a hash of its cookie value.
+    pub fn insert_session(
+        &self,
+        id_hash: &str,
+        session: &SessionRecord,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "DELETE FROM ui_sessions WHERE expires_at <= ?1",
+            params![now as i64],
+        )?;
+        connection.execute(
+            "DELETE FROM ui_login_states WHERE expires_at <= ?1",
+            params![now as i64],
+        )?;
+        connection.execute(
+            "INSERT INTO ui_sessions
+                 (id_hash, subject, display_name, email, groups_json, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id_hash,
+                session.subject,
+                session.display_name,
+                session.email,
+                serde_json::to_string(&session.groups)?,
+                session.created_at as i64,
+                session.expires_at as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load an unexpired browser session by the hash of its cookie value.
+    pub fn find_session(
+        &self,
+        id_hash: &str,
+        now: u64,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT subject, display_name, email, groups_json, created_at, expires_at
+                 FROM ui_sessions WHERE id_hash = ?1 AND expires_at > ?2",
+                params![id_hash, now as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((subject, display_name, email, groups_json, created_at, expires_at)) => {
+                let groups: Vec<String> = serde_json::from_str(&groups_json)?;
+                Ok(Some(SessionRecord {
+                    subject,
+                    display_name,
+                    email,
+                    groups,
+                    created_at: created_at.max(0) as u64,
+                    expires_at: expires_at.max(0) as u64,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Delete a browser session on logout.
+    pub fn delete_session(&self, id_hash: &str) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "DELETE FROM ui_sessions WHERE id_hash = ?1",
+            params![id_hash],
+        )?;
+        Ok(())
+    }
+}
+
+fn token_counts_query(connection: &Connection, now: u64) -> Result<TokenCounts, StoreError> {
+    let (total, active, expired, revoked): (i64, i64, i64, i64) = connection.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND expires_at > ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND expires_at <= ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+         FROM tokens",
+        params![now as i64],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    Ok(TokenCounts {
+        total: total.max(0) as u64,
+        active: active.max(0) as u64,
+        expired: expired.max(0) as u64,
+        revoked: revoked.max(0) as u64,
+    })
+}
+
+fn issued_by_counts(
+    connection: &Connection,
+    now: u64,
+) -> Result<HashMap<String, TokenCounts>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT issued_by, COUNT(*),
+                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND expires_at > ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND expires_at <= ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+         FROM tokens GROUP BY issued_by",
+    )?;
+    let rows = statement.query_map(params![now as i64], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut counts = HashMap::new();
+    for row in rows {
+        let (name, total, active, expired, revoked) = row?;
+        counts.insert(
+            name,
+            TokenCounts {
+                total: total.max(0) as u64,
+                active: active.max(0) as u64,
+                expired: expired.max(0) as u64,
+                revoked: revoked.max(0) as u64,
+            },
+        );
+    }
+    Ok(counts)
 }
 
 fn find_service_by_name(

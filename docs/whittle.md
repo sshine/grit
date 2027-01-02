@@ -113,7 +113,8 @@ request is rejected with a descriptive error.
   `refs/heads/main`, rejecting `refs/tags/*`, and `v?` containment.
 
 The built-in delegation capability is valid only in its exact form; no other
-capability in the `delegation` namespace is accepted.
+capability in the `delegation` namespace is accepted. The optional overview UI
+uses a browser session, not a capability token, and does not widen this rule.
 
 ## Tokens
 
@@ -181,6 +182,45 @@ whittle serve [OPTIONS]
 | `--max-depth` | `WHITTLE_MAX_DEPTH` | `16` | Maximum delegation depth |
 
 `--version` prints the binary version.
+
+### OIDC-protected overview UI
+
+Whittle can serve a read-only browser overview of registered services,
+configured schemas, issued JWTs, token lineage and revocations. The UI is
+disabled unless all four OIDC settings below are supplied. When enabled,
+`/`, `/services`, `/services/{name}`, `/capabilities`, `/tokens`,
+`/tokens/{jti}`, `/revocations` and `/logout` require a browser session.
+`/login` and `/auth/callback` are the only anonymous UI routes.
+
+| Flag | Environment | Meaning |
+|---|---|---|
+| `--oidc-issuer` | `WHITTLE_OIDC_ISSUER` | OIDC issuer, e.g. `https://zitadel.shine.town` |
+| `--oidc-client-id` | `WHITTLE_OIDC_CLIENT_ID` | Confidential OIDC client id |
+| `--oidc-client-secret` | `WHITTLE_OIDC_CLIENT_SECRET` | OIDC client secret |
+| `--oidc-redirect-url` | `WHITTLE_OIDC_REDIRECT_URL` | Public callback URL, e.g. `https://whittle.shine.town/auth/callback` |
+| `--oidc-groups-claim` | `WHITTLE_OIDC_GROUPS_CLAIM` | ID-token claim with group names (default `groups`) |
+| `--oidc-allowed-groups` | `WHITTLE_OIDC_ALLOWED_GROUPS` | Comma-separated allowed groups; empty allows any authenticated user |
+
+The browser login is Authorization Code with PKCE. Whittle validates the ID
+token signature against the provider JWKS and checks issuer, audience, expiry,
+nonce and the configured group claim. The browser receives only an opaque
+`HttpOnly`, `Secure`, `SameSite=Lax` session cookie; session and short-lived
+login state are stored in SQLite, keyed by a hash of the cookie value. No
+provider access or refresh token is retained. A denied group never receives a
+Whittle session. Browser sessions are separate from service authentication
+and from Whittle capability tokens.
+
+The overview shows **Active JWTs right now** alongside **Total issued JWTs**.
+Active means persisted tokens with `revoked_at IS NULL` and `expires_at > now`,
+the same definition as `whittle_tokens_active`. Total includes root and
+exchanged child tokens, including expired and revoked tokens. The remaining
+counts partition the total: revoked tokens and unrevoked expired tokens.
+
+The UI is read-only: it never issues, attenuates or revokes tokens and never
+renders client secrets, secret hashes, admin tokens or signing material. HTML
+responses are `no-store` with a restrictive Content Security Policy. The
+configured `issuer` continues to be the Whittle token issuer; adding a public
+UI hostname does not change existing tokens' `iss`.
 
 ### Bootstrap services
 
@@ -257,8 +297,8 @@ string and the RFC defines no attenuation, lineage, TTL-inheritance or
 revocation semantics. Whittle therefore uses the RFC 8693 transport and
 response fields, carries canonical structured capabilities in `scope` (and the
 `capabilities` claim) and enforces those additional rules itself. Whittle is
-not an OAuth authorization server with a login UI; human login remains with
-ZITADEL.
+not an OAuth authorization server. The optional browser overview is an OIDC
+relying party whose human login remains with ZITADEL.
 
 - `GET /jwks` and `GET /oauth/jwks` return the public JWK Set.
 - `GET /healthz` returns `200` with `{"status":"ok"}`.
