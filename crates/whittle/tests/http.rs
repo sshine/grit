@@ -336,7 +336,7 @@ async fn health_and_discovery_and_jwks_verify_token() {
     let claims = decoded.claims;
     assert_eq!(claims["iss"], ISSUER);
     assert_eq!(claims["sub"], "user:alice");
-    assert_eq!(claims["aud"], "grit");
+    assert_eq!(claims["aud"], json!(["grit"]));
     assert_eq!(claims["depth"], 0);
     assert_eq!(claims["issued_by"], "grit");
     assert_eq!(
@@ -728,7 +728,7 @@ async fn exchange_attenuates_lineage_and_rejects_widening() {
     assert_eq!(status, StatusCode::OK, "{narrowed_child}");
     let (_, narrowed_details) =
         introspect(&router, narrowed_child["access_token"].as_str().unwrap()).await;
-    assert_eq!(narrowed_details["aud"], "grit");
+    assert_eq!(narrowed_details["aud"], json!(["grit"]));
     assert_eq!(narrowed_details["trace_id"], "trace-lineage");
 
     // Child expiry is clamped to parent expiry and ttl cannot extend it.

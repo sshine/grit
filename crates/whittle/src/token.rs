@@ -20,7 +20,8 @@ use crate::capability::Capability;
 use crate::util;
 
 /// JWT audience claim accepting either a string or an array of strings and
-/// serializing a single audience as a string.
+/// serializing as an array. Envoy-compatible verifiers such as Arion require
+/// the array form even for a single audience.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Audience(pub Vec<String>);
 
@@ -45,11 +46,7 @@ impl Audience {
 
 impl Serialize for Audience {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.len() == 1 {
-            serializer.serialize_str(&self.0[0])
-        } else {
-            self.0.serialize(serializer)
-        }
+        self.0.serialize(serializer)
     }
 }
 
@@ -377,12 +374,12 @@ mod tests {
     }
 
     #[test]
-    fn audience_roundtrips_as_string_and_array() {
+    fn audience_deserializes_string_and_serializes_array() {
         let one: Audience = serde_json::from_value(serde_json::json!("grit")).unwrap();
         assert_eq!(one.0, vec!["grit"]);
         assert_eq!(
             serde_json::to_value(&one).unwrap(),
-            serde_json::json!("grit")
+            serde_json::json!(["grit"])
         );
 
         let many: Audience = serde_json::from_value(serde_json::json!(["grit", "other"])).unwrap();

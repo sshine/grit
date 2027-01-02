@@ -126,7 +126,7 @@ Claims:
 |---|---|
 | `iss` | Configured issuer URL (`WHITTLE_ISSUER`) |
 | `sub` | Original subject |
-| `aud` | String or array of strings; required on root issuance |
+| `aud` | Array of strings; a single string is accepted on input and serialized as an array; required on root issuance |
 | `iat`, `exp` | Unix timestamps in seconds |
 | `jti` | UUID v4 token id; primary key in the lineage table |
 | `scope` | Space-separated canonical capability strings |
@@ -332,7 +332,7 @@ Active tokens return:
   "active": true,
   "scope": "...",
   "sub": "...",
-  "aud": "grit",
+  "aud": ["grit"],
   "iss": "http://127.0.0.1:8080",
   "exp": 0,
   "iat": 0,
@@ -347,8 +347,8 @@ Active tokens return:
 }
 ```
 
-`aud` is a string when there is one audience and an array when there are
-several. Client authentication errors return `401` OAuth JSON.
+`aud` is always a JSON array of strings, including for a single audience.
+Client authentication errors return `401` OAuth JSON.
 
 #### Revocation: `POST /oauth/revoke`
 
