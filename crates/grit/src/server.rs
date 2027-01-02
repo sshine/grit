@@ -229,6 +229,10 @@ impl AppState {
                 put_with(set_visibility, doc_set_visibility),
             )
             .api_route(
+                "/api/v1/orgs/{org}/repos/{repo}/transfer",
+                post_with(transfer_repo, doc_transfer_repo),
+            )
+            .api_route(
                 "/api/v1/orgs/{org}/repos/{repo}/bindings",
                 get_with(list_repo_bindings, doc_list_repo_bindings)
                     .post_with(add_repo_binding, doc_add_repo_binding),
@@ -478,11 +482,86 @@ impl AppState {
             )
         });
         let spec = Arc::new(api);
+        let redirect_state = self.clone();
         router
             .layer(Extension(spec))
             .with_state(self)
             .layer(axum::middleware::from_fn(capture_return_path))
+            .layer(axum::middleware::from_fn_with_state(
+                redirect_state,
+                redirect_moved_repo,
+            ))
     }
+}
+
+async fn redirect_moved_repo(
+    State(state): State<AppState>,
+    request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return next.run(request).await;
+    }
+    let Some(location) = moved_repo_location(&state, request.uri()) else {
+        return next.run(request).await;
+    };
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        headers.insert(header::LOCATION, value);
+    }
+    (StatusCode::FOUND, headers).into_response()
+}
+
+fn moved_repo_location(state: &AppState, uri: &axum::http::Uri) -> Option<String> {
+    let path = uri.path();
+    let segments = path.trim_matches('/').split('/').collect::<Vec<_>>();
+    let (org, repo, consumed, html) = if segments.len() >= 3 && segments[0] == "r" {
+        (segments[1], segments[2], 3, true)
+    } else if segments.len() >= 6
+        && segments[0] == "api"
+        && segments[1] == "v1"
+        && segments[2] == "orgs"
+        && segments[4] == "repos"
+    {
+        (segments[3], segments[5], 6, false)
+    } else {
+        return None;
+    };
+    if org.is_empty() || repo.is_empty() {
+        return None;
+    }
+    if state.store.find_repo(org, repo).ok().flatten().is_some() {
+        return None;
+    }
+    let target = state.store.find_repo_redirect(org, repo).ok().flatten()?;
+    if target.org == org && target.name == repo {
+        return None;
+    }
+    let mut location = if html {
+        format!(
+            "/r/{}/{}",
+            crate::html::escape_url(&target.org),
+            crate::html::escape_url(&target.name)
+        )
+    } else {
+        format!(
+            "/api/v1/orgs/{}/repos/{}",
+            crate::html::escape_url(&target.org),
+            crate::html::escape_url(&target.name)
+        )
+    };
+    if segments.len() > consumed {
+        location.push('/');
+        location.push_str(&segments[consumed..].join("/"));
+    }
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    Some(location)
 }
 
 async fn capture_return_path(request: AxumRequest, next: axum::middleware::Next) -> Response {
@@ -2352,6 +2431,107 @@ async fn set_visibility(
         .store
         .find_repo(&org.name, &repo.name)?
         .ok_or_else(|| ApiError::not_found("repository disappeared"))?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TransferRepoBody {
+    /// Destination organisation name.
+    org: String,
+}
+
+fn record_transfer_audit(
+    state: &AppState,
+    identity: &Identity,
+    source_org: &OrgRecord,
+    repo: &RepoRecord,
+    target_org: &OrgRecord,
+) -> Result<(), ApiError> {
+    let audit = AuditEvent {
+        issuer: identity.issuer.clone(),
+        subject: identity.subject.clone(),
+        client_id: identity.client_id.clone(),
+        scopes: identity.scopes.join(" "),
+        jti: identity.jti.clone(),
+        delegator: identity
+            .delegator
+            .as_ref()
+            .map(|delegator| delegator.sub.clone()),
+        resource: format!("repo:{}/{}", target_org.name, repo.name),
+        action: "repo:transfer".to_string(),
+        refname: None,
+        decision: true,
+        reason: Some(format!(
+            "transferred from {}/{}",
+            source_org.name, repo.name
+        )),
+    };
+    state.store.audit(&audit).map_err(ApiError::from)
+}
+
+async fn transfer_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(RepoPath {
+        org: org_name,
+        repo: repo_name,
+    }): Path<RepoPath>,
+    Json(body): Json<TransferRepoBody>,
+) -> Result<Json<RepoRecord>, ApiError> {
+    let identity = authenticate_required(&state, &headers).await?;
+    let source_org = find_org(&state, &org_name).await?;
+    let repo = find_repo(&state, &source_org, &repo_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &source_org,
+        Some(&repo),
+        Action::RepoManage,
+        None,
+    )?;
+    if source_org.name == ROOT_ORG || source_org.name == config_files::RESERVED_ACTIONS_ORG {
+        return Err(ApiError::bad_request(format!(
+            "the reserved `{}` organisation cannot transfer repositories",
+            source_org.name
+        )));
+    }
+    if repo.name == CONFIG_REPO || config_files::is_reserved_repo_name(&repo.name) {
+        return Err(ApiError::forbidden(
+            "the reserved `_config` repository cannot be transferred",
+        ));
+    }
+    let target_name = body.org.trim();
+    if target_name.is_empty() {
+        return Err(ApiError::bad_request(
+            "target organisation name is required",
+        ));
+    }
+    validate_org_name(target_name)?;
+    if target_name == source_org.name {
+        return Err(ApiError::bad_request(
+            "source and target organisations must differ; use rename to change a repository name within an organisation",
+        ));
+    }
+    if target_name == ROOT_ORG || target_name == config_files::RESERVED_ACTIONS_ORG {
+        return Err(ApiError::bad_request(format!(
+            "the reserved `{target_name}` organisation cannot receive transferred repositories"
+        )));
+    }
+    let target_org = find_org(&state, target_name).await?;
+    require_allowed(
+        &state,
+        &identity,
+        &target_org,
+        None,
+        Action::RepoCreate,
+        None,
+    )?;
+    require_mutations_enabled(&state, &headers)?;
+    let updated = state
+        .gitops
+        .transfer_repo(&source_org, &repo, &target_org, &identity.commit_identity())
+        .await?;
+    record_transfer_audit(&state, &identity, &source_org, &repo, &target_org)?;
     Ok(Json(updated))
 }
 
@@ -4846,6 +5026,42 @@ fn doc_set_visibility(mut op: TransformOperation<'_>) -> TransformOperation<'_> 
     error::<500>(op, "Internal server or storage error.")
 }
 
+fn doc_transfer_repo(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
+    op = op
+        .id("transferRepo")
+        .tag("repositories")
+        .summary("Transfer repository to another organisation")
+        .description(
+            "Move a repository to another organisation while preserving its stable \
+             `storage_key`, Enroute history and contents, rules, settings and \
+             repository-scoped bindings. Organisation-scoped bindings stay with \
+             their organisations. Requires `repo:manage` on the source repository \
+             and `repo:create` on the target organisation; configuration mutations \
+             must be enabled. Writes one commit to each organisation's `_config` \
+             repository. Rejects the reserved `_config` repository, name conflicts, \
+             and repositories with `config_from`/`extends` relationships or \
+             referrers.",
+        );
+    op = required_auth(op);
+    op = response::<200, Json<RepoRecord>>(op, "Transferred repository record.");
+    op = error::<400>(
+        op,
+        "Invalid target, same organisation, reserved target, or configuration validation error.",
+    );
+    op = error::<401>(op, "Missing, malformed or invalid credentials.");
+    op = error::<403>(
+        op,
+        "Caller lacks `repo:manage` on the source repository, `repo:create` on the target organisation, or configuration mutations are disabled.",
+    );
+    op = error::<404>(op, "Organisation or repository not found.");
+    op = error::<409>(
+        op,
+        "Target repository already exists or the repository is referenced via config_from/extends.",
+    );
+    op = error::<500>(op, "Internal server or storage error.");
+    error::<502>(op, "Enroute backend request failed.")
+}
+
 fn doc_list_repo_bindings(mut op: TransformOperation<'_>) -> TransformOperation<'_> {
     op = op
         .id("listRepoBindings")
@@ -5552,15 +5768,32 @@ async fn handle_authorize(
         .store
         .find_repo(&org.name, repo_name)
         .map_err(|error| error.to_string())?;
-    let Some(repo) = repo else {
-        return Ok(denied(hook::Denial::NotFound));
+    let (access_org, repo) = match repo {
+        Some(repo) => (org, repo),
+        None => {
+            let Some(repo) = state
+                .store
+                .find_repo_redirect(&org.name, repo_name)
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(denied(hook::Denial::NotFound));
+            };
+            let Some(target_org) = state
+                .store
+                .find_org(&repo.org)
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(denied(hook::Denial::NotFound));
+            };
+            (target_org, repo)
+        }
     };
     let action = if access == hook::Access::Write {
         Action::ContentsWrite
     } else {
         Action::ContentsRead
     };
-    match evaluate_access(state, &identity, &org, Some(&repo), action, None) {
+    match evaluate_access(state, &identity, &access_org, Some(&repo), action, None) {
         Ok(()) => {
             let context = serde_json::to_vec(&identity).map_err(|error| error.to_string())?;
             Ok(hook::AuthorizeResponse {

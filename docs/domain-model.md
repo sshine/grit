@@ -43,10 +43,22 @@ prefer the canonical term below and treat the other word as a bug.
   organisation-level bindings. Its reserved configuration repository is
   `org/_config`. The synthetic `_root` organisation holds `_root/_config`.
 - **repository** — A Git repository in an organisation, stored by Enroute under
-  a stable `repo-<uuid>` storage key. A repository owns refs, releases, assets,
-  rules and (when reserved) its `_config` configuration tree. Its configuration
-  sets the visibility preset, default branch, description, archive state and the
-  `immutable_releases` setting.
+  a stable `repo-<uuid>` storage key that is preserved across renames and
+  cross-organisation **repository transfers**. A repository owns refs, releases,
+  assets, rules and (when reserved) its `_config` configuration tree. Its
+  configuration sets the visibility preset, default branch, description, archive
+  state and the `immutable_releases` setting. A repository transfer moves the
+  repository, its rules, settings and repository-scoped bindings to another
+  organisation while organisation-scoped bindings stay with their organisations;
+  the source and target `_config` repositories each record the move in a commit,
+  and `config_from`/`extends` relationships are organisation-local so a
+  referenced repository cannot be transferred while linked.
+- **repository redirect** — The old `org/repo` path remembered after a repository
+  transfer. It resolves old Git clone URLs to the moved repository with access
+  checked at the target, and redirects old browser and API `GET` URLs to the
+  repository's current path. A redirect follows the repository across later
+  transfers, is overwritten when a new repository is created at the old path,
+  and is removed when its repository is deleted.
 - **repository activity** — A derived per-repository commit history counted from
   unique commits reachable from any branch tip (`refs/heads/*`), deduplicated in
   `repo_commits` and aggregated by UTC day in `repo_activity_daily`. Pushes enqueue

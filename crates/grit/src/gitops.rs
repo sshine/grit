@@ -17,7 +17,7 @@ use crate::config_files::{
     self, ActionPolicySettings, BindingSpec, CONFIG_REPO, DEFAULTS_FILE, ORG_FILE, OrgFile,
     ROOT_CONFIG_FILE, ROOT_ORG, ROOT_ORG_TEMPLATE_FILE, ROOT_ORGS_FILE, ROOT_REPO_DEFAULTS_FILE,
     RepoDefaults, RepoDefaultsFile, RepoFile, RepoSection, RootConfigBundle, RootConfigFile,
-    is_reserved_repo_name, repo_file_path,
+    is_reserved_repo_name, repo_file_path, rule_file_path,
 };
 use crate::enroute::{
     BackendError, CommitIdentity, CreatedCommit, ExpectedOld, FileChange, FileMode, GitBackend,
@@ -1317,6 +1317,348 @@ impl GitOps {
         self.assets.remove_many(&asset_files);
         self.cache.remove_many(&cache_files);
         Ok(())
+    }
+
+    /// Transfer a repository to another organisation without touching its
+    /// Enroute storage. The source and target `_config` repositories are
+    /// updated with compare-and-swap commits; the target commit is rolled back
+    /// if the source commit fails. The SQLite projection then moves the
+    /// repository row and its repository-scoped bindings in one transaction.
+    pub async fn transfer_repo(
+        &self,
+        source_org: &OrgRecord,
+        repo: &RepoRecord,
+        target_org: &OrgRecord,
+        identity: &CommitIdentity,
+    ) -> Result<RepoRecord, GitOpsError> {
+        if source_org.name == ROOT_ORG || target_org.name == ROOT_ORG {
+            return Err(GitOpsError::Config(
+                "the reserved `_root` organisation cannot participate in repository transfers"
+                    .to_string(),
+            ));
+        }
+        if source_org.name == config_files::RESERVED_ACTIONS_ORG
+            || target_org.name == config_files::RESERVED_ACTIONS_ORG
+        {
+            return Err(GitOpsError::Config(
+                "the reserved `actions` organisation cannot participate in repository transfers"
+                    .to_string(),
+            ));
+        }
+        if source_org.id == target_org.id {
+            return Err(GitOpsError::Config(
+                "source and target organisations must differ; use rename to change a repository name within an organisation"
+                    .to_string(),
+            ));
+        }
+        if repo.name == CONFIG_REPO || is_reserved_repo_name(&repo.name) {
+            return Err(GitOpsError::Config(
+                "the reserved `_config` repository cannot be transferred".to_string(),
+            ));
+        }
+        if self
+            .store
+            .find_repo(&target_org.name, &repo.name)?
+            .is_some()
+        {
+            return Err(GitOpsError::Conflict(format!(
+                "repository `{}/{}` already exists",
+                target_org.name, repo.name
+            )));
+        }
+
+        let source_config = self.ensure_org_config(source_org, None).await?;
+        let target_config = self.ensure_org_config(target_org, None).await?;
+        let (source_head, source_files) = self.load_files(&source_config).await?;
+        let (target_head, target_files) = self.load_files(&target_config).await?;
+        let source_head = source_head.ok_or_else(|| {
+            GitOpsError::Conflict("source organisation has no configuration commit".to_string())
+        })?;
+        let target_head = target_head.ok_or_else(|| {
+            GitOpsError::Conflict("target organisation has no configuration commit".to_string())
+        })?;
+
+        let source_resolved =
+            config_files::validate_org_files(&source_files).map_err(GitOpsError::Validation)?;
+        let target_resolved =
+            config_files::validate_org_files(&target_files).map_err(GitOpsError::Validation)?;
+        let repo_path = repo_file_path(&repo.name);
+        let repo_text = source_files.get(&repo_path).ok_or_else(|| {
+            GitOpsError::NotFound(format!(
+                "configuration for repository `{}/{}`",
+                source_org.name, repo.name
+            ))
+        })?;
+        let source_repo_file =
+            config_files::parse_repo_file(&repo_path, repo_text).map_err(GitOpsError::Config)?;
+        if let Some(source) = source_repo_file.repo.config_from.as_deref() {
+            return Err(GitOpsError::Conflict(format!(
+                "repository `{}/{}` follows config_from `{source}`; remove config_from before transferring it to another organisation",
+                source_org.name, repo.name
+            )));
+        }
+        if let Some(base) = source_repo_file.repo.extends.as_deref() {
+            return Err(GitOpsError::Conflict(format!(
+                "repository `{}/{}` extends `{base}`; remove extends before transferring it to another organisation",
+                source_org.name, repo.name
+            )));
+        }
+        if !source_resolved.repos.contains_key(&repo.name) {
+            return Err(GitOpsError::NotFound(format!(
+                "repository `{}/{}` in configuration",
+                source_org.name, repo.name
+            )));
+        }
+        let config_from_referrers = config_files::config_from_referrers(&source_files, &repo.name)
+            .map_err(GitOpsError::Config)?;
+        let extends_referrers = config_files::extends_referrers(&source_files, &repo.name)
+            .map_err(GitOpsError::Config)?;
+        if !config_from_referrers.is_empty() || !extends_referrers.is_empty() {
+            let mut referrers = config_from_referrers
+                .into_iter()
+                .map(|name| format!("{name} (config_from)"))
+                .collect::<Vec<_>>();
+            referrers.extend(
+                extends_referrers
+                    .into_iter()
+                    .map(|name| format!("{name} (extends)")),
+            );
+            return Err(GitOpsError::Conflict(format!(
+                "repository `{}/{}` is referenced by {}; cannot transfer it while referenced",
+                source_org.name,
+                repo.name,
+                referrers.join(", ")
+            )));
+        }
+        if target_files.contains_key(&repo_path) || target_resolved.repos.contains_key(&repo.name) {
+            return Err(GitOpsError::Conflict(format!(
+                "repository `{}/{}` already exists in target configuration",
+                target_org.name, repo.name
+            )));
+        }
+
+        // Snapshot the source's resolved settings so target organisation
+        // defaults cannot change visibility, branch, archive state, immutable
+        // releases, workflows, action policy or bindings. Inheritance links are
+        // organisation-local and were rejected above.
+        let mut resolved_source =
+            source_resolved
+                .repos
+                .get(&repo.name)
+                .cloned()
+                .ok_or_else(|| {
+                    GitOpsError::NotFound(format!(
+                        "repository `{}/{}` in configuration",
+                        source_org.name, repo.name
+                    ))
+                })?;
+        let root_workflow_source = config_files::WorkflowSource::from_str(
+            &self.store.setting_string("workflow_source", "grit")?,
+        )
+        .unwrap_or_default();
+        let root_action_policy = self.action_policy()?;
+        resolved_source.workflows = Some(resolved_source.workflows.unwrap_or(root_workflow_source));
+        resolved_source.actions =
+            Some(root_action_policy.resolve_with(resolved_source.actions.as_ref()));
+        let (snapshot_repo_file, snapshot_rule_file) =
+            config_files::snapshot_repo_config(repo.storage_key.clone(), &resolved_source);
+
+        let source_rules_path = rule_file_path(&repo.name);
+        let target_rules_path = rule_file_path(&repo.name);
+        let source_rules_text = source_files.get(&source_rules_path).cloned();
+        if target_files.contains_key(&target_rules_path) {
+            return Err(GitOpsError::Conflict(format!(
+                "rules file `{target_rules_path}` already exists in target configuration"
+            )));
+        }
+
+        let mut source_new_files = source_files.clone();
+        source_new_files.remove(&repo_path);
+        source_new_files.remove(&source_rules_path);
+        let mut target_new_files = target_files.clone();
+        target_new_files.insert(
+            repo_path.clone(),
+            config_files::render_repo_file(&snapshot_repo_file).map_err(GitOpsError::Config)?,
+        );
+        if let Some(content) = source_rules_text {
+            target_new_files.insert(target_rules_path.clone(), content);
+        } else if let Some(rule_file) = snapshot_rule_file {
+            target_new_files.insert(
+                target_rules_path.clone(),
+                crate::rules::render_rule_file(&rule_file).map_err(GitOpsError::Config)?,
+            );
+        }
+        config_files::validate_org_files(&source_new_files).map_err(GitOpsError::Validation)?;
+        let target_resolved =
+            config_files::validate_org_files(&target_new_files).map_err(GitOpsError::Validation)?;
+        let target_wanted = target_resolved.repos.get(&repo.name).ok_or_else(|| {
+            GitOpsError::Config(format!(
+                "transferred repository `{}/{}` is missing from target configuration",
+                target_org.name, repo.name
+            ))
+        })?;
+        if target_wanted.storage_key.as_deref() != Some(repo.storage_key.as_str()) {
+            return Err(GitOpsError::Config(format!(
+                "transferred repository `{}/{}` did not preserve storage_key `{}`",
+                target_org.name, repo.name, repo.storage_key
+            )));
+        }
+
+        let source_message = format!(
+            "Transfer repository {}/{} to {}/{}",
+            source_org.name, repo.name, target_org.name, repo.name
+        );
+        let target_message = format!(
+            "Transfer repository {}/{} from {}/{}",
+            target_org.name, repo.name, source_org.name, repo.name
+        );
+        let target_created = self
+            .create_config_commit_direct(
+                &target_config,
+                &target_head,
+                &target_files,
+                &target_new_files,
+                &target_message,
+                identity,
+            )
+            .await?;
+        let source_created = match self
+            .create_config_commit_direct(
+                &source_config,
+                &source_head,
+                &source_files,
+                &source_new_files,
+                &source_message,
+                identity,
+            )
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                match self
+                    .create_config_commit_direct(
+                        &target_config,
+                        &target_created.commit_id,
+                        &target_new_files,
+                        &target_files,
+                        "Roll back failed repository transfer",
+                        &system_identity(),
+                    )
+                    .await
+                {
+                    Ok(_) => return Err(error),
+                    Err(rollback_error) => {
+                        tracing::error!(
+                            %error,
+                            %rollback_error,
+                            source = %source_org.name,
+                            target = %target_org.name,
+                            repo = %repo.name,
+                            "failed to roll back target _config after repository transfer failure"
+                        );
+                        return Err(GitOpsError::Conflict(format!(
+                            "repository transfer failed after updating target configuration: {error}; target rollback also failed: {rollback_error}"
+                        )));
+                    }
+                }
+            }
+        };
+
+        let moved = match self
+            .store
+            .transfer_repo(source_org.id, target_org.id, repo.id)
+        {
+            Ok(moved) => moved,
+            Err(error) => {
+                let source_rollback = self
+                    .create_config_commit_direct(
+                        &source_config,
+                        &source_created.commit_id,
+                        &source_new_files,
+                        &source_files,
+                        "Roll back failed repository transfer",
+                        &system_identity(),
+                    )
+                    .await;
+                let target_rollback = self
+                    .create_config_commit_direct(
+                        &target_config,
+                        &target_created.commit_id,
+                        &target_new_files,
+                        &target_files,
+                        "Roll back failed repository transfer",
+                        &system_identity(),
+                    )
+                    .await;
+                match (source_rollback, target_rollback) {
+                    (Ok(_), Ok(_)) => return Err(GitOpsError::Store(error)),
+                    (source_result, target_result) => {
+                        let source_status = source_result
+                            .err()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "ok".to_string());
+                        let target_status = target_result
+                            .err()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "ok".to_string());
+                        tracing::error!(
+                            %error,
+                            %source_status,
+                            %target_status,
+                            source = %source_org.name,
+                            target = %target_org.name,
+                            repo = %repo.name,
+                            "failed to roll back _config commits after repository transfer projection failure"
+                        );
+                        return Err(GitOpsError::Conflict(format!(
+                            "repository transfer failed while updating the SQLite projection: {error}; configuration rollback status: source={source_status}, target={target_status}"
+                        )));
+                    }
+                }
+            }
+        };
+        Ok(moved)
+    }
+
+    async fn create_config_commit_direct(
+        &self,
+        config_repo: &RepoRecord,
+        base: &str,
+        old_files: &BTreeMap<String, String>,
+        new_files: &BTreeMap<String, String>,
+        message: &str,
+        identity: &CommitIdentity,
+    ) -> Result<CreatedCommit, GitOpsError> {
+        let mut changes = Vec::new();
+        for (path, content) in new_files {
+            if old_files.get(path) != Some(content) {
+                changes.push(FileChange::Put {
+                    path: path.clone(),
+                    content: content.as_bytes().to_vec(),
+                    mode: FileMode::Regular,
+                });
+            }
+        }
+        for path in old_files.keys() {
+            if !new_files.contains_key(path) {
+                changes.push(FileChange::Delete { path: path.clone() });
+            }
+        }
+        if changes.is_empty() {
+            return Err(GitOpsError::Conflict("no changes to commit".to_string()));
+        }
+        let created = self
+            .backend
+            .create_commit(
+                &config_repo.storage_key,
+                &config_repo.default_branch,
+                Some(ExpectedOld::Commit(base.to_string())),
+                message,
+                identity,
+                changes,
+            )
+            .await?;
+        Ok(created)
     }
 
     /// Create a new organisation by committing it to `_root/_config/orgs.toml`

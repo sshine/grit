@@ -413,6 +413,16 @@ enum RepoCommand {
         #[arg(long, value_enum)]
         preset: VisibilityArg,
     },
+    /// Transfer a repository to another organisation.
+    Transfer {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        name: String,
+        /// Destination organisation name.
+        #[arg(long)]
+        to_org: String,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -3299,6 +3309,14 @@ async fn run_repo(client: &ApiClient, args: RepoArgs) -> Result<()> {
             let body = json!({ "preset": preset.as_str() });
             client
                 .send(Method::PUT, &segments, &[], Some(body), false)
+                .await
+        }
+        RepoCommand::Transfer { org, name, to_org } => {
+            let mut segments = repo_segments(&org, &name);
+            segments.push("transfer");
+            let body = json!({ "org": to_org });
+            client
+                .send(Method::POST, &segments, &[], Some(body), false)
                 .await
         }
     }

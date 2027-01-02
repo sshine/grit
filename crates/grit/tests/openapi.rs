@@ -16,6 +16,7 @@ const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/orgs/{org}/repos",
     "/api/v1/orgs/{org}/repos/{repo}",
     "/api/v1/orgs/{org}/repos/{repo}/visibility",
+    "/api/v1/orgs/{org}/repos/{repo}/transfer",
     "/api/v1/orgs/{org}/repos/{repo}/bindings",
     "/api/v1/orgs/{org}/repos/{repo}/bindings/{id}",
     "/api/v1/orgs/{org}/repos/{repo}/config",
@@ -93,6 +94,14 @@ async fn openapi_document_is_public_and_documents_the_api() -> Result<()> {
     assert!(
         doc["paths"]["/api/v1/orgs/{org}/repos"]["post"]["requestBody"].is_object(),
         "create repository request body missing"
+    );
+    assert_eq!(
+        doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/transfer"]["post"]["operationId"],
+        "transferRepo"
+    );
+    assert!(
+        doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/transfer"]["post"]["requestBody"].is_object(),
+        "transfer repository request body missing"
     );
     assert_eq!(
         doc["paths"]["/api/v1/orgs/{org}/repos/{repo}/rules"]["get"]["operationId"],

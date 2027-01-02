@@ -17,6 +17,7 @@ SQLite tables in Grit:
 
 - `orgs` — organisation id and unique name.
 - `repos` — organisation, name, unique `storage_key`, description, visibility preset, default branch, archived flag, `immutable_releases` setting and JSON rules projection.
+- `repo_redirects` — old organisation id and repository name recorded on transfer, pointing at the repository's stable id. Clone hooks resolve these aliases and web/API `GET` paths redirect to the repository's current location until a new repository reuses the old path.
 - `bindings` — organisation id, optional repository id, subject, action, optional ref pattern, origin (`manual`, `bootstrap` or `preset:<name>`). Organisation rows have a null repository id and are inherited by every repository in the organisation.
 - `releases` — release id, repository id, tag name, title, body, draft/prerelease flags, resolved target commit, author subject/name and timestamps.
 - `release_assets` — release id, name, label, content type, size, SHA-256, internal storage file name, download count and timestamps. Asset bytes live in an `assets/` directory beside the SQLite database (`GRIT_DATABASE` parent) and are streamed on upload/download; deleting a repository, release or asset removes its files.

@@ -105,6 +105,15 @@ impl Store {
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(org_id, name)
             );
+            CREATE TABLE IF NOT EXISTS repo_redirects (
+                org_id INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (org_id, name)
+            );
+            CREATE INDEX IF NOT EXISTS repo_redirects_repo_id
+                ON repo_redirects(repo_id);
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -608,6 +617,11 @@ impl Store {
     pub fn delete_org(&self, org_id: i64) -> Result<bool, StoreError> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM repo_redirects
+             WHERE org_id = ?1 OR repo_id IN (SELECT id FROM repos WHERE org_id = ?1)",
+            params![org_id],
+        )?;
         transaction.execute("DELETE FROM bindings WHERE org_id = ?1", params![org_id])?;
         transaction.execute("DELETE FROM repos WHERE org_id = ?1", params![org_id])?;
         let deleted = transaction.execute("DELETE FROM orgs WHERE id = ?1", params![org_id])?;
@@ -677,6 +691,10 @@ impl Store {
             });
         }
         let repo_id = transaction.last_insert_rowid();
+        transaction.execute(
+            "DELETE FROM repo_redirects WHERE org_id = ?1 AND name = ?2",
+            params![org.id, name],
+        )?;
         apply_preset_bindings(&transaction, org.id, repo_id, visibility)?;
         transaction.commit()?;
         let record = RepoRecord {
@@ -743,6 +761,32 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Find the repository currently living at `org_name/repo_name` through a
+    /// repository-transfer redirect (the old path recorded when a repository
+    /// moved out of an organisation). A live repository at the same path takes
+    /// precedence because callers check `find_repo` first; creating a repository
+    /// also removes the redirect explicitly.
+    pub fn find_repo_redirect(
+        &self,
+        org_name: &str,
+        repo_name: &str,
+    ) -> Result<Option<RepoRecord>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT r.id, r.org_id, o.name, r.name, r.storage_key, r.visibility_preset, r.default_branch, r.archived, r.description, r.immutable_releases, r.rules_json, r.last_pushed_at
+                 FROM repo_redirects d
+                 JOIN orgs source_org ON source_org.id = d.org_id
+                 JOIN repos r ON r.id = d.repo_id
+                 JOIN orgs o ON o.id = r.org_id
+                 WHERE source_org.name = ?1 AND d.name = ?2",
+                params![org_name, repo_name],
+                map_repo,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     pub fn list_repos(&self, org_id: i64) -> Result<Vec<RepoRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
@@ -775,6 +819,111 @@ impl Store {
                 });
             }
         }
+        connection.execute(
+            "DELETE FROM repo_redirects
+             WHERE name = ?1
+               AND org_id = (SELECT org_id FROM repos WHERE id = ?2)",
+            params![name, repo_id],
+        )?;
+        drop(connection);
+        self.find_repo_by_id(repo_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("repository id {repo_id}")))
+    }
+
+    /// Move a repository and its repository-scoped bindings to another
+    /// organisation while keeping the repository id, storage key and all
+    /// repository-owned rows (history, releases, rules, caches) intact.
+    /// Organisation-scoped bindings stay with their organisations.
+    pub fn transfer_repo(
+        &self,
+        source_org_id: i64,
+        target_org_id: i64,
+        repo_id: i64,
+    ) -> Result<RepoRecord, StoreError> {
+        if source_org_id == target_org_id {
+            return Err(StoreError::Invalid(
+                "source and target organisations must differ".to_string(),
+            ));
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let current: Option<(i64, String)> = transaction
+            .query_row(
+                "SELECT org_id, name FROM repos WHERE id = ?1",
+                params![repo_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((current_org_id, name)) = current else {
+            return Err(StoreError::NotFound(format!("repository id {repo_id}")));
+        };
+        if current_org_id != source_org_id {
+            return Err(StoreError::NotFound(format!(
+                "repository id {repo_id} in organisation id {source_org_id}"
+            )));
+        }
+        let conflict: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM repos WHERE org_id = ?1 AND name = ?2",
+                params![target_org_id, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if conflict.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "repository `{name}` already exists in the target organisation"
+            )));
+        }
+        match transaction.execute(
+            "UPDATE repos SET org_id = ?1 WHERE id = ?2 AND org_id = ?3",
+            params![target_org_id, repo_id, source_org_id],
+        ) {
+            Ok(0) => {
+                return Err(StoreError::NotFound(format!(
+                    "repository id {repo_id} in organisation id {source_org_id}"
+                )));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(match error {
+                    rusqlite::Error::SqliteFailure(_, Some(message))
+                        if message.contains("UNIQUE") =>
+                    {
+                        StoreError::Conflict(format!(
+                            "repository `{name}` already exists in the target organisation"
+                        ))
+                    }
+                    other => StoreError::Db(other),
+                });
+            }
+        }
+        if let Err(error) = transaction.execute(
+            "UPDATE bindings SET org_id = ?1 WHERE org_id = ?2 AND repo_id = ?3",
+            params![target_org_id, source_org_id, repo_id],
+        ) {
+            return Err(match error {
+                rusqlite::Error::SqliteFailure(_, Some(message)) if message.contains("UNIQUE") => {
+                    StoreError::Conflict(format!(
+                        "repository `{name}` has a binding that conflicts in the target organisation"
+                    ))
+                }
+                other => StoreError::Db(other),
+            });
+        }
+        // The repository now occupies the target path, which may have been an
+        // old redirect from an earlier transfer. Its former path redirects to
+        // its new current location until a new repository reuses that path.
+        transaction.execute(
+            "DELETE FROM repo_redirects WHERE org_id = ?1 AND name = ?2",
+            params![target_org_id, name],
+        )?;
+        transaction.execute(
+            "INSERT INTO repo_redirects(org_id, name, repo_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(org_id, name) DO UPDATE SET repo_id = excluded.repo_id",
+            params![source_org_id, name, repo_id],
+        )?;
+        transaction.commit()?;
         drop(connection);
         self.find_repo_by_id(repo_id)?
             .ok_or_else(|| StoreError::NotFound(format!("repository id {repo_id}")))
@@ -1369,6 +1518,10 @@ impl Store {
             return Ok(None);
         }
         let connection = self.lock()?;
+        connection.execute(
+            "DELETE FROM repo_redirects WHERE org_id = ?1 AND name = ?2",
+            params![repo.org_id, repo.name],
+        )?;
         connection.execute(
             "DELETE FROM repos WHERE id = ?1 AND org_id = ?2",
             params![repo_id, org_id],
@@ -2286,5 +2439,250 @@ mod tests {
             .expect("find repo by id")
             .expect("repo exists");
         assert!(!updated.immutable_releases);
+    }
+
+    #[test]
+    fn transfers_repo_and_repo_bindings_but_keeps_org_bindings() {
+        let store = Store::open_in_memory().expect("store");
+        let acme = store.ensure_org("acme").expect("ensure acme");
+        let beta = store.ensure_org("beta").expect("ensure beta");
+        let repo = store
+            .create_repo(
+                &acme,
+                "widget",
+                "repo-acme-widget",
+                "refs/heads/main",
+                &VisibilityPreset::Public,
+            )
+            .expect("create repo");
+        let source_org_binding = store
+            .add_binding(
+                acme.id,
+                None,
+                "user:alice",
+                Action::OrgManage,
+                None,
+                "manual",
+            )
+            .expect("source org binding");
+        let repo_binding = store
+            .add_binding(
+                acme.id,
+                Some(repo.id),
+                "user:bob",
+                Action::ContentsWrite,
+                None,
+                "manual",
+            )
+            .expect("repo binding");
+        let target_org_binding = store
+            .add_binding(
+                beta.id,
+                None,
+                "user:carol",
+                Action::RepoCreate,
+                None,
+                "manual",
+            )
+            .expect("target org binding");
+
+        let moved = store
+            .transfer_repo(acme.id, beta.id, repo.id)
+            .expect("transfer repo");
+        assert_eq!(moved.id, repo.id);
+        assert_eq!(moved.org_id, beta.id);
+        assert_eq!(moved.org, "beta");
+        assert_eq!(moved.name, "widget");
+        assert_eq!(moved.storage_key, "repo-acme-widget");
+        assert!(
+            store
+                .find_repo("acme", "widget")
+                .expect("find source")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .find_repo("beta", "widget")
+                .expect("find target")
+                .expect("target repo exists")
+                .id,
+            repo.id
+        );
+        assert!(
+            store
+                .visibility_preset_current(beta.id, repo.id, &VisibilityPreset::Public)
+                .expect("preset")
+        );
+
+        let source_bindings = store
+            .list_bindings_for_repo(acme.id, repo.id)
+            .expect("source bindings");
+        assert!(
+            source_bindings
+                .iter()
+                .any(|binding| binding.id == source_org_binding.id && binding.repo_id.is_none())
+        );
+        assert!(
+            source_bindings
+                .iter()
+                .all(|binding| binding.repo_id.is_none())
+        );
+
+        let target_bindings = store
+            .list_bindings_for_repo(beta.id, repo.id)
+            .expect("target bindings");
+        assert!(
+            target_bindings
+                .iter()
+                .any(|binding| binding.id == repo_binding.id && binding.repo_id == Some(repo.id))
+        );
+        assert!(target_bindings.iter().any(|binding| {
+            binding.origin == "preset:public" && binding.repo_id == Some(repo.id)
+        }));
+        assert!(
+            store
+                .list_bindings_for_org(beta.id)
+                .expect("beta org bindings")
+                .iter()
+                .any(|binding| binding.id == target_org_binding.id)
+        );
+
+        let conflicting = store
+            .create_repo(
+                &beta,
+                "gadget",
+                "repo-beta-gadget",
+                "refs/heads/main",
+                &VisibilityPreset::Private,
+            )
+            .expect("create target repo");
+        let source_gadget = store
+            .create_repo(
+                &acme,
+                "gadget",
+                "repo-acme-gadget",
+                "refs/heads/main",
+                &VisibilityPreset::Private,
+            )
+            .expect("create source gadget");
+        let error = store
+            .transfer_repo(acme.id, beta.id, source_gadget.id)
+            .expect_err("name conflict must be rejected");
+        assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
+        assert_eq!(
+            store
+                .find_repo("acme", "gadget")
+                .expect("find source gadget")
+                .expect("source gadget exists")
+                .id,
+            source_gadget.id
+        );
+        assert_eq!(conflicting.name, "gadget");
+    }
+
+    #[test]
+    fn transfer_redirects_old_path_until_name_reused_or_repo_deleted() {
+        let store = Store::open_in_memory().expect("store");
+        let acme = store.ensure_org("acme").expect("ensure acme");
+        let beta = store.ensure_org("beta").expect("ensure beta");
+        let repo = store
+            .create_repo(
+                &acme,
+                "widget",
+                "repo-acme-widget",
+                "refs/heads/main",
+                &VisibilityPreset::Public,
+            )
+            .expect("create repo");
+        assert!(
+            store
+                .find_repo_redirect("acme", "widget")
+                .expect("find redirect")
+                .is_none()
+        );
+
+        let moved = store
+            .transfer_repo(acme.id, beta.id, repo.id)
+            .expect("transfer to beta");
+        assert_eq!(
+            store
+                .find_repo_redirect("acme", "widget")
+                .expect("find redirect")
+                .expect("redirect exists")
+                .id,
+            moved.id
+        );
+        assert_eq!(
+            store
+                .find_repo("beta", "widget")
+                .expect("find target")
+                .expect("target repo exists")
+                .id,
+            repo.id
+        );
+        assert!(
+            store
+                .find_repo_redirect("beta", "widget")
+                .expect("find target redirect")
+                .is_none()
+        );
+
+        // Creating a repository at the old path overwrites the redirect.
+        let replacement = store
+            .create_repo(
+                &acme,
+                "widget",
+                "repo-acme-widget-two",
+                "refs/heads/main",
+                &VisibilityPreset::Private,
+            )
+            .expect("create replacement");
+        assert!(
+            store
+                .find_repo_redirect("acme", "widget")
+                .expect("find replaced redirect")
+                .is_none()
+        );
+        store
+            .delete_repo(acme.id, replacement.id)
+            .expect("delete replacement");
+        assert!(
+            store
+                .find_repo_redirect("acme", "widget")
+                .expect("find post-delete redirect")
+                .is_none()
+        );
+
+        // Moving back to the old path clears the redirect at the destination
+        // path and records the beta path instead.
+        let moved_back = store
+            .transfer_repo(beta.id, acme.id, repo.id)
+            .expect("transfer back to acme");
+        assert_eq!(moved_back.org, "acme");
+        assert!(
+            store
+                .find_repo_redirect("acme", "widget")
+                .expect("find destination redirect")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .find_repo_redirect("beta", "widget")
+                .expect("find beta redirect")
+                .expect("beta redirect exists")
+                .id,
+            repo.id
+        );
+
+        // Deleting the target removes redirects pointing at it.
+        store
+            .delete_repo(acme.id, repo.id)
+            .expect("delete original");
+        assert!(
+            store
+                .find_repo_redirect("beta", "widget")
+                .expect("find deleted redirect")
+                .is_none()
+        );
     }
 }

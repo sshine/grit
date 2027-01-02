@@ -9,7 +9,7 @@ Grit has one permission vocabulary: actions. Role presets and visibility presets
 | `org:read` | organisation | List or read an organisation |
 | `org:manage` | organisation | Manage organisation bindings |
 | `repo:create` | organisation | Create a repository in the organisation |
-| `repo:manage` | repository | Rename, change default branch, delete a repository, change visibility, manage repository bindings |
+| `repo:manage` | repository | Rename, transfer out of, change default branch, delete a repository, change visibility, manage repository bindings |
 | `contents:read` | repository/ref | Read refs, commits, trees, blobs, diffs, Git fetch/advertise |
 | `contents:write` | repository/ref | Create or update refs, accept pushes and receive-pack advertisements |
 | `ref:force` | repository/ref | Allow a non-fast-forward update (also requires `contents:write`) |
@@ -100,6 +100,18 @@ Visibility is stored as a preset on the repository and expanded into bindings wi
 | `private` | none |
 
 `PUT /api/v1/orgs/{org}/repos/{repo}/visibility` with `{"preset":"public"|"internal"|"private"}` requires `repo:manage`. Changing the preset removes bindings with origin `preset:*` for that repository and inserts the new ones; manual and bootstrap bindings are unchanged. Public read is therefore policy data that can be replaced with any other binding, such as requiring authentication or a group.
+
+## Repository transfer
+
+`POST /api/v1/orgs/{org}/repos/{repo}/transfer` with `{"org":"target"}` (CLI:
+`grit repo transfer --org <org> --name <repo> --to-org <target>`) moves a
+repository to another organisation. It requires both `repo:manage` on the
+source repository and `repo:create` on the target organisation, plus token
+scopes allowing those actions. Repository-scoped bindings and the repository's
+visibility preset bindings move with the repository; organisation-scoped
+bindings remain with their organisations. The reserved `_config` repository and
+`_root`/`actions` organisations are rejected, and the target organisation must
+not already contain a repository with the same name.
 
 ## Changing roles and presets (migration pattern)
 

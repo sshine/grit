@@ -8325,7 +8325,7 @@ fn escape(input: &str) -> String {
     output
 }
 
-fn escape_url(input: &str) -> String {
+pub(crate) fn escape_url(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':') {

@@ -715,7 +715,8 @@ pub struct RepoSection {
     #[serde(default)]
     pub description: String,
     /// Stable Enroute storage key. Preserved across repository renames and
-    /// written back when a GitOps-created repository is first reconciled.
+    /// cross-organisation transfers, and written back when a GitOps-created
+    /// repository is first reconciled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_key: Option<String>,
     /// Optional base repository in the same organisation whose settings and
@@ -1011,6 +1012,31 @@ pub fn config_from_referrers(
         }
         let repo = parse_repo_file(path, text)?;
         if repo.repo.config_from.as_deref() == Some(source) {
+            referrers.push(name.to_string());
+        }
+    }
+    referrers.sort();
+    Ok(referrers)
+}
+
+/// Names of repositories in `files` whose `extends` points at `source`.
+pub fn extends_referrers(
+    files: &BTreeMap<String, String>,
+    source: &str,
+) -> Result<Vec<String>, String> {
+    let mut referrers = Vec::new();
+    for (path, text) in files {
+        let Some(rest) = path.strip_prefix("repos/") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(".toml") else {
+            continue;
+        };
+        if name == source {
+            continue;
+        }
+        let repo = parse_repo_file(path, text)?;
+        if repo.repo.extends.as_deref() == Some(source) {
             referrers.push(name.to_string());
         }
     }

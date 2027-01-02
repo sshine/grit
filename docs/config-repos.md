@@ -307,6 +307,54 @@ copy:
   requests that select `copy` or `sync` while also sending explicit
   `description`, `visibility` or `default_branch` values are rejected.
 
+### Repository transfer
+
+An existing repository can be transferred to another organisation with
+`POST /api/v1/orgs/{org}/repos/{repo}/transfer` and body `{"org":"target"}`, or
+from the CLI with
+`grit repo transfer --org <source> --name <repo> --to-org <target>`. The
+response is the repository record now owned by the target organisation. The
+transfer keeps the repository's stable Enroute `storage_key`, Git history,
+refs/tags and contents, releases, rules, settings (description, visibility
+default branch, archive state, `immutable_releases`, workflow source and Grit
+Actions policy) and repository-scoped bindings. Organisation-scoped bindings
+stay with their source and target organisations; they apply to the transferred
+repository only through the target organisation's own bindings from then on.
+
+The API requires `repo:manage` on the source repository and `repo:create` on
+the target organisation, respects `gitops.allow_mutations` (including the
+`X-Grit-Allow-Mutations: true` header and CLI `--allow-config-mutations`), and
+records an audit event with action `repo:transfer` on the destination path. It
+rejects the reserved `_config` repository, the reserved `_root` and `actions`
+organisations, transfers within the same organisation (use rename), target name
+conflicts, and any repository that is itself configured with `config_from` or
+`extends` or that other repositories in the source organisation reference via
+`config_from` or `extends`; inheritance is organisation-local and transfer must
+not leave dangling references. Transfer snapshots the repository's resolved
+settings and configuration bindings into the target
+`repos/<name>.toml` with the same `storage_key`, and moves the source
+`rules/<name>.toml` to the target `_config` unchanged.
+
+Both `_config` repositories are validated before any commit. Grit commits the
+target addition first and then the source removal with compare-and-swap; if the
+source commit fails the target commit is rolled back with a compensating commit,
+and if the SQLite projection update fails both configuration commits are rolled
+back. The SQLite projection then moves the repository row and its
+repository-scoped bindings in one transaction; Enroute storage is never deleted
+or recreated.
+
+The old `source-org/repo` path remains usable for Git operations such as cloning
+existing remotes; the authorize hook resolves it to the moved repository and
+evaluates access against the target organisation and repository. Browser URLs
+under `/r/source-org/repo` and API `GET` paths under
+`/api/v1/orgs/source-org/repos/repo` respond with `302 Found` pointing at the
+repository's current path, preserving nested path segments and query strings.
+Redirects point at the repository rather than a snapshot, so later transfers
+redirect old paths to the latest location. Creating
+a new repository at the old path overwrites the redirect, making old clone, web
+and API URLs refer to the new repository; deleting a repository removes its
+redirects so a deleted repository's old path is not resurrected.
+
 ## Local validation
 
 `grit config validate [PATH]` validates a working tree without contacting the
@@ -382,6 +430,10 @@ Configuration operations reuse the normal policy engine:
   validation report, deleted configuration files, changed storage keys,
   removed or renamed `config_from` sources and non-default-branch config
   pushes.
+- Transferring a repository between organisations requires `repo:manage` on the
+  source repository and `repo:create` on the target organisation, and is
+  subject to `gitops.allow_mutations`; see
+  [Repository transfer](#repository-transfer).
 
 The Helm chart's `gitops.allowConfigMutations` default (normally `true`) is
 stored in `_root/_config/config.toml` as `gitops.allow_mutations`. When it is

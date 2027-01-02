@@ -1698,7 +1698,7 @@ impl_wizard_projection! {
         ),
         storage_key => CodeOnly::new(
             "Storage key",
-            "Stable Enroute storage key; preserved across repository renames.",
+            "Stable Enroute storage key; preserved across repository renames and cross-organisation transfers.",
             "repos/<name>.toml",
             "repo.storage_key",
         ),

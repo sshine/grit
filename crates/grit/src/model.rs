@@ -399,7 +399,8 @@ pub struct RepoRecord {
     /// Repository description projected from `repos/<name>.toml`.
     #[serde(default)]
     pub description: String,
-    /// Stable Enroute storage key; unchanged when the repository is renamed.
+    /// Stable Enroute storage key; unchanged when the repository is renamed or
+    /// transferred between organisations.
     pub storage_key: String,
     /// Visibility preset that owns the generated `preset:*` bindings.
     #[schemars(with = "VisibilityPreset")]
